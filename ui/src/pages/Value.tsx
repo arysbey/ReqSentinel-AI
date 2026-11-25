@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { RunScreen } from "../components";
+import { Icon } from "../icons";
 import { fmtNum } from "../labels";
 import type { Counts } from "../types";
 
@@ -30,6 +31,11 @@ function Calculator({ counts, runId }: { counts: Counts; runId: string }) {
   const perItem = num(vals.rate) * (share * num(vals.hours_test) + (1 - share) * num(vals.hours_prod) - num(vals.hours_req));
   const perDoc = items * perItem;
   const perMonth = perDoc * num(vals.docs_month);
+  const early = num(vals.rate) * num(vals.hours_req);
+  const late = num(vals.rate) * (share * num(vals.hours_test) + (1 - share) * num(vals.hours_prod));
+  const cmpMax = Math.max(early, late);
+  const isDefault = (key: string) => vals[key] === DEFAULTS[key];
+  const allDefault = FIELDS.every((f) => isDefault(f.key));
 
   return (
     <>
@@ -42,7 +48,7 @@ function Calculator({ counts, runId }: { counts: Counts; runId: string }) {
               <span>{f.label}, {f.unit}</span>
               <input type="number" min="0" step="any" inputMode="decimal" value={vals[f.key]} data-testid={"value-" + f.key}
                 onChange={(e) => setVals({ ...vals, [f.key]: e.target.value })} />
-              <span className="muted small">{f.hint} Пример по умолчанию, не измерение.</span>
+              <span className="muted small">{f.hint} {isDefault(f.key) ? "Пример по умолчанию, не измерение." : "Ваше допущение, не измерение."}</span>
             </label>
           ))}
           <p className="muted small">Доля дефектов в эксплуатации: {fmtNum(Math.round((1 - share) * 1000) / 10)} % (остаток от доли тестирования).</p>
@@ -70,12 +76,36 @@ function Calculator({ counts, runId }: { counts: Counts; runId: string }) {
       </div>
       <section className="card result" data-testid="value-result" aria-live="polite">
         <h2>Расчёт <span className="badge warn">иллюстрация</span></h2>
+        {allDefault ? (
+          <p className="alert warn small" data-testid="value-defaults-note">
+            Расчёт выполнен на значениях-примерах по умолчанию. Замените их своими данными, иначе результат описывает только пример.
+          </p>
+        ) : null}
         <dl className="kv cols">
           <dt>Учтено замечаний</dt><dd className="num" data-testid="value-items">{fmtNum(items)}</dd>
           <dt>Разница на одно замечание</dt><dd className="num">{fmtNum(Math.round(perItem))} у. е.</dd>
           <dt>На один документ</dt><dd className="num big" data-testid="value-per-doc">{fmtNum(Math.round(perDoc))} у. е.</dd>
           <dt>В месяц</dt><dd className="num big" data-testid="value-per-month">{fmtNum(Math.round(perMonth))} у. е.</dd>
         </dl>
+        <h3>Из чего состоит результат</h3>
+        <ul className="plain small provenance-list">
+          <li><span className="tag-measured"><Icon name="check" size={12} />измерено</span> число учтённых замечаний ({fmtNum(items)}) — из результата прогона {runId}.</li>
+          <li><span className="tag-assumed"><Icon name="alert" size={12} />допущение</span> ставка, часы на исправление, доля тестирования и число документов — поля выше{allDefault ? " (сейчас значения-примеры по умолчанию)" : ""}.</li>
+        </ul>
+        <h3>Стоимость исправления одного замечания <span className="tag-assumed"><Icon name="alert" size={12} />допущение</span></h3>
+        <div className="cmp-bars" data-testid="value-compare" role="img"
+          aria-label={"По вашим допущениям: на этапе требований " + fmtNum(Math.round(early)) + " у. е., позже в среднем " + fmtNum(Math.round(late)) + " у. е."}>
+          {[{ k: "early", label: "На этапе требований", v: early, c: "var(--ok)" }, { k: "late", label: "Позже (взвешенно: тестирование и эксплуатация)", v: late, c: "var(--warn)" }].map((b) => (
+            <div key={b.k}>
+              <div className="small soft">{b.label}</div>
+              <div className="cmp-bar">
+                <div className="track"><div className="fill" style={{ width: (cmpMax > 0 ? (b.v / cmpMax) * 100 : 0) + "%", backgroundColor: b.c }} /></div>
+                <span className="num small">{fmtNum(Math.round(b.v))} у. е.</span>
+              </div>
+            </div>
+          ))}
+        </div>
+        <p className="muted small">График построен только из ваших допущений и не является измерением.</p>
         <h3>Формула</h3>
         <p className="formula">
           Разница на замечание = ставка × (доля тестирования × часы в тестировании + (1 − доля тестирования) × часы в эксплуатации − часы на этапе требований).

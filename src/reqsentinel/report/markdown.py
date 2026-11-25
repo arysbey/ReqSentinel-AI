@@ -206,6 +206,7 @@ def _passport(run: AnalysisRun) -> list[str]:
         ("Модель", f"{p.provider}, основная `{p.model}`; фактически отвечали: {actual}"),
         ("Режим", f"**{p.mode}**"),
         ("Агент", f"{p.agent_name}, версия {version}"),
+        *([("Отпечаток движка анализа", f"`{p.engine_fingerprint}`")] if p.engine_fingerprint else []),
         ("Версия рубрики критериев", p.rubric_version),
         ("Идентификатор прогона", f"`{p.run_id}`"),
         ("Статус завершения", "прогон завершён полностью" if p.status == "COMPLETED" else "**прогон завершён не полностью**"),

@@ -51,7 +51,7 @@ export interface Requirement {
 }
 export interface Evidence { block_id: string; claimed_quote: string; verified: boolean; span: SourceSpan | null; reason: string | null }
 export interface OwnerQuestion { question: string; why_it_matters: string | null; options: string[]; acceptance_scenario: string | null }
-export interface SemanticCheck { verdict: string; method: string; reasoning: string | null; duplicate_of: string | null }
+export interface SemanticCheck { verdict: string; method: string; reasoning: string | null; duplicate_of: string | null; counter_evidence?: Evidence[] }
 export interface Finding {
   id: string; candidate_id: string; scope: string; criterion: string; type: string; severity: Severity; title: string;
   explanation: string; impact: string | null; suggestion: string | null; requirement_ids: string[]; evidence: Evidence[];
@@ -74,12 +74,13 @@ export interface Usage {
   fresh_attempts: number; fresh_failed_attempts: number; fresh_successful_calls: number; fresh_total_tokens: number;
   fresh_usage_complete: boolean; max_requests: number; max_total_tokens: number; output_allowance: number;
   token_overrun: number; cancelled: string | null; budget_exhausted: boolean; replayed_calls: number; mock_calls: number;
-  resumed_calls: number; fallback_events: string[];
+  resumed_calls: number; fallback_events: string[]; by_stage?: StageUsage[];
 }
+export interface StageUsage { stage_group: string; calls: number; attempts: number; failed_attempts: number; duration_s: number; total_tokens: number | null }
 export interface Passport {
   run_id: string; started_at: string; finished_at: string | null; duration_s: number | null; document_name: string;
   document_title: string | null; document_sha256: string; document_format: string; agent_version: string;
-  git_commit: string | null; git_dirty: boolean | null; mode: RunMode; provider: string; model: string;
+  git_commit: string | null; git_dirty: boolean | null; engine_fingerprint?: string | null; mode: RunMode; provider: string; model: string;
   model_versions: string[]; rubric_version: string; status: string; incomplete_reasons: string[]; resumed_calls: number;
   usage: Usage | null;
 }

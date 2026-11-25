@@ -224,6 +224,7 @@ def build_view(run: AnalysisRun, note: str | None = None) -> ReportView:
         ("Модель", f"{p.provider}, основная {p.model}; фактически отвечали: {', '.join(p.model_versions) or '—'}"),
         ("Режим", str(p.mode)),
         ("Агент", f"{p.agent_name}, версия {version}"),
+        *([("Отпечаток движка анализа", p.engine_fingerprint)] if p.engine_fingerprint else []),
         ("Версия рубрики критериев", p.rubric_version),
         ("Идентификатор прогона", p.run_id),
         ("Статус завершения", "прогон завершён полностью" if p.status == "COMPLETED" else "прогон завершён не полностью"),

@@ -1,7 +1,10 @@
 import { useEffect, useState } from "react";
 import { getJson } from "../api";
-import { Empty, RunScreen, commitShort } from "../components";
+import { STAGES, savedStages, stageParts } from "../analytics";
+import { BarList, Empty, RunScreen, SegBar, commitShort } from "../components";
+import { Icon } from "../icons";
 import { PASS_STATUS_LABEL, fmtDate, fmtNum, fmtSec } from "../labels";
+import { StagePipeline } from "../pipeline";
 import type { Job, RunData } from "../types";
 import { JobPanel } from "./Studio";
 
@@ -30,7 +33,7 @@ function Jobs() {
   }, []);
   return (
     <section className="card" aria-label="Задания">
-      <h2>Задания рабочего пространства</h2>
+      <div className="card-head"><h2>Задания рабочего пространства</h2><span className="muted small">состояние берётся из событий задания на сервере</span></div>
       {jobs === null ? <p className="muted">Загрузка…</p> : jobs.length === 0 ? (
         <p className="muted" data-testid="no-jobs">С момента запуска сервера заданий не было.</p>
       ) : jobs.map((j) => (
@@ -43,11 +46,51 @@ function Jobs() {
   );
 }
 
-function Detail({ run }: { run: RunData }) {
+function Detail({ run, runId }: { run: RunData; runId: string }) {
   const p = run.passport;
   const u = p.usage;
+  const stages = savedStages(run);
+  const timed = stages.filter((s) => s.calls);
+  const successful = u ? u.fresh_attempts - u.fresh_failed_attempts : 0;
   return (
     <>
+      <section className="card" aria-label="Этапы анализа">
+        <div className="card-head">
+          <h2>Этапы анализа</h2>
+          <span className="badge muted" data-testid="playback-label"><Icon name="clock" size={13} />Историческая запись прогона {runId}</span>
+        </div>
+        <p className="telemetry-note"><Icon name="info" size={15} />Состояния восстановлены из сохранённого результата (записи этапов и журнал вызовов модели), а не наблюдаются вживую. Ход текущего задания — ниже, в разделе «Задания».</p>
+        <div className="monitor-grid">
+          <StagePipeline stages={stages} source="saved" testId="stage-pipeline" />
+          <div className="monitor-side">
+            <h3>Этапы по состоянию</h3>
+            <SegBar label="Этапы по состоянию" parts={stageParts(stages)} />
+            <h3>Время модели по этапам</h3>
+            {timed.length ? (
+              <BarList label="Время обращений к модели по этапам, секунды" items={timed.map((s) => ({
+                key: s.key, label: s.title, display: fmtSec(s.calls?.duration),
+                parts: [{ key: "t", label: "секунд", value: s.calls?.duration ?? 0, color: "var(--accent-2)" }],
+              }))} />
+            ) : <p className="muted small">Обращений к модели в этом прогоне нет (MOCK или REPLAY без журнала времени).</p>}
+            <h3>Токены по этапам</h3>
+            {timed.some((s) => s.calls?.tokens) ? (
+              <BarList label="Токены по этапам" items={timed.map((s) => ({
+                key: s.key, label: s.title, display: s.calls?.tokens === null ? "—" : fmtNum(s.calls?.tokens),
+                parts: [{ key: "k", label: "токенов", value: s.calls?.tokens ?? 0, color: "var(--violet)" }],
+              }))} />
+            ) : <p className="muted small">Счётчики токенов не записаны.</p>}
+            <h3>Попытки против жёсткого лимита</h3>
+            {u && u.fresh_attempts > 0 ? (
+              <SegBar label="Свежие попытки обращения к модели и остаток лимита" total={Math.max(u.max_requests, u.fresh_attempts)} parts={[
+                { key: "ok", label: "успешные попытки", value: successful, color: "var(--ok)" },
+                { key: "fail", label: "неудачные попытки", value: u.fresh_failed_attempts, color: "var(--crit)" },
+                { key: "left", label: "остаток лимита", value: Math.max(0, u.max_requests - u.fresh_attempts), color: "var(--sev-none)" },
+              ]} />
+            ) : <p className="muted small">Свежих попыток нет: {p.mode === "LIVE" ? "расход не записан" : "режим " + p.mode + " не обращается к модели"}.</p>}
+          </div>
+        </div>
+      </section>
+
       <section className="card" aria-label="Паспорт прогона">
         <h2>Паспорт прогона</h2>
         <dl className="kv cols" data-testid="passport">
@@ -57,6 +100,7 @@ function Detail({ run }: { run: RunData }) {
           <dt>Версии модели</dt><dd>{p.model_versions.length ? p.model_versions.join(", ") : "—"}</dd>
           <dt>Версия агента</dt><dd>{p.agent_version}</dd>
           <dt>Коммит</dt><dd>{commitShort(p.git_commit)}{p.git_dirty ? " · есть незакоммиченные изменения" : p.git_dirty === false ? " · чисто" : ""}</dd>
+          <dt>Отпечаток движка</dt><dd className={p.engine_fingerprint ? "mono wrap" : "muted"} data-testid="engine-fingerprint">{p.engine_fingerprint ?? "не записан (прогон сделан до этапа 3Б)"}</dd>
           <dt>Версия рубрики</dt><dd>{p.rubric_version}</dd>
           <dt>Начало</dt><dd>{fmtDate(p.started_at)}</dd>
           <dt>Окончание</dt><dd>{fmtDate(p.finished_at)}</dd>
@@ -95,10 +139,10 @@ function Detail({ run }: { run: RunData }) {
 
       <section className="card" aria-label="Покрытие проходов">
         <h2>Покрытие проходов</h2>
-        {run.passes.length === 0 ? <p className="muted" data-testid="no-passes">В этом прогоне нет записи о проходах (результат сохранён более ранней версией).</p> : (
+        {(run.passes ?? []).length === 0 ? <p className="muted" data-testid="no-passes">В этом прогоне нет записи о проходах (результат сохранён более ранней версией); этапы выше восстановлены по журналу вызовов.</p> : (
           <div className="table-wrap">
             <table className="data" data-testid="passes">
-              <thead><tr><th>Проход</th><th>Метод</th><th>Статус</th><th>Проверено</th><th>Кандидатов</th><th>Причина и заметки</th></tr></thead>
+              <thead><tr><th scope="col">Проход</th><th scope="col">Метод</th><th scope="col">Статус</th><th scope="col">Проверено</th><th scope="col">Кандидатов</th><th scope="col">Причина и заметки</th></tr></thead>
               <tbody>
                 {run.passes.map((x) => (
                   <tr key={x.id}>
@@ -122,7 +166,7 @@ function Detail({ run }: { run: RunData }) {
           <div className="table-wrap">
             <table className="data" data-testid="llm-calls">
               <thead>
-                <tr><th>Этап</th><th>Модель</th><th>Источник</th><th>Попыток / сбоев</th><th>Время</th><th>Токены: запрос</th><th>ответ</th><th>рассуждение</th><th>всего</th></tr>
+                <tr><th scope="col">Этап</th><th scope="col">Модель</th><th scope="col">Источник</th><th scope="col">Попыток / сбоев</th><th scope="col">Время</th><th scope="col">Токены: запрос</th><th scope="col">ответ</th><th scope="col">рассуждение</th><th scope="col">всего</th></tr>
               </thead>
               <tbody>
                 {run.llm_calls.map((c, i) => (
@@ -150,8 +194,8 @@ function Detail({ run }: { run: RunData }) {
 export function Monitor() {
   return (
     <>
-      <RunScreen title="Монитор прогона" subtitle="Паспорт, покрытие, обращения к модели и расход" provenance>
-        {(d) => (d.run ? <Detail run={d.run} /> : <Empty title="Нет данных" />)}
+      <RunScreen title="Монитор прогона" subtitle={`${STAGES.length} этапов конвейера, паспорт, обращения к модели и расход`} provenance>
+        {(d) => (d.run ? <Detail run={d.run} runId={d.meta.id} /> : <Empty title="Нет данных" />)}
       </RunScreen>
       <Jobs />
     </>

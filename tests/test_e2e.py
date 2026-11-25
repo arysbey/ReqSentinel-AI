@@ -387,8 +387,10 @@ def test_business_value_counts_only_confirmed_defects_by_default(ctx):
     page.get_by_test_id("value-include_unverified").check()
     expect(page.get_by_test_id("value-items")).to_have_text(str(counts["confirmed"] + counts["unverified"]))
     page.get_by_test_id("value-include_unverified").uncheck()
+    expect(page.get_by_test_id("value-defaults-note")).to_contain_text("значениях-примерах")
     page.get_by_test_id("value-rate").fill("0")
     expect(page.get_by_test_id("value-per-doc")).to_have_text("0 у. е.")
+    expect(page.get_by_test_id("value-defaults-note")).to_have_count(0)
     assert ctx["console"].unexpected() == []
 
 
@@ -413,7 +415,8 @@ def test_benchmark_shows_strict_and_lenient_side_by_side_with_their_meaning(ctx)
                   "documents_incomplete": 0, "system_pairs": 1, "systems": ["baseline", "pipeline"],
                   "scores": {"pipeline": {"strict": {"precision": 0.5, "recall": 0.25, "f1": 0.3333, "tp": 1, "fp": 1, "fn": 3},
                                           "lenient": {"precision": 0.75, "recall": 0.5, "f1": 0.6, "tp": 3, "fp": 1, "fn": 3}}}},
-                 {"id": "replayed", "split": "heldout", "mode": "REPLAY", "status": "COMPLETED", "scores": None}],
+                 {"id": "replayed", "split": "heldout", "mode": "REPLAY", "status": "COMPLETED",
+                  "scores": {"pipeline": {"strict": {"precision": 0.91, "recall": 0.91, "f1": 0.91, "tp": 9, "fp": 1, "fn": 1}}}}],
         "audit": {"procedure": ["шаг"], "status": "не выполнялся"},
     }
     page = ctx["page"]
@@ -427,7 +430,12 @@ def test_benchmark_shows_strict_and_lenient_side_by_side_with_their_meaning(ctx)
     expect(strict).to_contain_text("TP 1 · FP 1 · FN 3")
     expect(page.get_by_test_id("bench-run-synthetic")).to_contain_text("Базовая линия")
     expect(page.get_by_test_id("bench-run-synthetic").get_by_test_id("bench-not-live")).to_have_count(0)
-    expect(page.get_by_test_id("bench-run-replayed").get_by_test_id("bench-not-live")).to_contain_text("не живой вывод")
+    replayed = page.get_by_test_id("bench-run-replayed")
+    expect(replayed.get_by_test_id("bench-not-live")).to_contain_text("не живой вывод")
+    # Scores of a non-LIVE run only test the scoring wiring: they are not shown next to real ones.
+    expect(replayed.get_by_test_id("bench-scores-hidden")).to_be_visible()
+    expect(replayed.get_by_test_id("score-strict")).to_have_count(0)
+    assert "91" not in replayed.inner_text()
     expect(page.get_by_test_id("audit")).to_contain_text("не выполнялся")
     assert ctx["console"].unexpected() == []
 

@@ -1,58 +1,73 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, del, getJson, postEmpty, postForm } from "../api";
+import { jobStages, savedStages } from "../analytics";
 import { ErrorBox, ModeBadge, PageHeader, VerdictBadge } from "../components";
+import { Icon } from "../icons";
 import { JOB_STATUS_LABEL, fmtBytes, fmtNum } from "../labels";
+import { StagePipeline } from "../pipeline";
 import { href } from "../router";
 import { useWorkspace } from "../store";
-import type { Job, UploadInfo } from "../types";
+import type { Job, RunData, RunDetail, UploadInfo } from "../types";
 
 const FINAL = ["done", "failed", "cancelled"];
 
+/** A finished job's saved result: its pass records say which stages ran fully, partly or not at all. */
+function useSavedResult(entryId: string | null): RunData | null {
+  const [saved, setSaved] = useState<{ id: string; run: RunData } | null>(null);
+  useEffect(() => {
+    if (!entryId) return;
+    let alive = true;
+    getJson<RunDetail>("/api/runs/" + encodeURIComponent(entryId))
+      .then((d) => alive && setSaved({ id: entryId, run: d.run }))
+      .catch(() => alive && setSaved(null));
+    return () => {
+      alive = false;
+    };
+  }, [entryId]);
+  return saved && saved.id === entryId ? saved.run : null;
+}
+
 export function JobPanel({ job, onCancel, cancelling }: { job: Job; onCancel?: () => void; cancelling?: boolean }) {
-  const idx = job.stages.findIndex((s) => s.key === job.stage);
   const finished = FINAL.includes(job.status);
+  const resultId = finished && job.entry_id ? job.entry_id : null;
+  const saved = useSavedResult(resultId);
+  const stages = saved ? savedStages(saved) : jobStages(job);
+  const last = job.events.length ? job.events[job.events.length - 1].t : 0;
   return (
     <div className="job" data-testid="job-panel">
       <div className="job-head">
         <span className={"badge job-" + job.status} data-testid="job-status" data-status={job.status}>
           {JOB_STATUS_LABEL[job.status] ?? job.status}
         </span>
-        <span className="muted small">{job.document_name} · режим {job.mode === "live" ? "LIVE" : "MOCK"}</span>
+        <span className="muted small">{job.document_name} · режим {job.mode === "live" ? "LIVE" : "MOCK"}{last ? " · прошло " + last.toLocaleString("ru-RU", { maximumFractionDigits: 1 }) + " с" : ""}</span>
         {job.cancel_requested && !finished ? <span className="badge warn">остановка запрошена</span> : null}
         {!finished && onCancel ? (
           <button type="button" className="btn danger" data-testid="cancel-job" onClick={onCancel} disabled={cancelling || job.cancel_requested}>
-            Остановить
+            <Icon name="square" size={15} />Остановить
           </button>
         ) : null}
       </div>
-      <ol className="stages" aria-label="Этапы конвейера">
-        {job.stages.map((s, i) => {
-          let state = "pending";
-          if (job.status === "done") state = "done";
-          else if (idx > i) state = "done";
-          else if (idx === i) state = finished ? "stopped" : "current";
-          return (
-            <li key={s.key} className={"stage " + state}>
-              <span className="dot" aria-hidden="true" />
-              <span>{s.title}</span>
-              <span className="muted small">
-                {state === "done" ? "выполнен" : state === "current" ? "выполняется" : state === "stopped" ? "остановлен здесь" : "ожидает"}
-              </span>
-            </li>
-          );
-        })}
-      </ol>
+      <p className="telemetry-note" data-testid="job-stages-note">
+        <Icon name="pulse" size={15} />
+        {saved ? <>Итог задания по сохранённому результату <strong>{resultId}</strong>: состояния этапов взяты из записей этапов и журнала вызовов модели.</>
+          : finished ? "Итог по событиям задания: сохранённый результат недоступен, поэтому частичное выполнение этапа здесь не видно."
+            : "Живое наблюдение: состояния этапов берутся из событий этого задания на сервере."}
+      </p>
+      <StagePipeline stages={stages} source={saved ? "saved" : "live"} testId="job-stages" />
       {job.error ? <ErrorBox error={new ApiError(0, job.error)} testId="job-error" /> : null}
       {job.events.length === 0 ? (
         <p className="muted small">Сообщений конвейера пока нет.</p>
       ) : (
-        <ul className="events" aria-label="Журнал конвейера">
-          {job.events.map((e, i) => (
-            <li key={i}>
-              <span className="t num">{e.t.toLocaleString("ru-RU", { minimumFractionDigits: 1 })} с</span> {e.message}
-            </li>
-          ))}
-        </ul>
+        <details className="table-toggle" open={!finished}>
+          <summary>Журнал конвейера · сообщений {fmtNum(job.events.length)}</summary>
+          <ul className="events" aria-label="Журнал конвейера">
+            {job.events.map((e, i) => (
+              <li key={i}>
+                <span className="t num">{e.t.toLocaleString("ru-RU", { minimumFractionDigits: 1 })} с</span> {e.message}
+              </li>
+            ))}
+          </ul>
+        </details>
       )}
     </div>
   );
@@ -164,7 +179,12 @@ export function Studio() {
   return (
     <>
       <PageHeader title="Документы" subtitle="Загрузка документа с требованиями, запуск и ход анализа" />
-      <section className="card" aria-label="Загрузка">
+      <ol className="steps-line" aria-label="Порядок работы">
+        <li className={upload ? "done" : "cur"}><span className="n">{upload ? <Icon name="check" size={14} /> : "1"}</span>Загрузка и разбор</li>
+        <li className={job ? "done" : upload ? "cur" : ""}><span className="n">{job ? <Icon name="check" size={14} /> : "2"}</span>Режим и запуск</li>
+        <li className={job?.status === "done" ? "done" : job ? "cur" : ""}><span className="n">{job?.status === "done" ? <Icon name="check" size={14} /> : "3"}</span>Ход анализа и результат</li>
+      </ol>
+      <section className="card" aria-label="Загрузка" data-tour="upload">
         <h2>1. Загрузка</h2>
         <div
           className={"dropzone" + (drag ? " drag" : "")}
@@ -172,9 +192,11 @@ export function Studio() {
           onDragLeave={() => setDrag(false)}
           onDrop={(e) => { e.preventDefault(); setDrag(false); void send(e.dataTransfer.files[0]); }}
         >
-          <p>Перетащите файл сюда или выберите на диске.</p>
+          <span className="dz-icon" aria-hidden="true"><Icon name="doc" size={24} /></span>
+          <p><strong>Перетащите файл сюда</strong> или выберите на диске.</p>
           <p className="muted small">
             Форматы: .md, .markdown, .txt, текстовый .pdf. Текст — до 2 МБ, PDF — до {status ? fmtBytes(status.limits.max_upload_bytes) : "25 МБ"}.
+            Файл разбирается локально; модель вызывается только после явного запуска живого режима.
           </p>
           <label className="btn">
             Выбрать файл

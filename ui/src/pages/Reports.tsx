@@ -1,15 +1,16 @@
 import { useState } from "react";
 import { ApiError, exportUrl } from "../api";
-import { AssuranceTag, CountsBar, Empty, ErrorBox, RunScreen, SeverityTag, VerdictBadge } from "../components";
+import { AssuranceTag, CountsBar, Empty, ErrorBox, ModeBadge, Note, RunScreen, SeverityTag, VerdictBadge, commitShort } from "../components";
+import { Icon } from "../icons";
 import { VERDICT_LABEL, fmtNum } from "../labels";
 import { href } from "../router";
 import type { RunDetail } from "../types";
 
 const FORMATS = [
-  { fmt: "md", label: "Markdown (.md)" },
-  { fmt: "json", label: "JSON (.json)" },
-  { fmt: "html", label: "HTML (.html)" },
-  { fmt: "pdf", label: "PDF (.pdf)" },
+  { fmt: "md", label: "Markdown (.md)", icon: "report", text: "Основной отчёт для сдачи: вывод, замечания с цитатами и местами, паспорт прогона." },
+  { fmt: "json", label: "JSON (.json)", icon: "hash", text: "Полный сохранённый результат: для повторной отрисовки, сверки и автоматической проверки." },
+  { fmt: "html", label: "HTML (.html)", icon: "external", text: "Автономная страница для просмотра в браузере без сервера." },
+  { fmt: "pdf", label: "PDF (.pdf)", icon: "download", text: "Печатная версия того же отчёта." },
 ] as const;
 
 function Body({ d }: { d: RunDetail }) {
@@ -83,17 +84,28 @@ function Body({ d }: { d: RunDetail }) {
         )}
       </section>
 
-      <section className="card" aria-label="Скачать отчёт">
-        <h2>Скачать отчёт</h2>
-        <div className="actions">
+      <section className="card" aria-label="Скачать отчёт" data-tour="export">
+        <div className="card-head">
+          <h2>Скачать отчёт</h2>
+          <ModeBadge mode={run.passport.mode} />
+        </div>
+        <div className="format-grid">
           {FORMATS.map((f) => (
-            <a key={f.fmt} className="btn" href={exportUrl(meta.id, f.fmt)} download data-testid={"export-" + f.fmt} onClick={(e) => void check(f.fmt, e)}>
-              {f.label}
+            <a key={f.fmt} className="format-card" href={exportUrl(meta.id, f.fmt)} download data-testid={"export-" + f.fmt} onClick={(e) => void check(f.fmt, e)}>
+              <span className="fc-icon" aria-hidden="true"><Icon name={f.icon} size={20} /></span>
+              <span className="fc-body"><strong>{f.label}</strong><span className="muted small">{f.text}</span></span>
+              <Icon name="download" size={16} className="fc-go" />
             </a>
           ))}
         </div>
         {exportError ? <ErrorBox error={exportError} testId="export-error" /> : null}
         <p className="muted small">Все форматы строятся из одного результата прогона. Сохранённый прогон не пересчитывается заново: отчёт заново отрисовывается из записанных данных.</p>
+        {run.passport.mode !== "LIVE" ? <Note tone="warn">Режим {run.passport.mode}: это не анализ модели, и в каждом файле это указано в паспорте.</Note> : null}
+        <dl className="kv cols small">
+          <dt>Коммит движка</dt><dd className="mono">{commitShort(run.passport.git_commit)}</dd>
+          <dt>Отпечаток движка</dt><dd className={run.passport.engine_fingerprint ? "mono wrap" : "muted"}>{run.passport.engine_fingerprint ?? "не записан (прогон сделан до этапа 3Б)"}</dd>
+          <dt>SHA-256 документа</dt><dd className="mono wrap">{run.passport.document_sha256}</dd>
+        </dl>
         <p className="small" data-testid="provenance-note">{meta.provenance ?? "Происхождение не указано."}</p>
       </section>
     </>

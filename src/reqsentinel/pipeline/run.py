@@ -42,6 +42,7 @@ from ..models import (
     Status,
     UsageSummary,
 )
+from ..provenance import engine_fingerprint, loaded_engine_fingerprint
 from ..rubric import RUBRIC_VERSION, SET_IDS
 from .critic import STOP_ERRORS, critique
 from .decide import decide, order_and_number, summarise
@@ -67,6 +68,7 @@ VERDICT_RU = {
     SemanticVerdict.DUPLICATE: "дубликат другого замечания",
 }
 RULE_COUNT = len(RULE_IDS)
+loaded_engine_fingerprint()  # taken when the engine is imported, i.e. the code this process will run
 
 
 def git_revision(root: Path | None = None) -> tuple[str | None, bool | None]:
@@ -152,11 +154,19 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
         progress(f"Предупреждение: {warning}")
 
     commit, dirty = git_revision()
+    loaded = loaded_engine_fingerprint()
+    if loaded != engine_fingerprint():
+        # The process runs the engine it imported earlier; the files (and maybe the commit) changed since. The passport
+        # records the loaded engine and an unknown tree state, so the release check cannot accept this report.
+        dirty = None
+        progress("Предупреждение: файлы движка изменились после запуска процесса; происхождение отчёта не подтверждается "
+                 "(перезапустите сервер перед итоговым прогоном)")
     run_id = f"{started.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:6]}"
     passport = RunPassport(
         run_id=run_id, started_at=started.isoformat(timespec="seconds"), document_name=document.name,
         document_title=_title(document), document_sha256=document.sha256, document_format=document.format,
-        agent_version=__version__, git_commit=commit, git_dirty=dirty, mode=provider.mode, provider=provider.name,
+        agent_version=__version__, git_commit=commit, git_dirty=dirty, engine_fingerprint=loaded,
+        mode=provider.mode, provider=provider.name,
         model=provider.model, rubric_version=RUBRIC_VERSION,
     )
     run = AnalysisRun(passport=passport, document=document)

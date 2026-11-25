@@ -438,6 +438,8 @@ class RunPassport(BaseModel):
     agent_version: str
     git_commit: str | None = None
     git_dirty: bool | None = None
+    engine_fingerprint: str | None = Field(default=None, description="SHA-256 of the analysis engine files at the start "
+                                                                     "of the run (see reqsentinel.provenance).")
     mode: RunMode
     provider: str
     model: str

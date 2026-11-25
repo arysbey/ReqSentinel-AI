@@ -1,6 +1,7 @@
 import { useState } from "react";
-import { AssuranceTag, CategoryTag, Empty, RunScreen, SeverityTag } from "../components";
-import { SEVERITY_RANK, fmtNum } from "../labels";
+import { SEVERITIES } from "../analytics";
+import { AssuranceTag, CategoryTag, Empty, RunScreen, SegBar, SeverityTag } from "../components";
+import { SEVERITY_LABEL, SEVERITY_RANK, fmtNum } from "../labels";
 import { href } from "../router";
 import type { Finding, RunData } from "../types";
 
@@ -46,8 +47,20 @@ function Queue({ run, runId }: { run: RunData; runId: string }) {
       <div className="alert muted-alert small" role="note">
         Отметки статуса — локальные, хранятся только в этом браузере и в отчёт не попадают. Варианты ответа — предложения, решение принимает владелец требований.
       </div>
-      <p className="muted small num">Всего в очереди: {fmtNum(items.length)}</p>
-      <div className="stack">
+      <section className="card decision-summary" aria-label="Сводка очереди">
+        <div className="card-head">
+          <h2>Очередь: {fmtNum(items.length)}</h2>
+          <span className="muted small">по локальным отметкам этого браузера</span>
+        </div>
+        <SegBar label="Вопросы по локальной отметке" testId="decision-summary" parts={(Object.keys(ST_LABEL) as St[]).map((k) => ({
+          key: k, label: ST_LABEL[k], value: items.filter((f) => (marks[f.id] ?? "open") === k).length,
+          color: k === "done" ? "var(--ok)" : k === "progress" ? "var(--info)" : "var(--violet)",
+        }))} />
+        <p className="muted small num">
+          По важности: {SEVERITIES.filter((s) => items.some((f) => f.severity === s)).map((s) => SEVERITY_LABEL[s].toLowerCase() + " " + fmtNum(items.filter((f) => f.severity === s).length)).join(" · ")}
+        </p>
+      </section>
+      <div className="stack" data-tour="queue">
         {items.map((f) => {
           const q = f.owner_question;
           const sp = place(f);
