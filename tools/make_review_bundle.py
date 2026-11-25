@@ -1,8 +1,10 @@
-"""Build a review bundle:  python tools/make_review_bundle.py [--report DIR ...] [--eval DIR ...]
+"""Build a review bundle:  python tools/make_review_bundle.py [--report DIR ...] [--eval DIR ...] [--extra DIR ...]
 
 The bundle is a ZIP with (1) the tracked files of the current commit, (2) the output of tools/verify.py,
-(3) generated reports from the given directories (report.md / report.json only) and (4) evaluation runs
-(manifest, score and per-document predictions and reports; traces are left out). Earlier bundles are kept: the
+(3) generated reports from the given directories (report.md / report.json only), (4) evaluation runs
+(manifest, score and per-document predictions and reports; traces are left out) and (5) extras from directories
+inside artifacts/ — screenshots, HTML/PDF exports, the benchmark summary (images, PDF, HTML, MD, JSON; never
+traces). Binary extras are not text-scanned; every text file is. Earlier bundles are kept: the
 file name carries the commit. It never contains the
 environment file, the local Claude profile, organizer inputs, traces, caches or dependency directories, and it
 is scanned for credential-shaped strings before it is kept.
@@ -20,6 +22,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 OUT_DIR = ROOT / "review-bundle"
 FORBIDDEN_PARTS = (".claude-profile", "inputs", ".venv", ".cache", "node_modules", "__pycache__")
+EXTRA_SUFFIXES = (".png", ".pdf", ".html", ".md", ".json")
+EXTRA_MAX_BYTES = 8_000_000
+TEXT_SUFFIXES = (".html", ".md", ".json", ".txt", ".py", ".ts", ".tsx", ".css", ".toml", ".lock", ".yml", ".yaml")
 
 
 def load_guard():
@@ -33,6 +38,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--report", type=Path, action="append", default=[], help="directory with a generated report.md / report.json")
     parser.add_argument("--eval", type=Path, action="append", default=[], help="evaluation run directory (artifacts/eval/...)")
+    parser.add_argument("--extra", type=Path, action="append", default=[],
+                        help="directory inside artifacts/ whose screenshots, exports and summaries are added "
+                             f"({', '.join(EXTRA_SUFFIXES)}, up to {EXTRA_MAX_BYTES // 1_000_000} MB each)")
     args = parser.parse_args()
 
     commit = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
@@ -71,12 +79,22 @@ def main() -> int:
         for source in files:
             if source.is_file():
                 entries.append((f"evaluation/{directory.name}/{source.relative_to(directory).as_posix()}", source.read_bytes()))
+    artifacts = ROOT / "artifacts"
+    for directory in args.extra:
+        directory = directory.resolve()
+        if artifacts != directory and artifacts not in directory.parents:
+            raise SystemExit(f"extra directory must be inside artifacts/: {directory}")
+        for source in sorted(directory.rglob("*")):
+            if (source.is_file() and source.suffix.lower() in EXTRA_SUFFIXES and source.stat().st_size <= EXTRA_MAX_BYTES
+                    and "runs" not in source.relative_to(artifacts).parts):  # traces never leave the project
+                entries.append((f"extras/{source.relative_to(artifacts).as_posix()}", source.read_bytes()))
 
     for name, data in entries:  # nothing private and nothing credential-shaped may leave the project
         parts = name.split("/")
         if any(part in FORBIDDEN_PARTS for part in parts[1:2]) or parts[-1] == ".env":
             raise SystemExit(f"refusing to bundle a private path: {name}")
-        if len(data) < 2_000_000 and guard.find_secret(data.decode("utf-8", "ignore")):
+        textual = not name.startswith("extras/") or name.lower().endswith(TEXT_SUFFIXES)
+        if textual and len(data) < 2_000_000 and guard.find_secret(data.decode("utf-8", "ignore")):
             raise SystemExit(f"refusing to bundle {name}: it contains a credential-shaped string")
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as bundle:
         for name, data in entries:
