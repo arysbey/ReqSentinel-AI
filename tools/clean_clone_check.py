@@ -66,8 +66,9 @@ def main() -> int:
             problems.append(f"unit tests of the clone failed (exit {tests.returncode})")
         report = repo / "no-key-report.md"
         cli = subprocess.run([str(PYTHON), "-m", "reqsentinel", "review", "--input", "tests/fixtures/loyalty_cashback.md",
-                              "--output", str(report)], cwd=repo, env=env, capture_output=True, text=True)
-        if cli.returncode != EXIT_CONFIG or "GEMINI_API_KEY" not in cli.stderr:
+                              "--output", str(report)], cwd=repo, env=env, capture_output=True, text=True,
+                             encoding="utf-8", errors="replace")  # the CLI writes UTF-8; the console code page may differ
+        if cli.returncode != EXIT_CONFIG or "GEMINI_API_KEY" not in (cli.stderr or ""):
             problems.append(f"CLI without a key: exit {cli.returncode}, expected {EXIT_CONFIG} with a key hint")
         if report.exists():
             problems.append("CLI without a key wrote a report")
