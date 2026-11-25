@@ -1,7 +1,9 @@
-"""Build a review bundle:  python tools/make_review_bundle.py [--report DIR ...]
+"""Build a review bundle:  python tools/make_review_bundle.py [--report DIR ...] [--eval DIR ...]
 
-The bundle is a ZIP with (1) the tracked files of the current commit, (2) the output of tools/verify.py and
-(3) generated reports from the given directories (report.md / report.json only). It never contains the
+The bundle is a ZIP with (1) the tracked files of the current commit, (2) the output of tools/verify.py,
+(3) generated reports from the given directories (report.md / report.json only) and (4) evaluation runs
+(manifest, score and per-document predictions and reports; traces are left out). Earlier bundles are kept: the
+file name carries the commit. It never contains the
 environment file, the local Claude profile, organizer inputs, traces, caches or dependency directories, and it
 is scanned for credential-shaped strings before it is kept.
 """
@@ -30,6 +32,7 @@ def load_guard():
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--report", type=Path, action="append", default=[], help="directory with a generated report.md / report.json")
+    parser.add_argument("--eval", type=Path, action="append", default=[], help="evaluation run directory (artifacts/eval/...)")
     args = parser.parse_args()
 
     commit = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
@@ -58,6 +61,16 @@ def main() -> int:
             source = directory / name
             if source.is_file():
                 entries.append((f"generated-reports/{directory.name}/{name}", source.read_bytes()))
+    for directory in args.eval:
+        directory = directory.resolve()
+        if ROOT not in directory.parents:
+            raise SystemExit(f"evaluation directory must be inside the project: {directory}")
+        files = [directory / name for name in ("manifest.json", "score.md", "score.json")]
+        files += sorted(directory.glob("*/*.prediction.json")) + sorted(directory.glob("*/*.report.md"))
+        files += sorted(directory.glob("*/*.run.json"))
+        for source in files:
+            if source.is_file():
+                entries.append((f"evaluation/{directory.name}/{source.relative_to(directory).as_posix()}", source.read_bytes()))
 
     for name, data in entries:  # nothing private and nothing credential-shaped may leave the project
         parts = name.split("/")

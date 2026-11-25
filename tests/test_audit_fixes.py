@@ -226,6 +226,21 @@ def test_budget_exhausted_on_the_first_call_gives_an_incomplete_report_not_an_ex
     assert "АНАЛИЗ НЕ ЗАВЕРШЁН" in render_markdown(run) and "Бюджет исчерпан" in " ".join(run.passport.incomplete_reasons)
 
 
+def test_report_after_a_stopped_extraction_names_every_reason_and_lists_clean_sentences(tmp_path):
+    """Found in the live dev check of 25.11 (extraction got HTTP 503 five times): the critic line said "причина не
+    указана", the coverage line ended in "из них .", and unextracted sentences began with the closing "**" of the ID."""
+    path = tmp_path / "svc.md"
+    path.write_text("# Сервис\n\n## Требования\n\n* **КЛ-1.** Пациент должен видеть свободные слоты.\n\n"
+                    "## Интерфейс\n\n`GET /api/v1/appointments/{id}/cancel` отменяет запись.\n", encoding="utf-8")
+    error = errors.LLMUnavailable("Модель не ответила после 5 попыток (HTTP 503).", "Повторите позже.")
+    run = analyse(path, _settings(), MockProvider(_handler_failing("extract", error)))
+    report = render_markdown(run)
+    assert "причина не указана" not in report and "из них ." not in report
+    assert "роли блоков не определены" in report
+    assert run.uncovered_normative and all(not span.quote.startswith("*") for span in run.uncovered_normative)
+    assert run.uncovered_normative[0].quote.startswith("Пациент должен")
+
+
 def test_cli_exit_code_stays_incomplete_when_extraction_stops(tmp_path, monkeypatch):
     def refuse(self, **kwargs):
         raise errors.LLMQuotaError("Квота исчерпана.", "Повторите завтра.")

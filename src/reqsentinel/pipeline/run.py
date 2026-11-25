@@ -279,6 +279,8 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
         id="critic", title="Семантическая проверка кандидатов (критик + арифметика)", method="llm+rules",
         status=critic_status, stage="critic", unit_name="кандидатов", units_total=outcome.total, units_checked=outcome.checked,
         notes=outcome.problems, reason=(f"Остановлено: {outcome.error.code}" if outcome.error else
+                                        f"Не выполнялся: обращения к модели остановлены ({stop.code})."
+                                        if stop is not None and to_check else
                                         f"Не получен ответ критика по группам кандидатов: {outcome.failed_batches}."
                                         if outcome.failed_batches else
                                         "Кандидатов для проверки нет." if not to_check else None)))

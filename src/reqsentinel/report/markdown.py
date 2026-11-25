@@ -259,7 +259,8 @@ def render_markdown(run: AnalysisRun) -> str:
     for role in run.block_roles.values():
         roles[role] = roles.get(role, 0) + 1
     coverage = ", ".join(f"{ROLE_RU[role]} — {count}" for role, count in sorted(roles.items(), key=lambda item: -item[1]))
-    out += ["", f"Покрытие текста: всего блоков {summary.blocks_total}; из них {coverage}.", ""]
+    coverage = f"из них {coverage}" if coverage else "роли блоков не определены, потому что требования не выделены"
+    out += ["", f"Покрытие текста: всего блоков {summary.blocks_total}; {coverage}.", ""]
     unclassified = [block for block in run.document.blocks if run.block_roles.get(block.id) is BlockRole.UNCLASSIFIED]
     if unclassified:
         listed = "; ".join(f"{block.location()}: «{_text(shorten(block.text, 60))}»" for block in unclassified[:15])

@@ -129,7 +129,8 @@ def uncovered_normative(document: Document, requirements: list[Requirement], rol
         if roles.get(block.id) in (BlockRole.TEMPLATE, BlockRole.METADATA):
             continue
         for match in _SENTENCES.finditer(block.text):
-            sentence = match.group(0).strip()
+            # "**ID-1.** Text" splits after "ID-1."; the closing emphasis marks are not part of the sentence
+            sentence = match.group(0).strip().lstrip("*_ \t")
             if not sentence or not NORMATIVE.search(sentence):
                 continue
             start, end = match.span()
