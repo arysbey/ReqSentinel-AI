@@ -12,6 +12,7 @@ Candidates that fail are kept in the audit list with the reason and are not publ
 from __future__ import annotations
 
 from ..models import (
+    Block,
     Document,
     Evidence,
     Finding,
@@ -20,26 +21,46 @@ from ..models import (
     Requirement,
     Scope,
     Severity,
+    SourceSpan,
     Verification,
 )
-from ..textnorm import expand_to_markup, locate, normalize
+from ..textnorm import expand_to_markup, expand_to_sentence, locate, normalize
 from .extract import span_for
 from .wire import WireEvidence, WireFinding, WireOwnerQuestion, WireSetFinding
 
 PAIR_TYPES = {FindingType.CONTRADICTION, FindingType.INCONSISTENCY}
+MIN_QUOTE = 8  # normalised characters; shorter quotes are accepted only as a whole block or table cell
 MIN_FALLBACK_QUOTE = 12  # normalised characters needed before a quote may be re-attached to another block
 LOW_CONFIDENCE = 0.5
 
 
+def _specific_enough(block: Block, quote: str) -> bool:
+    """A quote must be long enough to identify a place, unless it is the whole block or a whole table cell."""
+    normalised = normalize(quote)
+    if len(normalised) >= MIN_QUOTE:
+        return True
+    return normalised == normalize(block.text) or any(normalised == normalize(cell) for cell in block.cells or [])
+
+
+def _published_span(document: Document, block: Block, found: tuple[int, int]) -> SourceSpan:
+    """The printed quote is the full sentence around the match, cut from the source text."""
+    start, end = expand_to_sentence(block.text, *found)
+    start, end = expand_to_markup(block.text, start, end)
+    return span_for(document, block, start, end)
+
+
 def verify_evidence(document: Document, item: WireEvidence) -> Evidence:
-    block_id = item.block_id.strip().strip("[]")
+    block_id = item.block_id.strip().strip("[]")[:60]
     evidence = Evidence(block_id=block_id, claimed_quote=item.quote)
     block = document.block(block_id)
     if block is not None:
         found = locate(block.text, item.quote)
+        if found and not _specific_enough(block, item.quote):
+            evidence.reason = (f"Цитата из блока {block_id} слишком короткая, чтобы однозначно указывать на место "
+                               f"(меньше {MIN_QUOTE} знаков и не целая ячейка или блок).")
+            return evidence
         if found:
-            start, end = expand_to_markup(block.text, *found)
-            evidence.verified, evidence.span = True, span_for(document, block, start, end)
+            evidence.verified, evidence.span = True, _published_span(document, block, found)
             return evidence
     # The fragment is not in the cited block. Accept it only if it occurs in exactly one block of the document.
     if len(normalize(item.quote)) >= MIN_FALLBACK_QUOTE:
@@ -47,9 +68,8 @@ def verify_evidence(document: Document, item: WireEvidence) -> Evidence:
         matches = [(candidate, found) for candidate, found in matches if found]
         if len(matches) == 1:
             candidate, found = matches[0]
-            start, end = expand_to_markup(candidate.text, *found)
             evidence.block_id = candidate.id
-            evidence.verified, evidence.span = True, span_for(document, candidate, start, end)
+            evidence.verified, evidence.span = True, _published_span(document, candidate, found)
             evidence.reason = f"Фрагмент найден в блоке {candidate.id}, а не в указанном моделью {block_id}; ссылка исправлена."
             return evidence
     evidence.reason = (f"Блок {block_id} отсутствует в документе." if block is None
@@ -133,8 +153,22 @@ def verify_requirement_finding(document: Document, wire: WireFinding, requiremen
     finding = _finalise(document, finding, requirements, {})
     finding.requirement_ids = [requirement.id]
     if finding.published and not any(span.block_id in requirement.block_ids for span in finding.verified_spans):
-        finding.verification_notes.append("Цитаты взяты не из текста самого требования, а из других мест документа.")
+        finding.verification = Verification.REJECTED
+        finding.verification_notes.append(
+            f"Ни одна подтверждённая цитата не относится к тексту требования {requirement.id}: замечание к требованию "
+            "должно опираться на его собственную формулировку — кандидат не опубликован.")
     return finding
+
+
+def out_of_scope_candidate(wire: WireFinding, reason: str) -> Finding:
+    """Audit record for an answer the model gave about something it was not asked about."""
+    return Finding(
+        scope=Scope.REQUIREMENT, criterion=wire.criterion.value, type=wire.type, severity=wire.severity,
+        title=" ".join(wire.title.split()), explanation=wire.explanation.strip(),
+        requirement_ids=[], evidence=[Evidence(block_id=item.block_id[:60], claimed_quote=item.quote, reason="Не проверялась.")
+                                      for item in wire.evidence],
+        confidence=wire.confidence, verification=Verification.REJECTED, verification_notes=[reason],
+    )
 
 
 def verify_set_finding(document: Document, wire: WireSetFinding, requirements: dict[str, Requirement],
@@ -156,7 +190,9 @@ def deduplicate(findings: list[Finding]) -> tuple[list[Finding], list[Finding]]:
     kept: dict[tuple, Finding] = {}
     dropped: list[Finding] = []
     for finding in findings:
-        key = (finding.scope, finding.criterion, tuple(sorted({span.block_id for span in finding.verified_spans})),
+        # Same claim = same criterion and defect type about the same quoted places.
+        key = (finding.scope, finding.criterion, finding.type,
+               tuple(sorted({(span.block_id, normalize(span.quote)) for span in finding.verified_spans})),
                tuple(finding.requirement_ids) if finding.scope is Scope.REQUIREMENT else ())
         current = kept.get(key)
         if current is None:
@@ -165,6 +201,7 @@ def deduplicate(findings: list[Finding]) -> tuple[list[Finding], list[Finding]]:
         better, worse = (finding, current) if rank[finding.severity] < rank[current.severity] else (current, finding)
         better.requirement_ids = sorted(dict.fromkeys([*better.requirement_ids, *worse.requirement_ids]))
         worse.verification = Verification.REJECTED
+        worse.duplicate = True
         worse.verification_notes.append(f"Дубликат: то же замечание по тем же местам документа уже учтено («{better.title}»).")
         kept[key] = better
         dropped.append(worse)

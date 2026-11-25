@@ -13,7 +13,7 @@ from ..models import (
 )
 from ..rubric import INDIVIDUAL_IDS, SET_IDS
 from .prompts import SYSTEM, review_prompt, set_review_prompt
-from .verify import LOW_CONFIDENCE, verify_requirement_finding, verify_set_finding
+from .verify import LOW_CONFIDENCE, out_of_scope_candidate, verify_requirement_finding, verify_set_finding
 from .wire import WireReview, WireSetReview
 
 FULL_CONTEXT_CHAR_LIMIT = 120_000  # documents up to this size are always shown to the model in full
@@ -49,7 +49,10 @@ def review_requirements(client: StructuredClient, document: Document, requiremen
                     model_status[(requirement_id, criterion)] = getattr(entry.statuses, criterion)
         for item in wire.findings:
             if item.requirement_id.strip() not in batch_ids:
-                continue  # the model answered about a requirement it was not asked about
+                candidates.append(out_of_scope_candidate(
+                    item, f"Модель дала замечание по требованию «{item.requirement_id.strip()[:40]}», которого не было в "
+                          f"запрошенной группе ({stage}) — кандидат не рассматривался."))
+                continue
             candidates.append(verify_requirement_finding(document, item, by_id, {}))
 
     reviews: list[RequirementReview] = []

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from ..errors import LLMError
 from ..models import RunMode
-from .base import RawResponse, request_hash
+from .base import RawResponse, request_hash, usable_trace
 
 Handler = Callable[[str, str, str], "str | dict"]
 
@@ -46,11 +46,19 @@ class ReplayProvider:
         if not files:
             raise LLMError(f"В каталоге трассировки нет записей: {trace_dir}", "Укажите каталог трассировки живого прогона.")
         for file in files:
-            record = json.loads(file.read_text(encoding="utf-8"))
-            if record.get("mode") != str(RunMode.LIVE) or record.get("validation_error"):
+            try:
+                record = json.loads(file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue  # a damaged trace file is skipped; the missing answer is reported when it is needed
+            if not usable_trace(record):
                 continue
             self._answers[record["request_sha256"]] = record
             self.model = record.get("model", self.model)
+        if not self._answers:
+            raise LLMError(
+                f"В каталоге {trace_dir} нет пригодных записей живого прогона (файлы повреждены, изменены или относятся к другому режиму).",
+                "Укажите каталог трассировки успешного живого прогона или выполните живой прогон заново.",
+            )
         self.name = f"replay записи живого прогона ({trace_dir.name})"
 
     def generate(self, *, stage: str, system: str, prompt: str, schema: dict) -> RawResponse:

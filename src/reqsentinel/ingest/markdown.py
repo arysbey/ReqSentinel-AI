@@ -1,6 +1,8 @@
 """Markdown → canonical blocks with heading ancestry, tables, lists, code and 1-based line ranges."""
 from __future__ import annotations
 
+import re
+
 from markdown_it import MarkdownIt
 
 from ..models import Block, BlockKind, Section
@@ -49,8 +51,12 @@ class _Builder:
         return block
 
 
+# e.g. "FR-12. ...", "**НФТ-3:** ...", "REQ_7) ..." — a statement that carries its own identifier
+_LABELLED_LINE = re.compile(r"^\s*[*_]{0,2}[A-Za-zА-Яа-яЁё]{1,8}[-_ ]?\d{1,4}(?:\.\d+)*[.:)][*_]{0,2}\s+\S")
+
+
 def _split_hard_breaks(content: str, first_line: int, last_line: int) -> list[tuple[str, int, int]]:
-    """Split a paragraph at hard line breaks so that each physical statement keeps its own line range."""
+    """Split a paragraph at hard line breaks and before labelled lines so each statement keeps its own line range."""
     lines = content.split("\n")
     if len(lines) != last_line - first_line + 1:  # lazy continuation etc.: keep one block, do not guess
         return [(" ".join(line.strip() for line in lines), first_line, last_line)]
@@ -59,7 +65,8 @@ def _split_hard_breaks(content: str, first_line: int, last_line: int) -> list[tu
     start = first_line
     for offset, line in enumerate(lines):
         number = first_line + offset
-        hard_break = line.endswith("  ") or line.endswith("\\")
+        following = lines[offset + 1] if offset + 1 < len(lines) else ""
+        hard_break = line.endswith("  ") or line.endswith("\\") or bool(_LABELLED_LINE.match(following))
         buffer.append(line.rstrip("\\").strip())
         if hard_break or offset == len(lines) - 1:
             text = " ".join(piece for piece in buffer if piece)

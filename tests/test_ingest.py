@@ -153,10 +153,41 @@ def test_pdf_pages_headings_and_lists():
     assert second_page[0].kind is BlockKind.HEADING and second_page[1].section_path == ["Interfaces"]
 
 
+def test_browser_printed_cyrillic_pdf_keeps_text_structure_and_pages():
+    """tests/fixtures/loyalty_cashback.pdf is the synthetic Markdown fixture printed to PDF by a browser."""
+    document = load_document(FIXTURES / "loyalty_cashback.pdf")
+    assert document.format == "pdf" and document.pages == 1 and document.extraction_complete and not document.warnings
+    headings = [block.text for block in document.blocks if block.kind is BlockKind.HEADING]
+    assert headings == ["Кэшбэк за покупки по карте", "Цель", "Функциональные требования", "Нефункциональные требования",
+                        "Критерии приёмки", "Согласование"]
+    texts = {block.text: block for block in document.blocks}
+    limit = texts["FR-3. Максимальный кэшбэк за календарный месяц составляет 5 000 ₸."]
+    assert limit.page == 1 and limit.section_path == ["Кэшбэк за покупки по карте", "Функциональные требования"]
+    assert limit.location().startswith("стр. 1, строка")
+    assert any("Покупка на 10 000 ₸" in block.text and "Начислено 100 ₸ кэшбэка" in block.text for block in document.blocks)
+
+
 def test_pdf_without_text_layer_is_not_analysed(tmp_path):
     with pytest.raises(errors.NoExtractableText) as caught:
         load_document(write(tmp_path, "scan.pdf", make_pdf([[], []])))
     assert "скан" in caught.value.message
+
+
+def test_scanned_pdf_with_only_page_footers_is_not_analysed(tmp_path):
+    scan = make_pdf([[("Page 1 of 2", 9)], [("Page 2 of 2", 9)]], scanned=True)
+    with pytest.raises(errors.NoExtractableText):
+        load_document(write(tmp_path, "scan-with-footers.pdf", scan))
+    mixed = make_pdf([[("The system shall log every payment and keep the log for five years.", 11)], [("Page 2", 9)]], scanned=True)
+    document = load_document(write(tmp_path, "mixed.pdf", mixed))
+    assert not document.extraction_complete and any("страницах: 2" in warning for warning in document.warnings)
+
+
+def test_labelled_lines_without_blank_lines_become_separate_blocks(tmp_path):
+    source = "# Spec\n\nFR-1. The limit is stored.\nFR-2. The limit is shown\non the settings screen.\n**NFR-3:** Response within 2 s.\n"
+    document = load_document(write(tmp_path, "tight.md", source))
+    blocks = [(block.text, block.line_start, block.line_end) for block in document.blocks[1:]]
+    assert blocks == [("FR-1. The limit is stored.", 3, 3), ("FR-2. The limit is shown on the settings screen.", 4, 5),
+                      ("**NFR-3:** Response within 2 s.", 6, 6)]
 
 
 def test_pdf_with_some_empty_pages_is_flagged_partial(tmp_path):

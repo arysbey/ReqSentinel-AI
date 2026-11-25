@@ -5,11 +5,14 @@ What it enforces
   * Write/Edit stay inside the project (plus the session scratchpad and this project's memory folder).
   * Organizer originals under inputs/ are read-only; `.env`, the local Claude profile and `.git` internals
     are never written by tools; `.env` and the profile are never read.
+  * Changing the harness itself (.claude/settings*.json, .claude/hooks/, .claude/launch.py) needs the user's consent.
   * Tool input must not contain credentials (API keys, tokens, private keys).
-  * Shell commands that publish, touch global configuration, install globally, reach sibling projects,
-    print secrets or overwrite protected files are denied; destructive-but-local commands ask the user.
+  * Shell commands that publish, touch global configuration, install globally, reach sibling projects or
+    credential folders, mention `.env`, print secrets or overwrite protected files are denied;
+    destructive-but-local commands ask the user.
   * `git commit` is refused when the staged changes contain secrets or protected paths.
   * After every shell command the organizer files are re-hashed; a mismatch stops the session loudly.
+  * If the guard itself fails, the user is asked instead of the action passing silently.
 
 What it is NOT: an operating-system sandbox. Shell text is matched heuristically; a script started by an
 allowed command (python, uv, pytest) runs with the user's full rights and is not inspected. See docs/HARNESS.md.
@@ -42,12 +45,18 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("закрытый ключ", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY")),
 ]
 SECRET_NAME = r"[A-Za-z_]*(?:API_?KEY|TOKEN|SECRET|PASSWORD)[A-Za-z_]*"
-ENV_FILE = r"(?:^|[\s/\\\"'=])\.env(?!\.example)(?![\w-])"
+ENV_FILE = re.compile(r"(?:^|[\s/\\\"'=@<>(])\.env(?!\.example)(?![\w-])", re.IGNORECASE)
+ENV_SAFE_HEADS = {"ls", "dir", "test", "[", "[[", "stat", "git"}  # may name .env without revealing or changing it
+ENV_SAFE_GIT = {"check-ignore", "status", "ls-files", "log"}
 
-# Paths relative to the project root (POSIX form, lower case) that tools must not write / read.
+# Paths relative to the project root (POSIX form, lower case).
 WRITE_PROTECTED = ("inputs/official/", "inputs/kickoff-transcript.txt", "inputs/sha256sums", ".claude-profile/", ".git/")
 READ_PROTECTED = (".claude-profile/",)
+HARNESS_FILES = (".claude/settings.json", ".claude/settings.local.json", ".claude/hooks/", ".claude/launch.py")
 PROTECTED_MARKERS = ("inputs/official", "kickoff-transcript", "inputs/sha256sums", ".claude-profile")
+# Folders in the user's home that hold credentials or global tool configuration.
+SENSITIVE_HOME = (".ssh", ".aws", ".azure", ".gnupg", ".kube", ".docker", ".claude", ".config/gh", ".config/gcloud",
+                  ".git-credentials", ".netrc", ".npmrc", ".pypirc")
 
 DESTRUCTIVE_HEADS = {
     "rm", "rmdir", "rd", "del", "erase", "mv", "move", "tee", "truncate", "shred", "chmod", "chown", "touch", "ln", "mklink",
@@ -70,8 +79,6 @@ DENY_COMMANDS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\b(?:winget|choco|scoop)\s+(?:install|upgrade|uninstall)\b", re.I), "системная установка программ запрещена"),
     (re.compile(r"\bclaude(?:\.exe)?[\"']?\s+(?:update|install|mcp\s+add|plugin\s+(?:install|marketplace)|config\s+set)\b", re.I), "глобальная конфигурация Claude Code не изменяется"),
     (re.compile(r"(?:^|[;&|\n]\s*)(?:format|diskpart|bcdedit|shutdown)\s|\breg\s+(?:add|delete)\b", re.I), "системная команда запрещена"),
-    (re.compile(r"\bgit\s+add\b[^|;&\n]*" + ENV_FILE, re.I), "файл .env не добавляется в Git"),
-    (re.compile(r"\b(?:cat|type|more|less|head|tail|gc|Get-Content|bat|nl|strings|xxd|Select-String|grep|rg|sed|awk|source)\b[^|;&\n]*" + ENV_FILE, re.I), "содержимое .env не выводится"),
     (re.compile(r"\b(?:echo|printf|printenv|Write-Output|Write-Host)\b[^|;&\n]*(?:\$\{?|\$env:|%)" + SECRET_NAME, re.I), "значения секретов из окружения не выводятся"),
     (re.compile(r"(?:^|[;&|\n]\s*)(?:env|printenv|set|export\s+-p)\s*(?:$|[;&|\n])|\b(?:Get-ChildItem|gci|dir|ls)\s+env:\s*(?:$|[;&|\n])", re.I), "полный вывод переменных окружения раскрывает ключи"),
 ]
@@ -102,7 +109,7 @@ def project_root() -> Path:
 
 def to_native(raw: str) -> str:
     """Accept Git Bash (/c/Users/..), WSL (/mnt/c/..) and Windows spellings."""
-    raw = raw.strip().strip("\"'")
+    raw = raw.strip().strip("\"'").replace("\x00", "")
     for variable in ("$HOME", "${HOME}", "$env:USERPROFILE", "%USERPROFILE%"):
         raw = raw.replace(variable, "~")
     raw = os.path.expanduser(raw)
@@ -119,7 +126,7 @@ def resolve(raw: str, cwd: Path) -> Path:
         path = cwd / path
     try:
         return path.resolve(strict=False)
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError):
         return Path(os.path.abspath(path))
 
 
@@ -159,6 +166,18 @@ def protected_for_write(target: Path, root: Path) -> bool:
     return is_env_file(target) or key == "inputs" or any(key == item.rstrip("/") or key.startswith(item) for item in WRITE_PROTECTED)
 
 
+def is_harness_file(target: Path, root: Path) -> bool:
+    if not inside(target, root):
+        return False
+    key = relative_key(target, root)
+    return any(key == item or (item.endswith("/") and key.startswith(item)) for item in HARNESS_FILES)
+
+
+def in_sensitive_home(target: Path) -> bool:
+    home = Path.home()
+    return any(inside(target, home / Path(item)) for item in SENSITIVE_HOME)
+
+
 # ----------------------------------------------------------------------------- decisions
 
 
@@ -175,9 +194,21 @@ def find_secret(text: str) -> str | None:
     return None
 
 
+def written_text(tool_input: dict) -> str:
+    parts = [str(tool_input.get(field, "")) for field in ("content", "new_string", "new_source")]
+    for edit in tool_input.get("edits") or []:  # MultiEdit
+        if isinstance(edit, dict):
+            parts.append(str(edit.get("new_string", "")))
+    return "\n".join(parts)
+
+
 def check_file_tool(payload: dict, root: Path, cwd: Path, write: bool) -> None:
     tool_input = payload.get("tool_input") or {}
     raw = tool_input.get("file_path") or tool_input.get("notebook_path") or tool_input.get("path")
+    if write:
+        label = find_secret(written_text(tool_input))
+        if label:
+            decide("PreToolUse", "deny", f"в записываемом тексте обнаружен секрет ({label}). Секреты хранятся только в .env.")
     if not raw:
         return
     target = resolve(str(raw), cwd)
@@ -189,17 +220,16 @@ def check_file_tool(payload: dict, root: Path, cwd: Path, write: bool) -> None:
             decide("PreToolUse", "deny", f"исходные материалы организаторов и служебные каталоги неизменяемы: {key}")
         if not write and any(key.startswith(item) for item in READ_PROTECTED):
             decide("PreToolUse", "deny", f"каталог локального профиля Claude не читается: {key}")
+        if write and is_harness_file(target, root):
+            decide("PreToolUse", "ask", f"изменяется защитный харнесс проекта ({key}): нужно согласие пользователя")
     elif any(inside(target, extra) for extra in session_roots(payload, root, write)):
         pass
     elif write:
         decide("PreToolUse", "deny", f"запись за пределами проекта запрещена: {target}")
+    elif in_sensitive_home(target):
+        decide("PreToolUse", "deny", f"каталоги с учётными данными и глобальной конфигурацией не читаются: {target}")
     else:
         decide("PreToolUse", "ask", f"чтение файла за пределами проекта: {target}")
-    if write:
-        content = "\n".join(str(tool_input.get(field, "")) for field in ("content", "new_string", "new_source"))
-        label = find_secret(content)
-        if label:
-            decide("PreToolUse", "deny", f"в записываемом тексте обнаружен секрет ({label}). Секреты хранятся только в .env.")
 
 
 def staged_problem(root: Path) -> str | None:
@@ -228,16 +258,21 @@ def tokens_of(segment: str) -> list[str]:
         return segment.split()
 
 
+def head_of(tokens: list[str]) -> tuple[str, list[str]]:
+    while tokens and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tokens[0]):
+        tokens = tokens[1:]  # VAR=value prefixes
+    if not tokens:
+        return "", []
+    return re.split(r"[\\/]", tokens[0])[-1].casefold().removesuffix(".exe"), tokens
+
+
 def write_targets(command: str) -> list[str]:
     """Arguments that a command would create, change or delete (best effort, per simple command)."""
     targets: list[str] = [match.group(1) for match in REDIRECT.finditer(command)]
     for segment in SEGMENT_SPLIT.split(command):
-        tokens = tokens_of(segment.strip())
-        while tokens and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tokens[0]):
-            tokens = tokens[1:]  # VAR=value prefixes
-        if not tokens:
+        head, tokens = head_of(tokens_of(segment.strip()))
+        if not head:
             continue
-        head = re.split(r"[\\/]", tokens[0])[-1].casefold().removesuffix(".exe")
         arguments = [token for token in tokens[1:] if not re.fullmatch(r"-{1,2}[\w-]+|/[A-Za-z?]", token)]
         if head in DESTRUCTIVE_HEADS:
             targets += arguments
@@ -248,6 +283,18 @@ def write_targets(command: str) -> list[str]:
         elif head == "git" and len(tokens) > 1 and tokens[1].casefold() in GIT_REWRITERS:
             targets += [token for token in arguments[1:] if token != "--"]
     return targets
+
+
+def mentions_env_file(command: str) -> bool:
+    """True when a simple command names a `.env` file and is not one of the few commands that only test for it."""
+    for segment in SEGMENT_SPLIT.split(command):
+        if not ENV_FILE.search(segment):
+            continue
+        head, tokens = head_of(tokens_of(segment.strip()))
+        if head in ENV_SAFE_HEADS and (head != "git" or (len(tokens) > 1 and tokens[1].casefold() in ENV_SAFE_GIT)):
+            continue
+        return True
+    return False
 
 
 def absolute_paths(command: str) -> list[str]:
@@ -273,6 +320,9 @@ def check_command(payload: dict, root: Path, cwd: Path) -> None:
     for pattern, reason in DENY_COMMANDS:
         if pattern.search(command):
             decide("PreToolUse", "deny", reason)
+    if mentions_env_file(command):
+        decide("PreToolUse", "deny", "команда обращается к файлу .env: его содержимое не читается, не выводится, не копируется "
+                                     "и не изменяется инструментами")
 
     allowed = session_roots(payload, root, write=True)
     ask_reason: str | None = None
@@ -284,17 +334,23 @@ def check_command(payload: dict, root: Path, cwd: Path) -> None:
         if any(marker in flat for marker in PROTECTED_MARKERS) or protected_for_write(target, root):
             decide("PreToolUse", "deny", f"команда изменяет защищённый путь ({raw}): исходные материалы организаторов, "
                                          ".env и локальный профиль Claude неизменяемы")
-        if not inside(target, root) and not any(inside(target, item) for item in allowed):
+        if is_harness_file(target, root):
+            ask_reason = ask_reason or f"команда изменяет защитный харнесс проекта: {raw}"
+        elif not inside(target, root) and not any(inside(target, item) for item in allowed):
             ask_reason = ask_reason or f"команда изменяет файл вне проекта: {target}"
 
+    readable = session_roots(payload, root, write=False)
     for raw in absolute_paths(command):
         flat = raw.replace("\\", "/").casefold()
         if re.fullmatch(r"/[a-z?]", flat) or flat.startswith("/dev/") or (os.name == "nt" and flat.startswith(VIRTUAL_ROOTS)):
             continue  # a switch such as /s, or a virtual POSIX path
         target = resolve(raw, cwd)
-        if inside(target, root) or target == root.parent or not inside(target, root.parent):
+        if inside(target, root) or any(inside(target, item) for item in readable):
             continue
-        decide("PreToolUse", "deny", f"обращение к соседнему проекту или файлу рядом с проектом запрещено: {target}")
+        if in_sensitive_home(target):
+            decide("PreToolUse", "deny", f"каталоги с учётными данными и глобальной конфигурацией недоступны: {target}")
+        if target != root.parent and inside(target, root.parent):
+            decide("PreToolUse", "deny", f"обращение к соседнему проекту или файлу рядом с проектом запрещено: {target}")
 
     if re.search(r"\bgit\s+(?:[-\w=.\"' ]+\s+)?commit\b", command, re.I):
         problem = staged_problem(root)
@@ -330,21 +386,28 @@ def main() -> None:
     try:
         payload = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace") or "{}")
     except ValueError:
-        sys.exit(0)  # nothing to judge; never block the session on malformed hook input
+        sys.exit(0)  # no tool call can be identified in the input: there is nothing to judge
     if not isinstance(payload, dict):
         sys.exit(0)
-    root = project_root()
-    cwd = resolve(str(payload.get("cwd") or root), root)
     event = payload.get("hook_event_name") or "PreToolUse"
     tool = payload.get("tool_name") or ""
-    if event == "PostToolUse":
-        check_originals(root)
-    elif tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
-        check_file_tool(payload, root, cwd, write=True)
-    elif tool == "Read":
-        check_file_tool(payload, root, cwd, write=False)
-    elif tool in ("Bash", "PowerShell"):
-        check_command(payload, root, cwd)
+    try:
+        root = project_root()
+        cwd = resolve(str(payload.get("cwd") or root), root)
+        if event == "PostToolUse":
+            check_originals(root)
+        elif tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+            check_file_tool(payload, root, cwd, write=True)
+        elif tool in ("Read", "Grep", "Glob"):
+            check_file_tool(payload, root, cwd, write=False)
+        elif tool in ("Bash", "PowerShell"):
+            check_command(payload, root, cwd)
+    except SystemExit:
+        raise
+    except Exception as exc:  # noqa: BLE001 - the guard must fail safe: ask the user instead of letting the call pass
+        if event == "PreToolUse":
+            decide("PreToolUse", "ask", f"защитный хук не смог проверить вызов ({type(exc).__name__}); подтвердите действие вручную")
+        sys.exit(0)
 
 
 if __name__ == "__main__":

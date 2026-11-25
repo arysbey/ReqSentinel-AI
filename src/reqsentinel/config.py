@@ -10,8 +10,8 @@ from pathlib import Path
 
 from .errors import ConfigError
 
-DEFAULT_MODEL = "gemini-3.5-flash-lite"
-DEFAULT_FALLBACK_MODELS = ("gemini-3.6-flash", "gemini-3.1-flash-lite")
+DEFAULT_MODEL = "gemini-3.6-flash"
+DEFAULT_FALLBACK_MODELS = ("gemini-4-hydrogen", "gemini-3.5-flash-lite")
 THINKING_LEVELS = {"minimal", "low", "medium", "high", "xhigh"}
 
 

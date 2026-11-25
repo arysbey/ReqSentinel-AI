@@ -215,6 +215,7 @@ class Finding(BaseModel):
     origin: Origin = Origin.LLM
     verification: Verification = Verification.REJECTED
     verification_notes: list[str] = Field(default_factory=list)
+    duplicate: bool = Field(default=False, description="Rejected only because the same claim is already published.")
 
     @property
     def verified_spans(self) -> list[SourceSpan]:

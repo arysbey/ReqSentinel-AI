@@ -47,9 +47,10 @@ def check_output(output: Path, input_path: Path) -> None:
 def save_reports(run: AnalysisRun, output: Path, json_output: Path | None) -> None:
     from .report.markdown import render_markdown
 
-    write_atomic(output, render_markdown(run))
-    if json_output is not None:
+    report = render_markdown(run)
+    if json_output is not None:  # the report is written last: its presence means the whole result was saved
         write_atomic(json_output, run.model_dump_json(indent=2))
+    write_atomic(output, report)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -86,6 +87,8 @@ def _review(args: argparse.Namespace) -> int:
     if json_output is not None and json_output.resolve() == output.resolve():
         json_output = output.with_name(output.name + ".json")
     check_output(output, args.input)
+    if json_output is not None:
+        check_output(json_output, args.input)
 
     def progress(message: str) -> None:
         if not args.quiet:

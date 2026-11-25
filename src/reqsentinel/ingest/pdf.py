@@ -18,6 +18,18 @@ _LIST_START = re.compile(r"^(?:[•●▪◦‣·*\-–—]|\(?\d{1,3}[.)]|[A-Za
 _BULLET = re.compile(r"^([•●▪◦‣·*\-–—]|\(?\d{1,3}[.)])\s+")
 _SENTENCE_END = (".", "!", "?", ":", ";", "…", "»", '"', ")")
 _MIN_PAGE_CHARS = 8
+_MIN_SCAN_PAGE_CHARS = 60  # a page with an image and less text than this is treated as a scan
+
+
+def _has_images(page) -> bool:
+    try:
+        resources = page.get("/Resources")
+        resources = resources.get_object() if resources is not None else {}
+        xobjects = resources.get("/XObject")
+        xobjects = xobjects.get_object() if xobjects is not None else {}
+        return any(xobjects[name].get_object().get("/Subtype") == "/Image" for name in xobjects)
+    except Exception:  # noqa: BLE001 - a damaged resource dictionary must not abort text extraction
+        return False
 
 
 def _page_lines(page) -> list[tuple[str, float]]:
@@ -101,7 +113,9 @@ def parse_pdf(data: bytes) -> tuple[list[Block], list[Section], int, list[str], 
         except Exception as exc:  # noqa: BLE001 - page-level damage is reported, not fatal
             lines = []
             warnings.append(f"Страница {number}: ошибка извлечения текста ({type(exc).__name__}).")
-        if sum(len(text) for text, _ in lines) < _MIN_PAGE_CHARS:
+        characters = sum(len(text) for text, _ in lines)
+        # A scanned page often still carries a short text footer or page number: do not mistake it for content.
+        if characters < _MIN_PAGE_CHARS or (characters < _MIN_SCAN_PAGE_CHARS and _has_images(reader.pages[number - 1])):
             unreadable.append(number)
             lines = []
         pages.append(lines)

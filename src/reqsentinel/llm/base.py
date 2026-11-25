@@ -155,7 +155,8 @@ class StructuredClient:
             "model": response.model or self.provider.model, "model_version": response.model_version,
             "resumed": response.from_cache,
             "request_sha256": request_hash(response.model or self.provider.model, system, prompt),
-            "system": system, "prompt": prompt, "response_text": response.text, "validation_error": error,
+            "system": system, "prompt": prompt, "response_text": response.text,
+            "response_sha256": hashlib.sha256(response.text.encode("utf-8")).hexdigest(), "validation_error": error,
             "usage": {"prompt": response.prompt_tokens, "output": response.output_tokens,
                       "thinking": response.thinking_tokens, "total": response.total_tokens},
             "attempts": response.attempts,
@@ -172,9 +173,20 @@ def load_resume(trace_root: Path) -> dict[str, dict]:
             record = json.loads(file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if record.get("mode") == str(RunMode.LIVE) and not record.get("validation_error") and record.get("response_text"):
+        if usable_trace(record):
             answers[record["request_sha256"]] = record
     return answers
+
+
+def usable_trace(record) -> bool:
+    """A recorded LIVE answer that passed validation and whose text still matches its recorded hash."""
+    if not isinstance(record, dict) or record.get("mode") != str(RunMode.LIVE) or record.get("validation_error"):
+        return False
+    text = record.get("response_text")
+    if not isinstance(text, str) or not text or not isinstance(record.get("request_sha256"), str):
+        return False
+    recorded = record.get("response_sha256")
+    return recorded is None or recorded == hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def request_hash(model: str, system: str, prompt: str) -> str:

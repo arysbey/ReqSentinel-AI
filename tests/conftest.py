@@ -125,10 +125,13 @@ def cashback_provider() -> MockProvider:
     return MockProvider(cashback_answers)
 
 
-def make_pdf(pages: list[list[tuple[str, int]]], password: str | None = None) -> bytes:
-    """Build a small text PDF with pypdf: each page is a list of (line, font size). Latin text only (Helvetica)."""
+def make_pdf(pages: list[list[tuple[str, int]]], password: str | None = None, scanned: bool = False) -> bytes:
+    """Build a small text PDF with pypdf: each page is a list of (line, font size). Latin text only (Helvetica).
+
+    `scanned=True` adds a full-page image to every page, as a scanner would.
+    """
     from pypdf import PdfWriter
-    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject
 
     writer = PdfWriter()
     font = DictionaryObject({NameObject("/Type"): NameObject("/Font"), NameObject("/Subtype"): NameObject("/Type1"),
@@ -145,7 +148,15 @@ def make_pdf(pages: list[list[tuple[str, int]]], password: str | None = None) ->
         stream = DecodedStreamObject()
         stream.set_data("\n".join(commands).encode("latin-1"))
         page[NameObject("/Contents")] = writer._add_object(stream)
-        page[NameObject("/Resources")] = DictionaryObject({NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref})})
+        resources = DictionaryObject({NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref})})
+        if scanned:
+            image = DecodedStreamObject()
+            image.set_data(b"\x80")
+            image.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Image"),
+                          NameObject("/Width"): NumberObject(1), NameObject("/Height"): NumberObject(1),
+                          NameObject("/ColorSpace"): NameObject("/DeviceGray"), NameObject("/BitsPerComponent"): NumberObject(8)})
+            resources[NameObject("/XObject")] = DictionaryObject({NameObject("/Im1"): writer._add_object(image)})
+        page[NameObject("/Resources")] = resources
     if password:
         writer.encrypt(password)
     buffer = io.BytesIO()

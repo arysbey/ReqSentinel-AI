@@ -53,7 +53,7 @@ class WireExtraction(BaseModel):
 
 
 class WireEvidence(BaseModel):
-    block_id: str
+    block_id: Label
     quote: Note = Field(min_length=1)
 
 
@@ -64,7 +64,7 @@ class WireOwnerQuestion(BaseModel):
 
 
 class WireFinding(BaseModel):
-    requirement_id: str
+    requirement_id: Label
     criterion: IndividualCriterion
     type: FindingType
     severity: Severity
@@ -90,7 +90,7 @@ class WireStatuses(BaseModel):
 
 
 class WireRequirementReview(BaseModel):
-    requirement_id: str
+    requirement_id: Label
     statuses: WireStatuses
 
 
@@ -111,7 +111,7 @@ class WireSetFinding(BaseModel):
     severity: Severity
     title: Title = Field(min_length=3)
     explanation: LongText = Field(min_length=10)
-    requirement_ids: Annotated[list[str], _clip(30)] = Field(default_factory=list)
+    requirement_ids: Annotated[list[Label], _clip(30)] = Field(default_factory=list)
     evidence: Annotated[list[WireEvidence], _clip(8)] = Field(min_length=1)
     inspected_scope: Note | None = None
     impact: Note = ""

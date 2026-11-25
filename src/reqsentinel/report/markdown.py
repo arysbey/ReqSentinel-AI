@@ -45,23 +45,28 @@ VERIFICATION_RU = {"verified": "подтверждено: все цитаты н
                    "rejected": "не подтверждено"}
 
 
+def _text(value: str | None) -> str:
+    """Model- or document-derived text on one line, unable to open HTML or start a new Markdown block."""
+    return " ".join((value or "").split()).replace("<", "&lt;")
+
+
 def _cell(text: str | None) -> str:
-    return " ".join((text or "").split()).replace("|", "\\|") or "—"
+    return _text(text).replace("|", "\\|") or "—"
 
 
 def _quote(span: SourceSpan, limit: int = 400) -> str:
-    return f"«{shorten(span.quote, limit)}» — {span.location}"
+    return f"«{_text(shorten(span.quote, limit))}» — {span.location}"
 
 
 def _req_label(run: AnalysisRun, requirement_id: str) -> str:
     for requirement in run.requirements:
         if requirement.id == requirement_id:
-            return f"{requirement.id} ({requirement.original_id})" if requirement.original_id else requirement.id
+            return f"{requirement.id} ({_text(requirement.original_id)})" if requirement.original_id else requirement.id
     return requirement_id
 
 
 def _finding_ref(finding: Finding) -> str:
-    return f"**{finding.id}** [{SEVERITY_RU[finding.severity.value]}] {finding.title}"
+    return f"**{finding.id}** [{SEVERITY_RU[finding.severity.value]}] {_text(finding.title)}"
 
 
 def _passport(run: AnalysisRun) -> list[str]:
@@ -102,7 +107,7 @@ def _passport(run: AnalysisRun) -> list[str]:
 def _finding_card(run: AnalysisRun, finding: Finding) -> list[str]:
     requirements = ", ".join(_req_label(run, req_id) for req_id in finding.requirement_ids) or "набор в целом"
     lines = [
-        f"### {finding.id}. {finding.title}", "",
+        f"### {finding.id}. {_text(finding.title)}", "",
         f"- **Критичность:** {SEVERITY_RU[finding.severity.value]}",
         f"- **Критерий:** {title(finding.criterion)} · **Тип дефекта:** {TYPE_RU.get(finding.type.value, finding.type.value)}"
         f" · **Уровень:** {'набор требований' if finding.scope.value == 'set' else 'отдельное требование'}",
@@ -110,16 +115,16 @@ def _finding_card(run: AnalysisRun, finding: Finding) -> list[str]:
         "- **Доказательства из документа:**",
     ]
     lines += [f"  - {_quote(span)}" for span in finding.verified_spans]
-    lines.append(f"- **В чём дефект:** {finding.explanation}")
+    lines.append(f"- **В чём дефект:** {_text(finding.explanation)}")
     if finding.inspected_scope:
-        lines.append(f"- **Где искали недостающее:** {finding.inspected_scope}")
+        lines.append(f"- **Где искали недостающее:** {_text(finding.inspected_scope)}")
     if finding.impact:
-        lines.append(f"- **Чем грозит:** {finding.impact}")
+        lines.append(f"- **Чем грозит:** {_text(finding.impact)}")
     if finding.suggestion:
-        lines.append(f"- **Предложение по исправлению (вариант агента):** {finding.suggestion}")
+        lines.append(f"- **Предложение по исправлению (вариант агента):** {_text(finding.suggestion)}")
     confidence = f", уверенность модели {finding.confidence:.2f}" if finding.confidence is not None else ""
     lines.append(f"- **Проверка доказательств:** {VERIFICATION_RU[finding.verification.value]}{confidence}")
-    lines += [f"  - {note}" for note in finding.verification_notes]
+    lines += [f"  - {_text(note)}" for note in finding.verification_notes]
     return lines + [""]
 
 
@@ -127,9 +132,10 @@ def render_markdown(run: AnalysisRun) -> str:
     summary = run.summary
     readiness = run.readiness
     by_id = {finding.id: finding for finding in run.findings}
-    out: list[str] = [f"# Отчёт о проверке требований: {run.passport.document_title or run.passport.document_name}", ""]
-    out += ["Отчёт сформирован автоматически агентом ReqSentinel AI. Каждое нарушение подтверждено цитатой, "
-            "вырезанной из исходного текста документа, с указанием места; количества и вывод о готовности вычислены программно.", ""]
+    out: list[str] = [f"# Отчёт о проверке требований: {_text(run.passport.document_title or run.passport.document_name)}", ""]
+    out += ["Отчёт сформирован автоматически агентом ReqSentinel AI. У каждого нарушения есть цитата, вырезанная из исходного "
+            "текста документа, с указанием места: она доказывает, где находится спорный текст, но сам вывод остаётся оценкой "
+            "модели и требует взгляда человека. Количества и вывод о готовности вычислены программно.", ""]
 
     out += ["## 1. Паспорт прогона", "", *_passport(run), ""]
 
@@ -174,11 +180,11 @@ def render_markdown(run: AnalysisRun) -> str:
         review = reviews.get(requirement.id)
         marks = [STATUS_MARK[assessment.status] for assessment in review.assessments] if review else ["?"] * len(INDIVIDUAL)
         ids = sorted({finding_id for assessment in (review.assessments if review else []) for finding_id in assessment.finding_ids})
-        out.append(f"| {_req_label(run, requirement.id)} | " + " | ".join(marks) + f" | {', '.join(ids) or '—'} |")
+        out.append(f"| {_cell(_req_label(run, requirement.id))} | " + " | ".join(marks) + f" | {', '.join(ids) or '—'} |")
     out.append("")
     for requirement in run.requirements:
         review = reviews.get(requirement.id)
-        out += [f"### {_req_label(run, requirement.id)}. {shorten(requirement.statement, 110)}", ""]
+        out += [f"### {_req_label(run, requirement.id)}. {_text(shorten(requirement.statement, 110))}", ""]
         out += [f"> {_quote(span)}" for span in requirement.spans]
         out.append("")
         if review is None or not review.reviewed:
@@ -195,7 +201,7 @@ def render_markdown(run: AnalysisRun) -> str:
                     places = "; ".join(_quote(span, 160) for span in finding.verified_spans)
                     out.append(f"- **{title(assessment.criterion)} — {STATUS_RU[assessment.status]}.** {_finding_ref(finding)}. {places}")
             else:
-                out.append(f"- **{title(assessment.criterion)} — {STATUS_RU[assessment.status]}.** {assessment.note or ''}")
+                out.append(f"- **{title(assessment.criterion)} — {STATUS_RU[assessment.status]}.** {_text(assessment.note)}")
         out.append("")
 
     # ------------------------------------------------------------------ set
@@ -248,7 +254,7 @@ def render_markdown(run: AnalysisRun) -> str:
         for position, finding_id in enumerate(readiness.fix_first, start=1):
             finding = by_id[finding_id]
             places = "; ".join(dict.fromkeys(span.location for span in finding.verified_spans))
-            action = f" {finding.suggestion}" if finding.suggestion else ""
+            action = f" {_text(finding.suggestion)}" if finding.suggestion else ""
             out.append(f"{position}. {_finding_ref(finding)} ({places}).{action}")
         out.append("")
 
@@ -266,13 +272,13 @@ def render_markdown(run: AnalysisRun) -> str:
     if questions:
         for number, finding in enumerate(questions, start=1):
             question = finding.owner_question
-            out += [f"**{number}. {question.question}** (к {finding.id})", ""]
+            out += [f"**{number}. {_text(question.question)}** (к {finding.id})", ""]
             if question.why_it_matters:
-                out.append(f"- Почему важно: {question.why_it_matters}")
+                out.append(f"- Почему важно: {_text(question.why_it_matters)}")
             out += [f"- Место в документе: {_quote(span, 160)}" for span in finding.verified_spans]
-            out += [f"- Вариант {index}: {option}" for index, option in enumerate(question.options, start=1)]
+            out += [f"- Вариант {index}: {_text(option)}" for index, option in enumerate(question.options, start=1)]
             if question.acceptance_scenario:
-                out.append(f"- Сценарий приёмки для закрепления решения: {question.acceptance_scenario}")
+                out.append(f"- Сценарий приёмки для закрепления решения: {_text(question.acceptance_scenario)}")
             out.append("")
     else:
         out += ["Вопросов нет.", ""]
@@ -298,14 +304,17 @@ def render_markdown(run: AnalysisRun) -> str:
             "**Как получен отчёт.** 1) Документ разобран на блоки с номерами строк (страниц). 2) Модель выделила требования; "
             "программа проверила, что каждый указанный блок и идентификатор существуют в тексте. 3) Модель оценила каждое требование "
             "и набор в целом. 4) Программа проверила каждую цитату: блок существует, фрагмент найден в нём; в отчёт попадает текст, "
-            "вырезанный из исходника, а не написанный моделью. Противоречие публикуется только при двух подтверждённых местах. "
+            "вырезанный из исходника (предложение целиком), а не написанный моделью. Цитата короче 8 знаков принимается, только "
+            "если это целая ячейка или блок. Замечание к требованию должно опираться на его собственный текст. Противоречие "
+            "публикуется только при двух подтверждённых местах. "
             "5) Кандидаты без подтверждения отклонены (Приложение В). 6) Итоговые статусы, количества и вывод вычислены программно.", "",
             "**Критичность.** Критичная — реализация или тестирование невозможны либо части документа требуют несовместимого поведения; "
             "существенная — вероятны переделки, неверное поведение в реальном сценарии или непроверяемое обязательство; "
             "незначительная — локальная неясность; рекомендация — необязательное улучшение. Критичность предлагает модель; программа "
             "снижает её до существенной при уверенности ниже 0,5 или частично подтверждённых цитатах.", "",
             "**Вывод о готовности.** НЕ ГОТОВ — есть хотя бы один подтверждённый критичный дефект; ГОТОВ С УСЛОВИЯМИ — критичных нет, "
-            "есть существенные; ГОТОВ — только незначительные и рекомендации; АНАЛИЗ НЕ ЗАВЕРШЁН — часть документа или этапов не обработана.", "",
+            "есть существенные либо остались замечания модели без подтверждения; ГОТОВ — только незначительные и рекомендации и нет "
+            "неподтверждённых замечаний; АНАЛИЗ НЕ ЗАВЕРШЁН — часть документа или этапов не обработана.", "",
             "**Ограничения.** Проверка статическая и автоматическая: оценивается текст документа, а не предметная область за его пределами. "
             "Совпадение цитаты с исходником подтверждает место, но не гарантирует верность вывода модели — решение остаётся за человеком. "
             "Результаты модели могут отличаться между прогонами.", ""]

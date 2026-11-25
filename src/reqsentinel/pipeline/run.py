@@ -12,7 +12,7 @@ from .. import __version__
 from ..config import Settings
 from ..ingest import load_document
 from ..llm.base import Budget, Provider, StructuredClient, load_resume
-from ..models import AnalysisRun, BlockKind, Document, RunPassport
+from ..models import AnalysisRun, BlockKind, BlockRole, Document, RunPassport
 from ..rubric import RUBRIC_VERSION
 from .decide import decide, order_and_number, summarise
 from .extract import extract_requirements
@@ -20,6 +20,7 @@ from .stages import review_requirements, review_set, settle_statuses
 from .verify import deduplicate
 
 Progress = Callable[[str], None]
+MAX_UNCLASSIFIED_SHARE = 0.25  # above this the model's split of the document is not trusted as complete
 
 
 def git_revision() -> tuple[str | None, bool | None]:
@@ -78,6 +79,15 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
         progress(f"Замечание проверки структуры: {note}")
     progress(f"Выделено требований: {len(run.requirements)}.")
 
+    content_blocks = [block for block in document.blocks if block.kind is not BlockKind.HEADING and not block.is_blank]
+    unclassified = sum(role is BlockRole.UNCLASSIFIED for role in run.block_roles.values())
+    if not run.requirements:
+        incomplete.append("Модель не выделила ни одного требования, хотя в документе есть текст: такой результат нельзя "
+                          "считать проверкой документа.")
+    elif content_blocks and unclassified / len(content_blocks) > MAX_UNCLASSIFIED_SHARE:
+        incomplete.append(f"Модель не отнесла ни к требованиям, ни к вспомогательному тексту {unclassified} из "
+                          f"{len(content_blocks)} содержательных блоков: покрытие документа не подтверждено.")
+
     candidates = []
     if run.requirements:
         progress("Проверка каждого требования по критериям качества…")
@@ -90,9 +100,10 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
         incomplete.extend(problems)
 
     progress(f"Проверка доказательств: кандидатов {len(candidates)}…")
+    rejected = [finding for finding in candidates if not finding.published]
     published, duplicates = deduplicate([finding for finding in candidates if finding.published])
     run.findings = order_and_number(document, published)
-    run.rejected_findings = [finding for finding in candidates if not finding.published] + duplicates
+    run.rejected_findings = rejected + duplicates
     for number, finding in enumerate(run.rejected_findings, start=1):
         finding.id = f"X-{number:03d}"
     settle_statuses(run.reviews, run.set_assessments, run.findings)

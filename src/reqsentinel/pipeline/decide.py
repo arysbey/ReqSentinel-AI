@@ -5,7 +5,8 @@ Readiness methodology (documented in docs/ARCHITECTURE.md and printed in the rep
   did not finish, requirements without a model assessment). No readiness claim is made.
 - NOT_READY — at least one verified critical finding.
 - READY_WITH_CONDITIONS — no critical findings, at least one verified major finding.
-- READY — only minor/info findings or none.
+- READY — only minor/info findings or none, and nothing left unproven. If the model flagged problems that
+  could not be verified (UNCERTAIN statuses, rejected candidates) the verdict is READY_WITH_CONDITIONS instead.
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ from ..models import (
     ReadinessDecision,
     Scope,
     Severity,
+    Status,
     Summary,
 )
 
@@ -90,6 +92,16 @@ def decide(run: AnalysisRun) -> ReadinessDecision:
             verdict=Readiness.READY_WITH_CONDITIONS, fix_first=fix_first,
             reasons=[f"Критичных дефектов нет, но подтверждено существенных: {len(major)}. Начинать можно при условии, "
                      "что они будут устранены или по ним будет принято решение до реализации затронутых требований."],
+        )
+    unproven = sum(assessment.status is Status.UNCERTAIN for review in run.reviews for assessment in review.assessments)
+    unproven += sum(assessment.status is Status.UNCERTAIN for assessment in run.set_assessments)
+    rejected = sum(not finding.duplicate for finding in run.rejected_findings)
+    if unproven or rejected:
+        return ReadinessDecision(
+            verdict=Readiness.READY_WITH_CONDITIONS, fix_first=[],
+            reasons=[f"Критичных и существенных дефектов не подтверждено, но остались замечания без подтверждения: статусов "
+                     f"«требует уточнения» — {unproven}, отклонённых проверкой кандидатов — {rejected}. Перед стартом их должен "
+                     "просмотреть человек (раздел 4, раздел 5 и приложение В)."],
         )
     return ReadinessDecision(
         verdict=Readiness.READY, fix_first=[],
