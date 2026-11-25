@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import io
 import os
+import socket
+import uuid
 from pathlib import Path
 
 import httpx
@@ -172,16 +174,29 @@ def supporting_critic(prompt: str, verdicts: dict[str, dict] | None = None) -> d
     return {"verdicts": answers}
 
 
+def _loopback(host) -> bool:
+    return not isinstance(host, str) or host in ("", "::1", "localhost", "testserver") or host.startswith("127.")
+
+
+@pytest.fixture(scope="session")
+def _session_ledgers(tmp_path_factory) -> Path:
+    return tmp_path_factory.mktemp("paid-ledgers")
+
+
 @pytest.fixture(autouse=True)
-def isolated_environment(monkeypatch, request):
+def isolated_environment(monkeypatch, request, _session_ledgers):
     """No test inherits the developer's credentials, model settings or `.env`, and none can reach the network.
+
+    Two independent network guards: httpx's real transport refuses every request, and every socket refuses to connect
+    (or resolve a name) outside the loopback interface — local test servers still work. A paid provider built without
+    an explicit ledger writes to a per-test file outside the project, never to artifacts/cost.
 
     Live tests (`--run-live`) are the only exception: they need the real key and the real transport.
     """
     if request.config.getoption("--run-live") and "live" in request.keywords:
         return
     for name in list(os.environ):
-        if name.startswith(("GEMINI_", "REQSENTINEL_", "GOOGLE_")):
+        if name.startswith(("GEMINI_", "REQSENTINEL_", "GOOGLE_", "ANTHROPIC_")):
             monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("REQSENTINEL_NO_DOTENV", "1")
 
@@ -189,6 +204,28 @@ def isolated_environment(monkeypatch, request):
         raise AssertionError(f"unit tests must not open network connections (attempted {request.url.host})")
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", refuse)
+    real_connect, real_connect_ex, real_resolve = socket.socket.connect, socket.socket.connect_ex, socket.getaddrinfo
+
+    def connect(self, address):
+        if not _loopback(address[0] if isinstance(address, tuple) else address):
+            raise AssertionError(f"unit tests must not open network connections (socket to {address})")
+        return real_connect(self, address)
+
+    def connect_ex(self, address):
+        if not _loopback(address[0] if isinstance(address, tuple) else address):
+            raise AssertionError(f"unit tests must not open network connections (socket to {address})")
+        return real_connect_ex(self, address)
+
+    def resolve(host, *args, **kwargs):
+        if not _loopback(host.decode() if isinstance(host, bytes) else host):
+            raise AssertionError(f"unit tests must not resolve network names ({host})")
+        return real_resolve(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    ledger = _session_ledgers / f"{uuid.uuid4().hex}.jsonl"
+    monkeypatch.setattr("reqsentinel.llm.factory.default_ledger_path", lambda root=None: ledger)
 
 
 @pytest.fixture

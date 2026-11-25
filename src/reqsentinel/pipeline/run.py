@@ -25,12 +25,13 @@ from ..analysis.rules import RULE_IDS, run_rules
 from ..config import Settings
 from ..errors import LLMError
 from ..ingest import load_document
-from ..llm.base import Budget, Provider, StructuredClient, load_resume
+from ..llm.base import Budget, Provider, StructuredClient, load_resume, provider_id_of
 from ..models import (
     AnalysisPass,
     AnalysisRun,
     BlockKind,
     BlockRole,
+    CostSummary,
     CriterionAssessment,
     Document,
     PassStatus,
@@ -115,8 +116,13 @@ def usage_summary(client: StructuredClient, budget: Budget, provider: Provider, 
         usage.fresh_thinking_tokens = sum(attempt.thinking_tokens or 0 for attempt in attempts)
         usage.fresh_total_tokens = budget.observed_tokens
         usage.fresh_cached_tokens = sum(attempt.cached_tokens or 0 for attempt in attempts)
+        usage.fresh_cache_write_tokens = sum(record.cache_write_tokens or 0 for record in client.records
+                                             if record.source == "live")
         usage.fresh_usage_complete = budget.usage_known
         usage.estimated_tokens_without_usage = budget.estimated_tokens
+        guard = getattr(provider, "cost_guard", None)
+        if guard is not None:
+            usage.cost = CostSummary(**guard.summary())
     elif provider.mode is RunMode.MOCK:
         usage.mock_calls = budget.requests
     resumed = [record for record in client.records if record.source == "resumed"]
@@ -166,9 +172,12 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
         run_id=run_id, started_at=started.isoformat(timespec="seconds"), document_name=document.name,
         document_title=_title(document), document_sha256=document.sha256, document_format=document.format,
         agent_version=__version__, git_commit=commit, git_dirty=dirty, engine_fingerprint=loaded,
-        mode=provider.mode, provider=provider.name,
-        model=provider.model, rubric_version=RUBRIC_VERSION,
+        mode=provider.mode, provider=provider.name, provider_id=provider_id_of(provider),
+        model=provider.model, generation=getattr(provider, "generation", None), rubric_version=RUBRIC_VERSION,
     )
+    bind_run = getattr(provider, "bind_run", None)
+    if bind_run is not None:  # paid providers tag every ledger entry with the run it belongs to
+        bind_run(run_id)
     run = AnalysisRun(passport=passport, document=document)
     budget = Budget(settings.max_requests, settings.max_total_tokens, cancel_check=cancel_check)
     client = StructuredClient(

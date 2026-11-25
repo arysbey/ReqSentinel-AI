@@ -9,7 +9,16 @@ from pathlib import Path
 
 from . import __version__
 from .config import load_settings
-from .errors import EXIT_INCOMPLETE, EXIT_OK, EXIT_USAGE, ConfigError, InputError, OutputError, ReqSentinelError
+from .errors import (
+    EXIT_INCOMPLETE,
+    EXIT_LLM,
+    EXIT_OK,
+    EXIT_USAGE,
+    ConfigError,
+    InputError,
+    OutputError,
+    ReqSentinelError,
+)
 from .models import AnalysisRun
 
 
@@ -149,7 +158,7 @@ def build_parser() -> argparse.ArgumentParser:
     review.add_argument("--no-json", action="store_true", help="не записывать JSON-копию результата")
     review.add_argument("--html-output", type=Path, default=None, help="дополнительно записать отчёт в HTML (тот же результат)")
     review.add_argument("--pdf-output", type=Path, default=None, help="дополнительно записать отчёт в PDF (тот же результат)")
-    review.add_argument("--model", default=None, help="модель Gemini (иначе GEMINI_MODEL или значение по умолчанию)")
+    _provider_arguments(review)
     review.add_argument("--env-file", type=Path, default=None, help="файл с переменными окружения (по умолчанию ./.env)")
     review.add_argument("--trace-dir", type=Path, default=None,
                         help="каталог для записи запросов и сырых ответов модели (для аудита и replay)")
@@ -169,9 +178,31 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--port", type=int, default=8765, help="порт (по умолчанию 8765)")
     serve.add_argument("--host", default="127.0.0.1", help="только локальный адрес: 127.0.0.1 или localhost")
     serve.add_argument("--allow-live", action="store_true",
-                       help="разрешить живой анализ (Gemini) по явному подтверждению в интерфейсе; без флага модель не вызывается")
+                       help="разрешить живой анализ по явному подтверждению в интерфейсе; без флага модель не вызывается")
+    _provider_arguments(serve)
     serve.add_argument("--env-file", type=Path, default=None, help="файл с переменными окружения (по умолчанию ./.env)")
+    probe = commands.add_parser("probe", help="проверка связи: ровно один запрос к модели по маленькой схеме "
+                                              "(без повторов, без исправления схемы, без резервной модели)")
+    _provider_arguments(probe)
+    probe.add_argument("--max-output-tokens", type=int, default=4096,
+                       help="лимит ответа пробы в токенах, включая размышления модели (по умолчанию 4096)")
+    probe.add_argument("--trace-dir", type=Path, default=None, help="каталог для записи запроса и ответа пробы")
+    probe.add_argument("--env-file", type=Path, default=None, help="файл с переменными окружения (по умолчанию ./.env)")
     return parser
+
+
+def _provider_arguments(command: argparse.ArgumentParser) -> None:
+    command.add_argument("--provider", choices=("gemini", "anthropic"), default=None,
+                         help="кто отвечает: gemini (бесплатный тариф, по умолчанию) или anthropic (платно, только с "
+                              "--allow-paid); иначе REQSENTINEL_PROVIDER")
+    command.add_argument("--model", default=None,
+                         help="модель выбранного провайдера (иначе GEMINI_MODEL или REQSENTINEL_ANTHROPIC_MODEL)")
+    command.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"), default=None,
+                         help="Anthropic: глубина размышлений модели (иначе REQSENTINEL_ANTHROPIC_EFFORT или значение модели)")
+    command.add_argument("--allow-paid", action="store_true",
+                         help="разрешить платные запросы этого запуска; без флага платный провайдер не вызывается")
+    command.add_argument("--max-cost-usd", type=float, default=None, metavar="USD",
+                         help="лимит стоимости этого запуска в долларах (обязателен для платного провайдера)")
 
 
 def _render(args: argparse.Namespace) -> int:
@@ -209,20 +240,60 @@ def _serve(args: argparse.Namespace) -> int:
 
     from .web.app import WebConfig, create_app
 
-    settings = load_settings(args.env_file)
-    app = create_app(WebConfig(settings=settings, allow_live=args.allow_live))
-    mode = "живой анализ разрешён по подтверждению" if args.allow_live else "без обращений к модели (живой режим выключен)"
+    settings = load_settings(args.env_file, args.model, args.provider, args.effort)
+    if settings.provider == "anthropic" and args.allow_live:
+        from .llm.factory import paid_guard
+
+        paid_guard(settings, allow_paid=args.allow_paid, max_cost_usd=args.max_cost_usd)  # refuse to start misconfigured
+    app = create_app(WebConfig(settings=settings, allow_live=args.allow_live, allow_paid=args.allow_paid,
+                               max_cost_usd=args.max_cost_usd))
+    mode = (f"живой анализ ({settings.provider}, {settings.active_model}) разрешён по подтверждению" if args.allow_live
+            else "без обращений к модели (живой режим выключен)")
     print(f"ReqSentinel AI: http://{args.host}:{args.port}/ — {mode}. Остановка: Ctrl+C.", file=sys.stderr, flush=True)
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning", access_log=False)
     return EXIT_OK
 
 
+def _probe(args: argparse.Namespace) -> int:
+    from .llm.factory import create_provider
+    from .llm.probe import PROBE_REQUESTS, probe_settings, run_probe
+
+    if args.max_output_tokens <= 0:
+        raise ConfigError("--max-output-tokens должен быть больше нуля.", "Например, 4096.")
+    settings = probe_settings(load_settings(args.env_file, args.model, args.provider, args.effort), args.max_output_tokens)
+    provider = create_provider(settings, allow_paid=args.allow_paid, max_cost_usd=args.max_cost_usd,
+                               notify=lambda message: print(message, file=sys.stderr))
+    print(f"Проба: провайдер {settings.provider}, модель {provider.model}, ровно {PROBE_REQUESTS} запрос, "
+          f"лимит ответа {settings.max_output_tokens} токенов.", file=sys.stderr, flush=True)
+    result = run_probe(provider, args.trace_dir)
+    budget, guard = result.budget, getattr(provider, "cost_guard", None)
+    attempt = budget.attempts[-1] if budget.attempts else None
+    print(f"Попыток отправлено: {budget.requests}. Исход: {attempt.outcome if attempt else 'запрос не отправлен'}.",
+          file=sys.stderr)
+    if attempt is not None:
+        print(f"Токены: запрос {attempt.prompt_tokens}, ответ {attempt.output_tokens} (включая размышления), "
+              f"кэш {attempt.cached_tokens}, всего {attempt.total_tokens}.", file=sys.stderr)
+    if guard is not None:
+        cost = guard.summary()
+        print(f"Стоимость по токенам (оценка, не счёт): ${cost['charged_usd']:.6f}; резерв попытки "
+              f"${cost['max_reservation_usd']:.6f}; журнал: {cost['ledger']}.", file=sys.stderr)
+    if result.answer is not None:
+        versions = ", ".join(result.client.model_versions)
+        print(f"Ответ прошёл схему: verdict={result.answer.verdict}. Модель ответа: {versions}.", file=sys.stderr)
+    else:
+        print(f"ОШИБКА [{result.error.code}] {result.error.message}", file=sys.stderr)
+    return EXIT_OK if result.ok else EXIT_LLM
+
+
 def _review(args: argparse.Namespace) -> int:
     from .pipeline.run import analyse
 
-    settings = load_settings(args.env_file, args.model)
+    settings = load_settings(args.env_file, args.model, args.provider, args.effort)
     if args.no_fallback:
         settings.fallback_models = []
+    if args.replay is not None and (args.allow_paid or args.max_cost_usd is not None):
+        raise ConfigError("--replay не обращается к модели: --allow-paid и --max-cost-usd с ним не используются.",
+                          "Уберите платные параметры или --replay.")
     output: Path = args.output
     json_output = None if args.no_json else (args.json_output or output.with_suffix(".json"))
     if json_output is not None and json_output.resolve() == output.resolve():
@@ -259,14 +330,23 @@ def _review(args: argparse.Namespace) -> int:
         provider = ReplayProvider(args.replay)
         settings.min_interval_s = 0
     else:
-        from .llm.gemini import GeminiProvider
+        from .llm.factory import create_provider
 
-        provider = GeminiProvider(settings, notify=progress)
-    progress(f"Режим: {provider.mode}. Модель: {provider.model}.")
+        provider = create_provider(settings, allow_paid=args.allow_paid, max_cost_usd=args.max_cost_usd, notify=progress)
+    guard = getattr(provider, "cost_guard", None)
+    progress(f"Режим: {provider.mode}. Провайдер: {getattr(provider, 'provider_id', provider.name)}. "
+             f"Модель: {provider.model}."
+             + (f" Лимит прогона ${guard.max_run_usd:.2f}; общий бюджет ${guard.budget_usd:.2f}, по журналу уже "
+                f"${guard.spent_before_usd:.4f}." if guard is not None else ""))
     run = analyse(args.input, settings, provider, trace_dir=args.trace_dir, resume=args.resume, progress=progress)
     save_reports(run, output, json_output, args.html_output, args.pdf_output)
     progress(f"Отчёт записан: {output}" + (f"\nJSON-копия: {json_output}" if json_output else "")
              + (f"\nHTML: {args.html_output}" if args.html_output else "") + (f"\nPDF: {args.pdf_output}" if args.pdf_output else ""))
+    cost = run.passport.usage.cost if run.passport.usage else None
+    if cost is not None:
+        progress(f"Стоимость по токенам (оценка, не счёт): ${cost.charged_usd:.4f} (наблюдаемая ${cost.observed_usd:.4f}, "
+                 f"верхняя граница по неизвестным исходам ${cost.unknown_outcome_upper_usd:.4f}); "
+                 f"отказано резервов: {cost.refused_reservations}.")
     if run.passport.incomplete_reasons:
         progress("ВНИМАНИЕ: анализ выполнен не полностью — см. паспорт прогона и раздел «Итог».")
         return EXIT_INCOMPLETE
@@ -291,6 +371,8 @@ def main(argv: list[str] | None = None) -> int:
             return _serve(args)
         if args.command == "render":
             return _render(args)
+        if args.command == "probe":
+            return _probe(args)
         parser.error(f"неизвестная команда: {args.command}")
     except ReqSentinelError as exc:
         print(f"ОШИБКА {exc.render()}", file=sys.stderr)

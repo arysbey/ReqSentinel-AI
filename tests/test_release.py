@@ -90,7 +90,8 @@ def publish(repo: Path, run: AnalysisRun, *, live_calls: bool = True, **passport
     With `live_calls` the scripted answers are also turned into what a live run records: each call is a live answer
     whose SHA-256 is in a LIVE trace file under artifacts/runs/<run_id>, and the usage summary counts them. Without it
     only the passport says LIVE, which is exactly the forgery the release check must refuse."""
-    values = {"mode": "LIVE", "status": "COMPLETED", "git_commit": git(repo, "rev-parse", "--short=12", "HEAD"),
+    values = {"mode": "LIVE", "provider": "Google Gemini API", "provider_id": "gemini", "status": "COMPLETED",
+              "git_commit": git(repo, "rev-parse", "--short=12", "HEAD"),
               "git_dirty": False, "engine_fingerprint": engine_fingerprint(repo), "resumed_calls": 0,
               "document_sha256": hashlib.sha256((repo / OFFICIAL).read_bytes()).hexdigest(), **passport}
     report = run.model_copy(deep=True)
@@ -103,8 +104,9 @@ def publish(repo: Path, run: AnalysisRun, *, live_calls: bool = True, **passport
             text = json.dumps({"answer": number, "stage": call.stage})
             call.source, call.response_sha256 = "live", hashlib.sha256(text.encode("utf-8")).hexdigest()
             (traces / f"{number:02d}_{call.stage}.json").write_text(json.dumps({
-                "sequence": number, "stage": call.stage, "mode": "LIVE", "resumed": False, "response_text": text,
-                "response_sha256": call.response_sha256, "validation_error": None}), encoding="utf-8")
+                "sequence": number, "stage": call.stage, "mode": "LIVE", "provider_id": report.passport.provider_id,
+                "resumed": False, "response_text": text, "response_sha256": call.response_sha256,
+                "validation_error": None}), encoding="utf-8")
         report.passport.usage = report.passport.usage.model_copy(update={
             "mock_calls": 0, "fresh_successful_calls": len(report.llm_calls),
             "fresh_attempts": sum(call.attempts for call in report.llm_calls)})
@@ -427,6 +429,63 @@ def test_the_plausible_live_result_is_tied_to_its_trace_files(repo, base_run):
 
 def _trace_dir(repo: Path, base_run: AnalysisRun) -> Path:
     return repo / "artifacts/runs" / base_run.passport.run_id
+
+
+ANTHROPIC = {"provider": "Anthropic Claude API", "provider_id": "anthropic", "model": "claude-sonnet-5-5"}
+COST = {"provider_id": "anthropic", "model": "claude-sonnet-5-5", "pricing_source": "https://example.invalid/pricing",
+        "pricing_verified": "2026-11-26", "prices_per_mtok": {"input": 2.0, "output": 10.0}, "run_limit_usd": 3.0,
+        "budget_usd": 10.0, "spent_before_usd": 0.5, "observed_usd": 0.42, "charged_usd": 0.42, "reservations": 13}
+
+
+def _with_cost(cost: dict):
+    def change(data):
+        data["passport"]["usage"]["cost"] = cost
+    return change
+
+
+def test_a_genuine_anthropic_live_run_is_accepted_like_a_gemini_one(repo, base_run):
+    run = base_run.model_copy(deep=True)
+    for call in run.llm_calls:
+        call.model = ANTHROPIC["model"]
+    result = tamper(repo, publish(repo, run, **ANTHROPIC), _with_cost(COST))
+    problems, notes = check(repo, result)
+    assert problems == []
+    assert any(f"{len(run.llm_calls)} model answer(s) match LIVE trace files" in note for note in notes)
+
+
+def test_release_refuses_a_foreign_provider_a_mock_posing_as_live_and_open_money_accounting(repo, base_run):
+    run = base_run.model_copy(deep=True)
+    for call in run.llm_calls:
+        call.model = ANTHROPIC["model"]
+    result = tamper(repo, publish(repo, run, **ANTHROPIC), _with_cost(COST))
+    for trace in _trace_dir(repo, run).glob("*.json"):  # the recorded answers came from another provider
+        record = json.loads(trace.read_text(encoding="utf-8"))
+        record["provider_id"] = "gemini"
+        trace.write_text(json.dumps(record), encoding="utf-8")
+    assert any("not in the LIVE trace files" in p for p in check(repo, result)[0])
+
+    result = publish(repo, run, **ANTHROPIC)  # a paid run without its cost accounting
+    assert any("must carry its cost accounting" in p for p in check(repo, result)[0])
+    result = tamper(repo, publish(repo, run, **ANTHROPIC), _with_cost({**COST, "open_reservations": 1}))
+    assert any("cost accounting of the run is not closed" in p for p in check(repo, result)[0])
+
+    result = publish(repo, base_run, provider="mock (тестовая заглушка, не LLM)", provider_id="mock")
+    assert any("provider 'mock' is not a live model service" in p for p in check(repo, result)[0])
+    result = publish(repo, base_run, provider="Google Gemini API", provider_id="anthropic")
+    assert any("which is not anthropic" in p for p in check(repo, result)[0])
+
+
+def test_a_historical_gemini_result_without_provider_ids_is_still_accepted(repo, base_run):
+    """Results and traces written before 4B carry no provider id: they are Gemini runs and stay valid."""
+    result = publish(repo, base_run)
+    for trace in _trace_dir(repo, base_run).glob("*.json"):
+        record = json.loads(trace.read_text(encoding="utf-8"))
+        record.pop("provider_id")
+        trace.write_text(json.dumps(record), encoding="utf-8")
+    result = tamper(repo, result, lambda data: (data["passport"].pop("provider_id"), data["passport"].pop("generation")))
+    saved = json.loads(result.read_text(encoding="utf-8"))
+    assert "provider_id" not in json.dumps(saved["passport"]) or saved["passport"]["provider_id"] is None
+    assert check(repo, result)[0] == []
 
 
 def test_missing_or_mismatching_trace_files_reject_the_report(repo, base_run):

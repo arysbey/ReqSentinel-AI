@@ -2,9 +2,11 @@
 
 What it proves (no model requests):
 1. the committed tree contains no `.env`, no credentials and no local profiles;
-2. the unit tests of the CLONE pass with an environment stripped of every GEMINI_/REQSENTINEL_/GOOGLE_ variable;
+2. the unit tests of the CLONE pass with an environment stripped of every GEMINI_/REQSENTINEL_/GOOGLE_/ANTHROPIC_
+   variable;
 3. the CLI of the clone, started without a key, stops with the configuration error and writes no report —
-   i.e. a reviewer who clones the project cannot trigger a live call by accident;
+   i.e. a reviewer who clones the project cannot trigger a live call by accident; the paid provider without
+   --allow-paid stops the same way, before any key or request is involved;
 4. an unreadable document gets the diagnostic report (exit 3) without a key, the README command shape with explicit
    paths works, and the web application of the clone can be created, serves its built interface and /api/status,
    and reports live analysis as unavailable without a key.
@@ -33,7 +35,7 @@ FORBIDDEN = (".env", ".claude/settings.local.json", ".claude-profile", ".venv")
 
 def _env(clone: Path, installed: bool = False) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items()
-           if not key.startswith(("GEMINI_", "REQSENTINEL_", "GOOGLE_", "VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT"))}
+           if not key.startswith(("GEMINI_", "REQSENTINEL_", "GOOGLE_", "ANTHROPIC_", "VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT"))}
     env["REQSENTINEL_NO_DOTENV"] = "1"
     if not installed:  # an installed clone imports its own package from its own .venv
         env["PYTHONPATH"] = str(clone / "src")
@@ -118,6 +120,11 @@ def main() -> int:
             problems.append(f"CLI without a key: exit {cli.returncode}, expected {EXIT_CONFIG} with a key hint")
         if report.exists():
             problems.append("CLI without a key wrote a report")
+        paid = subprocess.run([str(python), "-m", "reqsentinel", "review", "--input", "tests/fixtures/loyalty_cashback.md",
+                               "--output", str(report), "--provider", "anthropic", "--model", "claude-sonnet-5-5"],
+                              cwd=repo, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if paid.returncode != EXIT_CONFIG or "--allow-paid" not in (paid.stderr or "") or report.exists():
+            problems.append(f"paid provider without --allow-paid: exit {paid.returncode}, expected {EXIT_CONFIG}, no report")
         (repo / "broken.pdf").write_bytes(b"%PDF-1.4\n%not a pdf body\n")
         diagnostic = repo / "reports" / "broken-report.md"
         cli = subprocess.run([str(python), "-m", "reqsentinel", "review", "--input", "broken.pdf", "--output", str(diagnostic)],

@@ -17,6 +17,7 @@ class MockProvider:
     """Answers come from a Python callable `(stage, system, prompt) -> dict | str`. Never used for real reports."""
 
     name = "mock (тестовая заглушка, не LLM)"
+    provider_id = "mock"
     mode = RunMode.MOCK
 
     def __init__(self, handler: Handler, model: str = "mock-model"):
@@ -53,6 +54,7 @@ class ReplayProvider:
     def __init__(self, trace_dir: Path):
         self._answers: dict[str, dict] = {}
         self.model = "unknown"
+        providers: set[str] = set()
         files = sorted(trace_dir.glob("*.json")) if trace_dir.is_dir() else []
         if not files:
             raise LLMError(f"В каталоге трассировки нет записей: {trace_dir}", "Укажите каталог трассировки живого прогона.")
@@ -65,16 +67,21 @@ class ReplayProvider:
                 continue
             self._answers[record["request_sha256"]] = record
             self.model = record.get("model", self.model)
+            providers.add(record.get("provider_id") or "gemini")  # traces written before 4B are Gemini answers
         if not self._answers:
             raise LLMError(
                 f"В каталоге {trace_dir} нет пригодных записей живого прогона (файлы повреждены, изменены или относятся к другому режиму).",
                 "Укажите каталог трассировки успешного живого прогона или выполните живой прогон заново.",
             )
-        self.name = f"replay записи живого прогона ({trace_dir.name})"
+        if len(providers) > 1:
+            raise LLMError(f"В каталоге {trace_dir} смешаны ответы разных провайдеров ({', '.join(sorted(providers))}).",
+                           "Replay возможен только для записи одного живого прогона одного провайдера.")
+        self.provider_id = providers.pop()  # the recorded provider: its request hashes are the ones to match
+        self.name = f"replay записи живого прогона ({trace_dir.name}; провайдер {self.provider_id})"
 
     def generate(self, *, stage: str, system: str, prompt: str, schema: dict, budget: Budget | None = None) -> RawResponse:
         """No request is sent, so no attempt is charged; replayed usage is reported separately."""
-        record = self._answers.get(request_hash(self.model, system, prompt))
+        record = self._answers.get(request_hash(self.model, system, prompt, self.provider_id))
         if record is None:
             raise LLMError(
                 f"В записи нет ответа для этапа «{stage}»: запрос отличается от записанного.",
@@ -85,4 +92,4 @@ class ReplayProvider:
         return RawResponse(text=record["response_text"], model_version=record.get("model_version"),
                            prompt_tokens=usage.get("prompt"), output_tokens=usage.get("output"),
                            thinking_tokens=usage.get("thinking"), total_tokens=usage.get("total"),
-                           cached_tokens=usage.get("cached"), attempts=0)
+                           cached_tokens=usage.get("cached"), cache_write_tokens=usage.get("cache_write"), attempts=0)

@@ -162,19 +162,49 @@ def token_limit_text(usage) -> str:
     return text
 
 
+def cost_text(cost) -> str:
+    text = (f"${cost.charged_usd:.4f}: наблюдаемая ${cost.observed_usd:.4f} + верхняя граница по попыткам с неизвестным "
+            f"исходом ${cost.unknown_outcome_upper_usd:.4f}; лимит прогона ${cost.run_limit_usd:.2f}, общий бюджет "
+            f"${cost.budget_usd:.2f}, до прогона учтено ${cost.spent_before_usd:.4f}; наибольший резерв попытки "
+            f"${cost.max_reservation_usd:.4f}")
+    if cost.refused_reservations:
+        text += f"; не отправлено из-за лимита: {cost.refused_reservations}"
+    if cost.ledger_problem:
+        text += f"; журнал расходов: {cost.ledger_problem}"
+    return text + f"; цены: {cost.pricing_source}, сверены {cost.pricing_verified}"
+
+
+def generation_text(passport) -> str | None:
+    """Settings that change what the model does or costs; absent in results written before 4B."""
+    settings = passport.generation
+    if not settings:
+        return None
+    names = {"effort": "глубина размышлений (effort)", "thinking_level": "уровень размышлений", "max_output_tokens":
+             "лимит ответа, токенов", "prompt_cache": "кэш промпта", "api_version": "версия API"}
+    return "; ".join(f"{names.get(key, key)}: {'по умолчанию модели' if value is None else value}"
+                     for key, value in settings.items())
+
+
 def _usage_rows(run: AnalysisRun) -> list[tuple[str, str]]:
     usage = run.passport.usage
     if usage is None:
         return [("Обращений к модели", str(run.summary.llm_requests))]
     rows = []
     if run.passport.mode is RunMode.LIVE:
-        tokens = (f"запрос {usage.fresh_prompt_tokens}, ответ {usage.fresh_output_tokens}, рассуждение {usage.fresh_thinking_tokens}, "
-                  f"всего {usage.fresh_total_tokens}" + (f", из кэша сервиса {usage.fresh_cached_tokens}" if usage.fresh_cached_tokens else ""))
+        if run.passport.provider_id == "anthropic":  # thinking is billed as output and is not reported separately
+            tokens = (f"запрос {usage.fresh_prompt_tokens} (из кэша {usage.fresh_cached_tokens}, записано в кэш "
+                      f"{usage.fresh_cache_write_tokens}), ответ {usage.fresh_output_tokens} (включая размышления модели), "
+                      f"всего {usage.fresh_total_tokens}")
+        else:
+            tokens = (f"запрос {usage.fresh_prompt_tokens}, ответ {usage.fresh_output_tokens}, рассуждение {usage.fresh_thinking_tokens}, "
+                      f"всего {usage.fresh_total_tokens}" + (f", из кэша сервиса {usage.fresh_cached_tokens}" if usage.fresh_cached_tokens else ""))
         if not usage.fresh_usage_complete:
             tokens += f"; для части ответов сервис не сообщил расход (оценка по длине: ≈{usage.estimated_tokens_without_usage})"
         rows += [("Новые обращения к API", f"попыток {usage.fresh_attempts}, из них неудачных {usage.fresh_failed_attempts}; "
                                            f"успешных ответов {usage.fresh_successful_calls}"),
                  ("Токены новых обращений (по данным сервиса)", tokens)]
+        if usage.cost is not None:
+            rows.append(("Стоимость (оценка по токенам, не счёт провайдера)", cost_text(usage.cost)))
     if usage.mock_calls:
         rows.append(("Ответы заглушки (MOCK)", str(usage.mock_calls)))
     if usage.replayed_calls:
@@ -205,6 +235,7 @@ def _passport(run: AnalysisRun) -> list[str]:
         ("Формат и объём", f"{p.document_format}, {volume}, {document.size_bytes} байт, блоков текста: {len(document.blocks)}"),
         ("Дата и время прогона", f"{p.started_at} — {p.finished_at or '—'} ({p.duration_s} с)"),
         ("Модель", f"{p.provider}, основная `{p.model}`; фактически отвечали: {actual}"),
+        *([("Параметры генерации", generation_text(p))] if generation_text(p) else []),
         ("Режим", f"**{p.mode}**"),
         ("Агент", f"{p.agent_name}, версия {version}"),
         *([("Отпечаток движка анализа", f"`{p.engine_fingerprint}`")] if p.engine_fingerprint else []),

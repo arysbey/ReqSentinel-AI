@@ -37,6 +37,7 @@ MAX_BACKOFF_S = 60.0
 
 class GeminiProvider:
     name = "Google Gemini API"
+    provider_id = "gemini"
     mode = RunMode.LIVE
 
     def __init__(self, settings: Settings, transport: httpx.BaseTransport | None = None,
@@ -58,6 +59,10 @@ class GeminiProvider:
 
     def close(self) -> None:
         self._client.close()
+
+    @property
+    def generation(self) -> dict[str, str | int | None]:
+        return {"thinking_level": self._settings.thinking_level, "max_output_tokens": self._settings.max_output_tokens}
 
     def _body(self, system: str, prompt: str, schema: dict) -> dict:
         generation: dict = {
@@ -214,7 +219,9 @@ class GeminiProvider:
             details = error.get("details") or []
         except (ValueError, AttributeError):
             message = response.text[:200]
-        message = " ".join(message.replace(self._settings.api_key, "<скрыто>").split())[:300]
+        if self._settings.api_key:  # replacing an empty string would insert the marker between every character
+            message = message.replace(self._settings.api_key, "<скрыто>")
+        message = " ".join(message.split())[:300]
         if (status in (401, 403) or (status == 400 and "API key" in message)) and self.answered:
             return LLMAccessLost(
                 f"Сервис Gemini перестал принимать ключ посреди прогона (HTTP {status}): {message}",

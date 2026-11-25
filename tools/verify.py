@@ -50,6 +50,7 @@ REQUIRED_PASSES = {
     "rules": {"done"}, "critic": {"done", "not_applicable"},
 }
 # A model pass marked "done" must have at least one recorded model call of its stage.
+LIVE_PROVIDERS = {"gemini": "Google Gemini API", "anthropic": "Anthropic Claude API"}  # provider_id → passport name
 PASS_STAGES = {"extract": ("extract",), "review_each": ("review_",), "set_acceptance": ("set_acceptance",),
                "set_logic": ("set_logic",), "set_interface": ("set_interface",), "set_review": ("set_review",),
                "critic": ("critic_",)}
@@ -57,7 +58,8 @@ PASS_STAGES = {"extract": ("extract",), "review_each": ("review_",), "set_accept
 
 def clean_env() -> dict[str, str]:
     """The checks never see the developer's model credentials or settings, and never read `.env`."""
-    env = {key: value for key, value in os.environ.items() if not key.startswith(("GEMINI_", "REQSENTINEL_", "GOOGLE_"))}
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("GEMINI_", "REQSENTINEL_", "GOOGLE_", "ANTHROPIC_"))}
     env["REQSENTINEL_NO_DOTENV"] = "1"
     return env
 
@@ -150,9 +152,10 @@ def _provenance(passport: dict, root: Path, notes: list[str]) -> list[str]:
     return problems
 
 
-def _trace_answers(root: Path, run_id: str) -> tuple[set[str], list[str]] | None:
+def _trace_answers(root: Path, run_id: str, provider_id: str = "gemini") -> tuple[set[str], list[str]] | None:
     """SHA-256 of every answer in the LIVE trace files of a run, plus the files that could not be used; None if the
-    run has no trace folder here. Schema-rejected answers are traced too, so they are included."""
+    run has no trace folder here. Schema-rejected answers are traced too, so they are included. A trace of another
+    provider than the passport's is not usable (traces written before 4B carry no provider id and are Gemini)."""
     folder = root / TRACE_ROOT / run_id
     if not run_id or not folder.is_dir():
         return None
@@ -165,7 +168,8 @@ def _trace_answers(root: Path, run_id: str) -> tuple[set[str], list[str]] | None
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             unusable.append(file.name)
             continue
-        if record.get("mode") != "LIVE" or record.get("resumed") or record.get("response_sha256") not in (None, digest):
+        if (record.get("mode") != "LIVE" or record.get("resumed") or record.get("response_sha256") not in (None, digest)
+                or (record.get("provider_id") or "gemini") != provider_id):
             unusable.append(file.name)
             continue
         answers.add(digest)
@@ -221,7 +225,7 @@ def _analysis_evidence(run, root: Path, notes: list[str], manifest: dict | None)
         problems.append("model calls without an answer hash: the result cannot be tied to its recorded answers "
                         "(produced by an engine older than this check)")
     elif calls:
-        traces = _trace_answers(root, passport.run_id)
+        traces = _trace_answers(root, passport.run_id, passport.provider_id or "gemini")
         if traces is not None:
             answers, unusable = traces
             missing = [call.stage for call in calls if call.response_sha256 not in answers]
@@ -310,6 +314,9 @@ def _identity(result_file: Path, data: dict, root: Path, notes: list[str]) -> li
                        ("document_sha256", passport.get("document_sha256"))):
         if recorded.get(key) != value:
             problems.append(f"{manifest.name}: {key} is {recorded.get(key)!r}, the report says {value!r}")
+    provider_id = passport.get("provider_id") or "gemini"
+    if "provider_id" in recorded and recorded["provider_id"] != provider_id:  # manifests before 4B have no provider id
+        problems.append(f"{manifest.name}: provider_id is {recorded['provider_id']!r}, the report says {provider_id!r}")
     files = recorded.get("files") or {}
     if result_file.name not in files:
         problems.append(f"{manifest.name} does not list {result_file.name}")
@@ -352,6 +359,17 @@ def _release_report(result_file: Path, data: dict, root: Path, notes: list[str])
         problems.append(f"run status is {passport.get('status')}: {passport.get('incomplete_reasons')}")
     if passport.get("resumed_calls"):
         problems.append(f"{passport['resumed_calls']} answers were reused from an interrupted run; submit a single clean run")
+    provider_id = passport.get("provider_id") or "gemini"  # results written before 4B carry no id and are Gemini runs
+    if provider_id not in LIVE_PROVIDERS:
+        problems.append(f"provider {provider_id!r} is not a live model service ({', '.join(LIVE_PROVIDERS)})")
+    elif passport.get("provider") != LIVE_PROVIDERS[provider_id]:
+        problems.append(f"passport names the provider {passport.get('provider')!r}, which is not {provider_id}")
+    cost = (passport.get("usage") or {}).get("cost")
+    if provider_id == "anthropic" and not cost:
+        problems.append("a paid run must carry its cost accounting (passport.usage.cost)")
+    if cost and (cost.get("open_reservations") or cost.get("ledger_problem")):
+        problems.append(f"the cost accounting of the run is not closed: {cost.get('open_reservations')} open "
+                        f"reservation(s), ledger problem {cost.get('ledger_problem')!r}")
     models = sorted({call.get("model") for call in data.get("llm_calls", []) if call.get("model")})
     if models and models != [passport.get("model")]:
         problems.append(f"answers came from {', '.join(models)}; the submitted report must use one model ({passport.get('model')})")
@@ -403,7 +421,9 @@ def write_manifest(result_file: Path, root: Path = ROOT) -> Path:
         "engine_fingerprint": passport.get("engine_fingerprint"),
         "document_sha256": passport.get("document_sha256"),
         "mode": passport.get("mode"),
+        "provider_id": passport.get("provider_id") or "gemini",
         "model": passport.get("model"),
+        "generation": passport.get("generation"),
         "status": passport.get("status"),
         "verified_at_head": _git(root, "rev-parse", "--short=12", "HEAD").stdout.strip(),
         "verified_at": datetime.now().astimezone().isoformat(timespec="seconds"),

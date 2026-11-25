@@ -18,7 +18,8 @@ from .schema import response_schema
 
 T = TypeVar("T", bound=BaseModel)
 
-__all__ = ["Budget", "Provider", "RawResponse", "StructuredClient", "load_resume", "request_hash", "usable_trace"]
+__all__ = ["Budget", "Provider", "RawResponse", "StructuredClient", "load_resume", "provider_id_of", "request_hash",
+           "usable_trace"]
 
 
 @dataclass
@@ -32,14 +33,26 @@ class RawResponse:
     thinking_tokens: int | None = None
     total_tokens: int | None = None
     cached_tokens: int | None = None
+    cache_write_tokens: int | None = None
+    cost_usd: float | None = None  # paid providers: token-based cost estimate of all attempts behind this answer
     attempts: int = 1  # attempts sent to the service for this answer, failed ones included
     failed_attempts: int = 0
+
+
+LEGACY_HASH_PROVIDERS = (None, "gemini", "mock")  # their request hashes keep the pre-4B form: old traces stay usable
+
+
+def provider_id_of(provider) -> str:
+    """Stable identifier of the service behind a provider object; providers written before 4B were all Gemini."""
+    return getattr(provider, "provider_id", None) or "gemini"
 
 
 class Provider(Protocol):
     """One request → one raw text answer. Transport retries live inside the provider.
 
     A provider that sends requests must call `budget.reserve()` before EVERY attempt and `budget.record()` after it.
+    `provider_id` (gemini | anthropic | mock) is part of every request hash and trace: answers of one service are never
+    replayed or resumed as answers of another.
     """
 
     name: str
@@ -103,7 +116,8 @@ class StructuredClient:
                 failed_attempts=0 if response.from_cache else response.failed_attempts, resumed=response.from_cache,
                 duration_s=round(duration, 2), prompt_tokens=response.prompt_tokens, output_tokens=response.output_tokens,
                 thinking_tokens=response.thinking_tokens, total_tokens=response.total_tokens,
-                cached_tokens=response.cached_tokens, repaired=repair > 0,
+                cached_tokens=response.cached_tokens, cache_write_tokens=response.cache_write_tokens,
+                cost_usd=None if response.from_cache else response.cost_usd, repaired=repair > 0,
                 response_sha256=hashlib.sha256(response.text.encode("utf-8")).hexdigest(), ended_at_s=self._offset(),
             ))
             try:
@@ -132,16 +146,21 @@ class StructuredClient:
         return {RunMode.LIVE: "live", RunMode.MOCK: "mock", RunMode.REPLAY: "replay"}[self.provider.mode]
 
     def _cached(self, system: str, prompt: str) -> RawResponse | None:
-        """Answer recorded by an earlier, interrupted LIVE run for a byte-identical request (opt-in via --resume)."""
+        """Answer recorded by an earlier, interrupted LIVE run for a byte-identical request (opt-in via --resume).
+
+        Only an answer of the same provider is reused: the provider is part of the hash, and the recorded provider id
+        is checked as well, so a Gemini answer can never stand in for an Anthropic one (or the other way round)."""
+        current = provider_id_of(self.provider)
         for model in getattr(self.provider, "models", [self.provider.model]):
-            record = self.resume.get(request_hash(model, system, prompt))
-            if record is not None:
+            record = self.resume.get(request_hash(model, system, prompt, current))
+            if record is not None and (record.get("provider_id") or "gemini") == current:
                 usage = record.get("usage") or {}
                 self.resumed_calls += 1
                 return RawResponse(text=record["response_text"], model=model, model_version=record.get("model_version"),
                                    prompt_tokens=usage.get("prompt"), output_tokens=usage.get("output"),
                                    thinking_tokens=usage.get("thinking"), total_tokens=usage.get("total"),
-                                   cached_tokens=usage.get("cached"), from_cache=True, attempts=0)
+                                   cached_tokens=usage.get("cached"), cache_write_tokens=usage.get("cache_write"),
+                                   from_cache=True, attempts=0)
         return None
 
     def _pace(self) -> None:
@@ -154,15 +173,19 @@ class StructuredClient:
         if self.trace_dir is None:
             return
         self._sequence += 1
+        current = provider_id_of(self.provider)
         payload = {
             "sequence": self._sequence, "stage": stage, "mode": str(self.provider.mode), "provider": self.provider.name,
+            "provider_id": current,
             "model": response.model or self.provider.model, "model_version": response.model_version,
             "resumed": response.from_cache,
-            "request_sha256": request_hash(response.model or self.provider.model, system, prompt),
+            "request_sha256": request_hash(response.model or self.provider.model, system, prompt, current),
             "system": system, "prompt": prompt, "response_text": response.text,
             "response_sha256": hashlib.sha256(response.text.encode("utf-8")).hexdigest(), "validation_error": error,
             "usage": {"prompt": response.prompt_tokens, "output": response.output_tokens,
-                      "thinking": response.thinking_tokens, "total": response.total_tokens, "cached": response.cached_tokens},
+                      "thinking": response.thinking_tokens, "total": response.total_tokens, "cached": response.cached_tokens,
+                      "cache_write": response.cache_write_tokens},
+            "cost_usd": None if response.from_cache else response.cost_usd,
             "attempts": response.attempts, "failed_attempts": response.failed_attempts,
         }
         target = self.trace_dir / f"{self._sequence:02d}_{stage}.json"
@@ -186,7 +209,7 @@ def load_resume(trace_root: Path) -> dict[str, dict]:
     return answers
 
 
-USAGE_KEYS = ("prompt", "output", "thinking", "total", "cached")
+USAGE_KEYS = ("prompt", "output", "thinking", "total", "cached", "cache_write")
 
 
 def usable_trace(record) -> bool:
@@ -204,13 +227,19 @@ def usable_trace(record) -> bool:
         return False
     if record.get("model_version") is not None and not isinstance(record.get("model_version"), str):
         return False
+    if record.get("provider_id") is not None and not isinstance(record.get("provider_id"), str):
+        return False
     recorded = record.get("response_sha256")
     return recorded is None or recorded == hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def request_hash(model: str, system: str, prompt: str) -> str:
+def request_hash(model: str, system: str, prompt: str, provider_id: str | None = None) -> str:
+    """SHA-256 of the request. Gemini (and offline mocks) keep the original form, so traces written before the
+    provider id existed still resume and replay; any other provider is part of the hashed bytes, so a recording of one
+    provider can never match a request to another even when model, system and prompt coincide."""
     digest = hashlib.sha256()
-    for part in (model, system, prompt):
+    parts = (model, system, prompt) if provider_id in LEGACY_HASH_PROVIDERS else (f"provider:{provider_id}", model, system, prompt)
+    for part in parts:
         digest.update(part.encode("utf-8"))
         digest.update(b"\x00")
     return digest.hexdigest()

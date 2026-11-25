@@ -7,7 +7,11 @@ Usage (from the project root; the quota-budget skill applies before any live run
     .venv/Scripts/python -I eval/score.py artifacts/eval/<run>
 
 This runner NEVER reads eval/labels: scoring is a separate step (eval/score.py) after all runs have finished.
-Fallback to another model is disabled unless --allow-fallback is given; any fallback is recorded per document.
+One evaluation run = one provider and one model for every system and document (`--provider`, default gemini), so the
+pipeline and the baseline are always compared on the same configuration; another provider is a separate run with its
+own folder and its own row in the summary. A paid provider needs --allow-paid and --max-cost-usd: that limit is shared
+by the whole evaluation and every attempt is reserved against it (and the cumulative REQSENTINEL_PAID_BUDGET_USD).
+Fallback to another model is disabled unless --allow-fallback is given (Gemini only); any fallback is recorded.
 Each document run is capped by REQSENTINEL_MAX_REQUESTS and by what is left of --max-total-requests. Before a
 document is started, the estimated cost of all systems on it is compared with what is left: if it does not fit,
 no further document is started and the manifest says so, so every started document is run by every system.
@@ -53,6 +57,7 @@ def pipeline_prediction(run: AnalysisRun, split: str, name: str) -> dict:
             verdicts[key] = verdicts.get(key, 0) + 1
     return {
         "system": "pipeline", "split": split, "name": name, "mode": str(run.passport.mode), "model": run.passport.model,
+        "provider_id": run.passport.provider_id, "cost_usd": usage.cost.charged_usd if usage and usage.cost else None,
         "models_used": run.passport.model_versions, "status": run.passport.status, "error": None,
         "incomplete_reasons": run.passport.incomplete_reasons, "readiness": run.readiness.verdict.value,
         "fallback_events": usage.fallback_events if usage else [],
@@ -75,6 +80,9 @@ def baseline_prediction(result: BaselineResult, split: str, name: str) -> dict:
     candidates = [*result.findings, *result.rejected]
     return {
         "system": "baseline", "split": split, "name": name, "mode": result.mode, "model": result.model,
+        "provider_id": result.provider_id,
+        "cost_usd": round(sum(record.cost_usd or 0 for record in result.llm_calls), 6)
+        if any(record.cost_usd is not None for record in result.llm_calls) else None,
         "models_used": sorted({record.model for record in result.llm_calls}),
         "status": "COMPLETED" if result.error is None else "INCOMPLETE", "error": result.error, "readiness": None,
         "fallback_events": [f"{event['stage']}: {event['from']} → {event['to']} ({event['reason']})" for event in result.fallback_events],
@@ -115,10 +123,11 @@ def _estimate(systems: list[str], observed: dict[str, list[int]]) -> int:
 
 
 def evaluate(documents: list[tuple[str, str]], systems: list[str], make_provider, settings, out: Path,
-             max_total_requests: int = 0, trace_root: Path | None = None, progress=print, extra: dict | None = None) -> dict:
+             max_total_requests: int = 0, trace_root: Path | None = None, progress=print, extra: dict | None = None,
+             on_finish=None) -> dict:
     """Run every system on every document; `make_provider(system, split, name)` returns a fresh provider.
 
-    manifest.json is written to `out` even when a run raises.
+    manifest.json is written to `out` even when a run raises; `on_finish(manifest)` may add to it first (cost).
     """
     out.mkdir(parents=True, exist_ok=True)
     spent = 0
@@ -161,7 +170,7 @@ def evaluate(documents: list[tuple[str, str]], systems: list[str], make_provider
                     else:
                         prediction = baseline_prediction(run_baseline(path, run_settings, provider, trace_dir=traces), split, name)
                 except Exception as error:  # noqa: BLE001 — recorded in the prediction and the manifest, then the evaluation stops
-                    prediction = failed_prediction(system, split, name, str(provider.mode), settings.model, error)
+                    prediction = failed_prediction(system, split, name, str(provider.mode), provider.model, error)
                     halt = True
                 (folder / f"{split}__{name}.prediction.json").write_text(json.dumps(prediction, ensure_ascii=False, indent=2),
                                                                          encoding="utf-8")
@@ -188,6 +197,8 @@ def evaluate(documents: list[tuple[str, str]], systems: list[str], make_provider
     finally:
         manifest["finished_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
         manifest["attempts_total"] = spent
+        if on_finish is not None:
+            on_finish(manifest)
         (out / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     return manifest
 
@@ -201,6 +212,14 @@ def main() -> int:
     parser.add_argument("--replay-from", type=Path, default=None, help="каталог прежнего оценочного прогона (для replay)")
     parser.add_argument("--allow-fallback", action="store_true", help="разрешить резервные модели (каждое переключение записывается)")
     parser.add_argument("--max-total-requests", type=int, default=0, help="общий лимит попыток на всю оценку (0 — без лимита)")
+    parser.add_argument("--provider", choices=("gemini", "anthropic"), default=None,
+                        help="один провайдер на всю оценку (иначе REQSENTINEL_PROVIDER, по умолчанию gemini)")
+    parser.add_argument("--model", default=None, help="модель выбранного провайдера; одна на все системы и документы")
+    parser.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"), default=None,
+                        help="Anthropic: глубина размышлений (иначе REQSENTINEL_ANTHROPIC_EFFORT)")
+    parser.add_argument("--allow-paid", action="store_true", help="разрешить платные запросы этой оценки")
+    parser.add_argument("--max-cost-usd", type=float, default=None,
+                        help="платный провайдер: денежный лимит на всю оценку (все системы и документы вместе)")
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
 
@@ -211,17 +230,27 @@ def main() -> int:
     systems = [system for system in args.systems.split(",") if system]
     if set(systems) - set(SYSTEMS):
         parser.error(f"системы: {', '.join(SYSTEMS)}")
-    settings = load_settings()
-    if not args.allow_fallback:
+    settings = load_settings(model=args.model, provider=args.provider, effort=args.effort)
+    if not args.allow_fallback or settings.provider != "gemini":
         settings.fallback_models = []
     commit, dirty = _git()
-    out = args.out or ROOT / "artifacts" / "eval" / f"{datetime.now().strftime('%Y%m%dT%H%M%S')}-{args.split}-{args.mode}"
+    label = settings.provider if args.mode == "live" else "replay"
+    out = args.out or ROOT / "artifacts" / "eval" / f"{datetime.now().strftime('%Y%m%dT%H%M%S')}-{args.split}-{args.mode}-{label}"
+    guard = None
 
     if args.mode == "live":
-        from reqsentinel.llm.gemini import GeminiProvider
+        from reqsentinel.llm.factory import create_provider, is_paid, paid_guard
+
+        if is_paid(settings):  # one money guard for the whole evaluation: every attempt of every run is reserved on it
+            guard = paid_guard(settings, allow_paid=args.allow_paid, max_cost_usd=args.max_cost_usd)
+        elif args.allow_paid or args.max_cost_usd is not None:
+            parser.error("--allow-paid и --max-cost-usd относятся только к платному провайдеру")
 
         def make_provider(system, split, name):
-            return GeminiProvider(settings, notify=print)
+            provider = create_provider(settings, cost_guard=guard, notify=print)
+            if guard is not None:
+                provider.bind_run(f"eval-{system}-{split}__{name}")
+            return provider
     else:
         if args.replay_from is None:
             parser.error("--mode replay требует --replay-from")
@@ -234,11 +263,21 @@ def main() -> int:
             return ReplayProvider(runs[-1])
 
     extra = {"split": args.split, "mode": args.mode.upper(), "git_commit": commit, "git_dirty": dirty,
-             "model": settings.model, "thinking_level": settings.thinking_level, "fallback_allowed": args.allow_fallback,
+             "provider": settings.provider if args.mode == "live" else None,
+             "model": settings.active_model,
+             "thinking_level": settings.thinking_level if settings.provider == "gemini" else None,
+             "effort": settings.anthropic_effort if settings.provider == "anthropic" else None,
+             "max_output_tokens": settings.max_output_tokens,
+             "fallback_allowed": args.allow_fallback and settings.provider == "gemini",
              "max_requests_per_document": settings.max_requests, "max_total_requests": args.max_total_requests,
              "heldout_freeze": (EVAL / "labels" / "heldout.sha256").read_text(encoding="utf-8") if args.split == "heldout" else None}
+
+    def add_cost(manifest: dict) -> None:
+        if guard is not None:
+            manifest["cost"] = guard.summary()
+
     evaluate([(args.split, name) for name in names], systems, make_provider, settings, out, args.max_total_requests,
-             trace_root=out / "traces", extra=extra)
+             trace_root=out / "traces", extra=extra, on_finish=add_cost)
     print(f"Предсказания записаны в {out}. Подсчёт: .venv/Scripts/python -I eval/score.py {out}")
     return 0
 

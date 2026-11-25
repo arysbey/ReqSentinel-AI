@@ -15,7 +15,7 @@ from pathlib import Path
 
 from ..config import Settings
 from ..ingest import load_document
-from ..llm.base import Budget, Provider, StructuredClient
+from ..llm.base import Budget, Provider, StructuredClient, provider_id_of
 from ..models import Document, Finding, LLMCallRecord, Scope
 from .prompts import SYSTEM, baseline_prompt
 from .verify import _finalise, deduplicate, verify_evidence
@@ -27,6 +27,7 @@ class BaselineResult:
     document: Document
     mode: str
     model: str
+    provider_id: str | None = None
     requirements_found: int = 0
     findings: list[Finding] = field(default_factory=list)  # anchored (published) findings
     rejected: list[Finding] = field(default_factory=list)  # claims whose citations were not found
@@ -48,7 +49,8 @@ def run_baseline(input_path: str | Path, settings: Settings, provider: Provider,
     budget = Budget(settings.max_requests, settings.max_total_tokens)
     client = StructuredClient(provider=provider, budget=budget, min_interval_s=settings.min_interval_s,
                               trace_dir=(trace_dir / run_id) if trace_dir else None, sleep=sleep)
-    result = BaselineResult(document=document, mode=str(provider.mode), model=provider.model)
+    result = BaselineResult(document=document, mode=str(provider.mode), model=provider.model,
+                            provider_id=provider_id_of(provider))
     try:
         wire = client.call("baseline", SYSTEM, baseline_prompt(document), WireBaseline)
     except Exception as exc:  # noqa: BLE001 - the benchmark records the failure instead of crashing

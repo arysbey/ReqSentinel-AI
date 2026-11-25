@@ -73,7 +73,10 @@ def _run(folder: Path) -> dict:
         except (OSError, ValueError, KeyError):
             continue
     entry = {
-        "id": folder.name, "split": manifest.get("split"), "mode": manifest.get("mode"), "model": manifest.get("model"),
+        "id": folder.name, "split": manifest.get("split"), "mode": manifest.get("mode"),
+        # one row per evaluation run; a run uses one provider and one model (manifests before 4B were all Gemini)
+        "provider": manifest.get("provider") or ("gemini" if manifest.get("mode") == "LIVE" else None),
+        "model": manifest.get("model"), "cost_usd": (manifest.get("cost") or {}).get("charged_usd"),
         "git_commit": manifest.get("git_commit"), "git_dirty": manifest.get("git_dirty"),
         "started_at": manifest.get("started_at"), "finished_at": manifest.get("finished_at"),
         "systems": sorted({document["system"] for document in documents}),

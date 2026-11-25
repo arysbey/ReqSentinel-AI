@@ -358,6 +358,10 @@ class LLMCallRecord(BaseModel):
     thinking_tokens: int | None = None
     total_tokens: int | None = None
     cached_tokens: int | None = None
+    cache_write_tokens: int | None = Field(default=None, description="Input tokens written to the provider's prompt cache.")
+    cost_usd: float | None = Field(default=None, description=(
+        "Paid providers only: token-based cost estimate of this call's attempts (observed usage × price table; the "
+        "whole reservation for an attempt whose outcome is unknown). Not the provider's invoice."))
     repaired: bool = False
     resumed: bool = False
     failed: bool = False
@@ -379,6 +383,32 @@ class StageUsage(BaseModel):
     total_tokens: int | None = 0
 
 
+class CostSummary(BaseModel):
+    """Money accounting of a paid run: token-based ESTIMATES from the service's usage report and the price table, not
+    the provider's invoice (only the provider's console shows that)."""
+
+    currency: str = "USD"
+    provider_id: str
+    model: str
+    pricing_source: str
+    pricing_verified: str
+    prices_per_mtok: dict[str, float]
+    run_limit_usd: float = Field(description="Per-run limit (--max-cost-usd).")
+    budget_usd: float = Field(description="Cumulative paid budget (REQSENTINEL_PAID_BUDGET_USD).")
+    spent_before_usd: float = Field(description="Ledger total when the run started: settled charges + open reservations.")
+    observed_usd: float = Field(default=0.0, description="Attempts with final usage reported: usage × price.")
+    unknown_outcome_upper_usd: float = Field(default=0.0, description=(
+        "Attempts whose outcome is unknown (timeout, dropped stream): their whole reservation is counted."))
+    charged_usd: float = Field(default=0.0, description="observed_usd + unknown_outcome_upper_usd.")
+    max_reservation_usd: float = Field(default=0.0, description="Largest reservation made before a single attempt.")
+    reservations: int = 0
+    refused_reservations: int = Field(default=0, description="Attempts NOT sent because the reservation did not fit.")
+    open_reservations: int = 0
+    ledger: str | None = None
+    ledger_problem: str | None = None
+    note: str = "Оценка по токенам из отчёта сервиса и таблице цен; фактический счёт — только в консоли провайдера."
+
+
 class UsageSummary(BaseModel):
     """API usage of one run. Observed numbers come from the service; nothing here is estimated unless named so."""
 
@@ -390,6 +420,7 @@ class UsageSummary(BaseModel):
     fresh_thinking_tokens: int = 0
     fresh_total_tokens: int = 0
     fresh_cached_tokens: int = 0
+    fresh_cache_write_tokens: int = 0
     fresh_usage_complete: bool = True
     estimated_tokens_without_usage: int = 0
     resumed_calls: int = 0
@@ -406,6 +437,7 @@ class UsageSummary(BaseModel):
     budget_exhausted: bool = False
     fallback_events: list[str] = Field(default_factory=list)
     by_stage: list[StageUsage] = Field(default_factory=list)
+    cost: CostSummary | None = Field(default=None, description="Paid providers only; absent for free-tier and offline runs.")
 
 
 class PassStatus(StrEnum):
@@ -451,7 +483,12 @@ class RunPassport(BaseModel):
                                                                      "of the run (see reqsentinel.provenance).")
     mode: RunMode
     provider: str
+    provider_id: str | None = Field(default=None, description=(
+        "Stable provider identifier: gemini | anthropic | mock | replay source. Absent in results written before "
+        "Milestone 4B, which were all Gemini or offline runs."))
     model: str
+    generation: dict[str, str | int | None] | None = Field(default=None, description=(
+        "Generation settings that change the model's behaviour or cost (effort, answer allowance, prompt caching)."))
     model_versions: list[str] = Field(default_factory=list)
     rubric_version: str
     status: str = "COMPLETED"

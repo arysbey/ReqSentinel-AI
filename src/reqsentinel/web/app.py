@@ -29,6 +29,13 @@ from .views import graph_view, next_daily_reset
 ROOT = Path(__file__).resolve().parents[3]
 DATA_NOTICE = ("Бесплатный тариф Gemini: Google может использовать переданный текст для улучшения своих продуктов. "
                "Не отправляйте конфиденциальные банковские документы.")
+PAID_DATA_NOTICE = ("Платный API Anthropic: текст документа отправляется в Anthropic, каждый запуск расходует деньги в "
+                    "пределах лимита, заданного при запуске сервера. Не отправляйте конфиденциальные банковские документы.")
+PROVIDER_TITLES = {"gemini": "Gemini", "anthropic": "Anthropic, платно"}
+
+
+def data_notice(settings: Settings) -> str:
+    return PAID_DATA_NOTICE if settings.provider == "anthropic" else DATA_NOTICE
 STATE_HEADER = "x-reqsentinel"  # required on every state-changing request: a cross-site form cannot set it
 LOCAL_HOSTS = ("127.0.0.1", "localhost")  # IPv6 [::1] is not offered: Starlette's host check cannot match it
 EXPORTS = {"md": ("text/markdown; charset=utf-8", "md"), "json": ("application/json; charset=utf-8", "json"),
@@ -44,9 +51,11 @@ class WebConfig:
     ui_dist: Path | None = ROOT / "ui" / "dist"
     settings: Settings = field(default_factory=Settings)
     allow_live: bool = False
-    provider_factory: object | None = None  # tests inject providers; None = dry run / Gemini
+    provider_factory: object | None = None  # tests inject providers; None = dry run / the configured provider
     allowed_hosts: tuple[str, ...] = ("127.0.0.1", "localhost")
     trace_dir: Path | None = ROOT / "artifacts" / "runs"
+    allow_paid: bool = False  # a paid provider additionally needs this server flag and a per-run limit
+    max_cost_usd: float | None = None
 
 
 def _error(status: int, code: str, message: str, hint: str | None = None) -> JSONResponse:
@@ -54,16 +63,26 @@ def _error(status: int, code: str, message: str, hint: str | None = None) -> JSO
 
 
 def live_state(config: WebConfig) -> dict:
-    key = bool(config.settings.api_key) and not config.settings.api_key.startswith("your_")
+    """Whether a live analysis may start. The key itself never leaves the server: only "configured or not"."""
+    settings = config.settings
+    paid = settings.provider == "anthropic"
+    secret = settings.anthropic_api_key if paid else settings.api_key
+    key = bool(secret) and not secret.startswith("your_")
+    key_name = "REQSENTINEL_ANTHROPIC_API_KEY" if paid else "GEMINI_API_KEY"
     if not config.allow_live:
         reason = ("Живой режим выключен: сервер запущен без --allow-live. Доступны сохранённые прогоны и структурный "
                   "прогон без LLM (MOCK).")
     elif not key:
-        reason = "Живой режим недоступен: на сервере не задан GEMINI_API_KEY (файл .env)."
+        reason = f"Живой режим недоступен: на сервере не задан {key_name} (файл .env)."
+    elif paid and not (config.allow_paid and config.max_cost_usd):
+        reason = ("Живой режим недоступен: провайдер Anthropic платный, а сервер запущен без --allow-paid и "
+                  "--max-cost-usd.")
+    elif paid and not settings.anthropic_model:
+        reason = "Живой режим недоступен: не выбрана модель Anthropic (--model или REQSENTINEL_ANTHROPIC_MODEL)."
     else:
         reason = None
-    return {"enabled": config.allow_live and key, "allowed_by_server": config.allow_live, "key_configured": key,
-            "reason": reason}
+    return {"enabled": reason is None, "allowed_by_server": config.allow_live, "key_configured": key,
+            "provider": settings.provider, "paid": paid, "reason": reason}
 
 
 def create_app(config: WebConfig | None = None) -> FastAPI:
@@ -76,9 +95,9 @@ def create_app(config: WebConfig | None = None) -> FastAPI:
         if mode == "dry_run":
             return dry_run_provider()
         if mode == "live" and live_state(config)["enabled"]:
-            from ..llm.gemini import GeminiProvider
+            from ..llm.factory import create_provider
 
-            return GeminiProvider(settings)
+            return create_provider(settings, allow_paid=config.allow_paid, max_cost_usd=config.max_cost_usd)
         raise ConfigError("Живой режим недоступен.", live_state(config)["reason"])
 
     registry = Registry(config.artifacts)
@@ -142,19 +161,21 @@ def create_app(config: WebConfig | None = None) -> FastAPI:
         active = workspace.active_job()
         return {
             "app": "ReqSentinel AI", "version": __version__, "git_commit": commit, "git_dirty": dirty,
-            "live": live_state(config), "model": settings.model, "fallback_models": settings.fallback_models,
+            "live": live_state(config), "provider": settings.provider, "model": settings.active_model,
+            "fallback_models": settings.fallback_models if settings.provider == "gemini" else [],
             "limits": {"max_requests": settings.max_requests, "max_total_tokens": settings.max_total_tokens,
                        "max_output_tokens": settings.max_output_tokens, "review_batch_size": settings.review_batch_size,
                        "max_upload_bytes": MAX_UPLOAD_BYTES,
                        "semantics": "Попытки — жёсткий лимит; токены — мягкий лимит с резервом на ответ."},
             "modes": [
-                {"id": "live", "title": "Живой анализ (Gemini)", "run_mode": RunMode.LIVE.value,
+                {"id": "live", "title": f"Живой анализ ({PROVIDER_TITLES.get(settings.provider, settings.provider)})",
+                 "run_mode": RunMode.LIVE.value,
                  "available": live_state(config)["enabled"], "reason": live_state(config)["reason"]},
                 {"id": "dry_run", "title": "Структурный прогон без LLM", "run_mode": RunMode.MOCK.value, "available": True,
                  "reason": "Проверяет загрузку, разбор, детерминированные правила и отчёт; модель не вызывается, "
                            "результат помечен MOCK и не является анализом."},
             ],
-            "data_notice": DATA_NOTICE,
+            "data_notice": data_notice(settings),
             "quota": {"probed": False, "note": "Квота не проверяется автоматически: проверка сама расходует запрос.",
                       "next_reset": next_daily_reset(), "recorded_events": quota_events(entries)[:5]},
             "active_job": active.public() if active else None,
@@ -253,8 +274,10 @@ def create_app(config: WebConfig | None = None) -> FastAPI:
             if not state["enabled"]:
                 return _error(409, "LIVE_DISABLED", state["reason"])
             if not (confirm_live and no_confidential_data):
-                return _error(422, "LIVE_NOT_CONFIRMED", "Живой анализ расходует бесплатную квоту и отправляет текст в "
-                                                         "Google: подтвердите оба условия.", DATA_NOTICE)
+                spends = ("расходует деньги и отправляет текст в Anthropic" if settings.provider == "anthropic"
+                          else "расходует бесплатную квоту и отправляет текст в Google")
+                return _error(422, "LIVE_NOT_CONFIRMED", f"Живой анализ {spends}: подтвердите оба условия.",
+                              data_notice(settings))
         try:
             job = workspace.start(upload_id, mode)  # the busy check and the start are one step under the lock
         except WorkspaceBusy:

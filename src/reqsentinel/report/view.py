@@ -32,6 +32,7 @@ from .markdown import (
     _usage_rows,
     completion_text,
     defect_count_line,
+    generation_text,
     limitations,
 )
 
@@ -223,6 +224,7 @@ def build_view(run: AnalysisRun, note: str | None = None) -> ReportView:
         ("Формат и объём", f"{p.document_format}, {volume}, {document.size_bytes} байт, блоков текста: {len(document.blocks)}"),
         ("Дата и время прогона", f"{p.started_at} — {p.finished_at or '—'} ({p.duration_s} с)"),
         ("Модель", f"{p.provider}, основная {p.model}; фактически отвечали: {', '.join(p.model_versions) or '—'}"),
+        *([("Параметры генерации", generation_text(p))] if generation_text(p) else []),
         ("Режим", str(p.mode)),
         ("Агент", f"{p.agent_name}, версия {version}"),
         *([("Отпечаток движка анализа", p.engine_fingerprint)] if p.engine_fingerprint else []),
