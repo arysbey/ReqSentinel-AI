@@ -432,7 +432,8 @@ def test_report_separates_defects_questions_recommendations_and_rejections():
             "acceptance_scenario": None}},
         "«Удобный» не проверяется": {"category": "recommendation"}}))
     report = render_markdown(run)
-    for heading in ("## Приложение А. Подтверждённые дефекты", "## Приложение Б. Очередь решений для владельца требований",
+    # Appendix A was renamed in Milestone 3A: it also lists defects without a semantic verdict, which are not "confirmed".
+    for heading in ("## Приложение А. Дефекты с подтверждёнными цитатами", "## Приложение Б. Очередь решений для владельца требований",
                     "## Приложение В. Рекомендации", "## Приложение Г. Отклонённые и неподтверждённые кандидаты",
                     "## Приложение Д. Покрытие анализа и ограничения", "## Приложение Е. Методика"):
         assert heading in report

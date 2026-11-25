@@ -24,6 +24,7 @@ def test_live_structured_output_and_usage_accounting(tmp_path):
     settings = load_settings()
     settings.fallback_models = []
     settings.max_retries = 1
+    settings.max_output_tokens = 2048  # the answer allowance is reserved before the attempt and must fit the 20 000 cap
     provider = GeminiProvider(settings)
     budget = Budget(max_requests=2, max_total_tokens=20_000)
     client = StructuredClient(provider=provider, budget=budget, min_interval_s=0, trace_dir=tmp_path)

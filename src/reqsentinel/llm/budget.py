@@ -1,4 +1,12 @@
-"""Request-attempt and token budget, enforced before EVERY HTTP attempt (retries and fallbacks included).
+"""Request-attempt and token budget, checked before EVERY HTTP attempt (retries and fallbacks included).
+
+Two different guarantees:
+- the attempt cap is HARD: an attempt is never sent once `max_requests` attempts have been made;
+- the token cap is SOFT (a pre-flight limit): before an attempt the budget reserves the tokens already used plus an
+  estimate of the prompt (3 characters per token) plus the largest answer the request allows (`maxOutputTokens`), and
+  refuses the attempt if that would pass `max_total_tokens`. The real total can still differ: the prompt estimate is
+  approximate and the service may count reasoning tokens outside `maxOutputTokens`. Any overrun is recorded
+  (`token_overrun`) and shown in the report; after it no further attempt is sent.
 
 Accounting rules:
 - one *attempt* is one request sent to the model service, successful or not; the cap applies to attempts;
@@ -9,6 +17,7 @@ Accounting rules:
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from ..errors import BudgetExceeded
@@ -40,12 +49,23 @@ def _produced_answer(attempt: AttemptLog) -> bool:
 
 @dataclass
 class Budget:
-    max_requests: int  # hard cap on attempts; 0 = unlimited
-    max_total_tokens: int  # hard cap on observed + estimated tokens; 0 = unlimited
+    max_requests: int  # HARD cap on attempts; 0 = unlimited
+    max_total_tokens: int  # SOFT pre-flight cap on tokens (see the module docstring); 0 = unlimited
     attempts: list[AttemptLog] = field(default_factory=list)
     observed_tokens: int = 0
     estimated_tokens: int = 0  # estimates for successful attempts that returned no usage metadata
     exhausted: bool = False
+    cancelled: str | None = None  # why the run was stopped by the user; the next attempt is refused (graceful INCOMPLETE)
+    cancel_check: Callable[[], str | None] | None = None  # polled before every attempt (the web UI's "Остановить")
+
+    @property
+    def used_tokens(self) -> int:
+        return self.observed_tokens + self.estimated_tokens
+
+    @property
+    def token_overrun(self) -> int:
+        """Tokens above the soft cap after the fact (0 when within the cap or uncapped)."""
+        return max(0, self.used_tokens - self.max_total_tokens) if self.max_total_tokens else 0
 
     @property
     def requests(self) -> int:
@@ -60,8 +80,18 @@ class Budget:
         """False if any attempt that produced an answer (accepted or rejected) came without usage metadata."""
         return all(attempt.total_tokens is not None for attempt in self.attempts if _produced_answer(attempt))
 
-    def reserve(self, stage: str, estimated_prompt_tokens: int = 0) -> None:
-        """Called immediately before an attempt is sent; raises if the attempt would exceed a cap."""
+    def reserve(self, stage: str, estimated_prompt_tokens: int = 0, output_allowance: int = 0) -> None:
+        """Called immediately before an attempt is sent; raises if the attempt would exceed a cap.
+
+        `output_allowance` is the largest answer the request may produce (maxOutputTokens); reserving it keeps a
+        long or reasoning-heavy answer from silently pushing the run past the token cap.
+        """
+        if not self.cancelled and self.cancel_check is not None:
+            self.cancelled = self.cancel_check()
+        if self.cancelled:
+            self.exhausted = True
+            raise BudgetExceeded(f"Анализ остановлен пользователем перед этапом «{stage}»: {self.cancelled}",
+                                 "Полученные ответы сохранены; запустите анализ заново, когда будете готовы.")
         if self.max_requests and len(self.attempts) >= self.max_requests:
             self.exhausted = True
             raise BudgetExceeded(
@@ -69,13 +99,13 @@ class Budget:
                 "Новые запросы не отправляются.",
                 "Увеличьте REQSENTINEL_MAX_REQUESTS или продолжите позже с --resume: полученные ответы сохранены.",
             )
-        planned = self.observed_tokens + self.estimated_tokens + estimated_prompt_tokens
+        planned = self.used_tokens + estimated_prompt_tokens + output_allowance
         if self.max_total_tokens and planned > self.max_total_tokens:
             self.exhausted = True
             raise BudgetExceeded(
                 f"Бюджет токенов ({self.max_total_tokens}) не позволяет отправить запрос этапа «{stage}» "
-                f"(уже израсходовано {self.observed_tokens + self.estimated_tokens}, запрос ≈{estimated_prompt_tokens}).",
-                "Увеличьте REQSENTINEL_MAX_TOTAL_TOKENS или сократите документ.",
+                f"(уже израсходовано {self.used_tokens}, запрос ≈{estimated_prompt_tokens}, резерв на ответ {output_allowance}).",
+                "Увеличьте REQSENTINEL_MAX_TOTAL_TOKENS, уменьшите REQSENTINEL_MAX_OUTPUT_TOKENS или сократите документ.",
             )
 
     def record(self, attempt: AttemptLog, estimated_prompt_tokens: int = 0) -> None:

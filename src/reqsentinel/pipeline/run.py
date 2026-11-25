@@ -100,7 +100,9 @@ def _stage_group(stage: str) -> str:
 
 def usage_summary(client: StructuredClient, budget: Budget, provider: Provider, settings: Settings) -> UsageSummary:
     usage = UsageSummary(max_requests=settings.max_requests, max_total_tokens=settings.max_total_tokens,
-                         budget_exhausted=budget.exhausted)
+                         output_allowance=settings.max_output_tokens if provider.mode is RunMode.LIVE else 0,
+                         budget_exhausted=budget.exhausted, token_overrun=budget.token_overrun,
+                         cancelled=budget.cancelled)
     if provider.mode is RunMode.LIVE:
         attempts = budget.attempts
         usage.fresh_attempts = len(attempts)
@@ -138,7 +140,10 @@ def usage_summary(client: StructuredClient, budget: Budget, provider: Provider, 
 
 def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, trace_dir: Path | None = None,
             resume: bool = False,
-            progress: Progress = lambda message: None, sleep: Callable[[float], None] = time.sleep) -> AnalysisRun:
+            progress: Progress = lambda message: None, sleep: Callable[[float], None] = time.sleep,
+            cancel_check: Callable[[], str | None] | None = None) -> AnalysisRun:
+    """Run the whole analysis. `cancel_check` is polled before every model request; a non-empty answer stops the
+    run at that request boundary and the result is an INCOMPLETE run with everything obtained so far."""
     started = datetime.now().astimezone()
     clock = time.monotonic()
     progress("Чтение и разбор документа…")
@@ -155,7 +160,7 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
         model=provider.model, rubric_version=RUBRIC_VERSION,
     )
     run = AnalysisRun(passport=passport, document=document)
-    budget = Budget(settings.max_requests, settings.max_total_tokens)
+    budget = Budget(settings.max_requests, settings.max_total_tokens, cancel_check=cancel_check)
     client = StructuredClient(
         provider=provider, budget=budget, min_interval_s=settings.min_interval_s,
         trace_dir=(trace_dir / run_id) if trace_dir else None, sleep=sleep,
@@ -331,7 +336,9 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
     passport.duration_s = round(time.monotonic() - clock, 1)
     run.summary = summarise(run)
     run.readiness = decide(run)
-    progress(f"Готово: требований {run.summary.requirements_total}, подтверждённых дефектов {run.summary.findings_total}, "
+    confirmed = run.summary.defects_established + run.summary.defects_critic_supported
+    progress(f"Готово: требований {run.summary.requirements_total}, дефектов с цитатами {run.summary.findings_total} "
+             f"(подтверждено {confirmed}, не проверено {run.summary.defects_unverified}), "
              f"вопросов {run.summary.questions_total}, рекомендаций {run.summary.recommendations_total}, "
              f"отклонено кандидатов {run.summary.candidates_rejected}.")
     return run

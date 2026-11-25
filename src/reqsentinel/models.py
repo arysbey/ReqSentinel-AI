@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from enum import Enum
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, computed_field
 
 
 class StrEnum(str, Enum):
@@ -204,6 +204,23 @@ class SemanticVerdict(StrEnum):
     NOT_CHECKED = "NOT_CHECKED"
 
 
+class Assurance(StrEnum):
+    """How far a published item is proven; shown next to its category in every report format and in the UI.
+
+    Only ESTABLISHED_BY_RULE and CRITIC_SUPPORTED count as confirmed. An item without a semantic verdict (NOT_CHECKED,
+    or a run made before the semantic check existed) is UNVERIFIED: a candidate whose citations exist, never a
+    confirmed defect.
+    """
+
+    ESTABLISHED_BY_RULE = "established_by_rule"
+    CRITIC_SUPPORTED = "critic_supported"
+    UNVERIFIED = "unverified"
+    REJECTED = "rejected"
+
+
+CONFIRMED = (Assurance.ESTABLISHED_BY_RULE, Assurance.CRITIC_SUPPORTED)
+
+
 class Impact(BaseModel):
     """Impact facts from which the code derives severity (see pipeline/severity.py)."""
 
@@ -277,6 +294,23 @@ class Finding(BaseModel):
     @property
     def published(self) -> bool:  # kept for callers that predate the semantic check
         return self.anchored
+
+    @computed_field  # serialised with the run, so every consumer (CLI JSON, HTML, PDF, UI) reads the same value
+    @property
+    def assurance(self) -> Assurance:
+        if not self.anchored or self.duplicate:
+            return Assurance.REJECTED
+        check = self.semantic
+        if check is None or check.verdict is SemanticVerdict.NOT_CHECKED:
+            return Assurance.UNVERIFIED
+        if check.verdict in (SemanticVerdict.CONTRADICTED_BY_SOURCE, SemanticVerdict.INSUFFICIENT_EVIDENCE,
+                             SemanticVerdict.DUPLICATE):
+            return Assurance.REJECTED
+        if check.verdict is SemanticVerdict.SUPPORTED and check.method == "rule":
+            return Assurance.ESTABLISHED_BY_RULE
+        if check.method == "llm_critic":  # SUPPORTED or REQUIRES_CLARIFICATION by the independent critic
+            return Assurance.CRITIC_SUPPORTED
+        return Assurance.UNVERIFIED
 
 
 class CriterionAssessment(BaseModel):
@@ -357,8 +391,12 @@ class UsageSummary(BaseModel):
     replayed_calls: int = 0
     replayed_total_tokens: int = 0
     mock_calls: int = 0
-    max_requests: int = 0
-    max_total_tokens: int = 0
+    max_requests: int = Field(default=0, description="HARD cap: no attempt is sent beyond it.")
+    max_total_tokens: int = Field(default=0, description="SOFT pre-flight cap: prompt estimate + answer allowance are "
+                                                         "reserved before each attempt; the real total may differ.")
+    output_allowance: int = Field(default=0, description="Answer allowance reserved per attempt (maxOutputTokens).")
+    token_overrun: int = Field(default=0, description="Tokens used above the soft cap, after the fact.")
+    cancelled: str | None = Field(default=None, description="Set when the user stopped the run.")
     budget_exhausted: bool = False
     fallback_events: list[str] = Field(default_factory=list)
     by_stage: list[StageUsage] = Field(default_factory=list)
@@ -416,7 +454,11 @@ class Summary(BaseModel):
 
     requirements_total: int = 0
     requirements_with_violations: int = 0
-    findings_total: int = Field(default=0, description="Published verified DEFECTS (questions and recommendations excluded).")
+    findings_total: int = Field(default=0, description="Published DEFECTS with verified citations, confirmed or not "
+                                                       "(questions and recommendations excluded).")
+    defects_established: int = Field(default=0, description="Defects proven by a deterministic rule.")
+    defects_critic_supported: int = Field(default=0, description="Defects supported by the independent LLM critic.")
+    defects_unverified: int = Field(default=0, description="Defect candidates without a semantic verdict: not confirmed.")
     questions_total: int = 0
     recommendations_total: int = 0
     findings_by_severity: dict[str, int] = Field(default_factory=dict)

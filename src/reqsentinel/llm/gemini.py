@@ -103,7 +103,8 @@ class GeminiProvider:
         last_problem = ""
         quota = False
         while True:
-            budget.reserve(stage, estimate)  # hard cap: checked before every single HTTP attempt
+            # before every single HTTP attempt: hard attempt cap; soft token cap with the answer allowance reserved
+            budget.reserve(stage, estimate, self._settings.max_output_tokens)
             attempts += 1
             retry_after: float | None = None
             started = time.monotonic()

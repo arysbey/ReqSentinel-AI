@@ -14,7 +14,9 @@ from __future__ import annotations
 from collections import Counter
 
 from ..models import (
+    CONFIRMED,
     AnalysisRun,
+    Assurance,
     BlockRole,
     Category,
     Finding,
@@ -22,7 +24,6 @@ from ..models import (
     Readiness,
     ReadinessDecision,
     Scope,
-    SemanticVerdict,
     Severity,
     Status,
     Summary,
@@ -60,6 +61,9 @@ def summarise(run: AnalysisRun) -> Summary:
         requirements_total=len(run.requirements),
         requirements_with_violations=len(with_violations & {requirement.id for requirement in run.requirements}),
         findings_total=len(found),
+        defects_established=sum(finding.assurance is Assurance.ESTABLISHED_BY_RULE for finding in found),
+        defects_critic_supported=sum(finding.assurance is Assurance.CRITIC_SUPPORTED for finding in found),
+        defects_unverified=sum(finding.assurance is Assurance.UNVERIFIED for finding in found),
         questions_total=sum(finding.category is Category.QUESTION for finding in run.findings),
         recommendations_total=sum(finding.category is Category.RECOMMENDATION for finding in run.findings),
         findings_by_severity=dict(Counter(finding.severity.value for finding in found)),
@@ -109,21 +113,27 @@ def decide(run: AnalysisRun) -> ReadinessDecision:
         return ReadinessDecision(verdict=Readiness.NOT_READY, fix_first=fix_first,
                                  reasons=["В документе не найдено ни одного требования — начинать разработку не с чем."])
     if critical:
-        return ReadinessDecision(
-            verdict=Readiness.NOT_READY, fix_first=fix_first,
-            reasons=[f"Подтверждено критичных дефектов: {len(critical)}. Пока они не устранены, разработка и "
-                     "тестирование по документу приведут к неверной или непроверяемой реализации."],
-        )
+        critical_confirmed = sum(finding.assurance in CONFIRMED for finding in critical)
+        blocking: list[str] = []
+        if critical_confirmed:
+            blocking.append(f"Подтверждено критичных дефектов: {critical_confirmed}. Пока они не устранены, разработка и "
+                            "тестирование по документу приведут к неверной или непроверяемой реализации.")
+        if critical_confirmed < len(critical):
+            blocking.append(f"Критичных замечаний без семантической проверки: {len(critical) - critical_confirmed}. Это "
+                            "кандидаты, а не подтверждённые дефекты, но до их просмотра человеком документ считается неготовым.")
+        return ReadinessDecision(verdict=Readiness.NOT_READY, fix_first=fix_first, reasons=blocking)
     reasons: list[str] = []
-    if major:
-        reasons.append(f"Критичных дефектов нет, но подтверждено существенных: {len(major)}. Начинать можно при условии, "
+    major_confirmed = [finding for finding in major if finding.assurance in CONFIRMED]
+    if major_confirmed:
+        reasons.append(f"Критичных дефектов нет, но подтверждено существенных: {len(major_confirmed)}. Начинать можно при условии, "
                        "что они будут устранены или по ним будет принято решение до реализации затронутых требований.")
     if questions:
         reasons.append(f"Открытых вопросов к владельцу документа: {len(questions)} (из них важных: {len(urgent)}); "
                        "ответы нужны до реализации затронутых требований (Приложение Б).")
-    not_checked = [finding for finding in run.findings if finding.semantic and finding.semantic.verdict is SemanticVerdict.NOT_CHECKED]
-    if not_checked:
-        reasons.append(f"Опубликованных замечаний без семантической проверки: {len(not_checked)} — их должен просмотреть человек.")
+    unverified = [finding for finding in run.findings if finding.assurance is Assurance.UNVERIFIED]
+    if unverified:
+        reasons.append(f"Опубликованных замечаний без семантической проверки: {len(unverified)} — это кандидаты, а не "
+                       "подтверждённые дефекты; их должен просмотреть человек.")
     unproven = sum(assessment.status is Status.UNCERTAIN and not assessment.finding_ids
                    for review in run.reviews for assessment in review.assessments)
     unproven += sum(assessment.status is Status.UNCERTAIN and not assessment.finding_ids for assessment in run.set_assessments)

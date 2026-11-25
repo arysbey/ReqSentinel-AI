@@ -5,6 +5,7 @@ import re
 
 from ..models import (
     AnalysisRun,
+    Assurance,
     BlockRole,
     Category,
     Finding,
@@ -55,9 +56,29 @@ ROLE_RU = {
     BlockRole.TEMPLATE: "незаполненные поля шаблона", BlockRole.METADATA: "реквизиты документа",
     BlockRole.STRUCTURE: "заголовки и шапки таблиц", BlockRole.UNCLASSIFIED: "не классифицировано",
 }
+ASSURANCE_RU = {
+    Assurance.ESTABLISHED_BY_RULE: "доказано программно (детерминированное правило)",
+    Assurance.CRITIC_SUPPORTED: "подтверждено независимым критиком (LLM)",
+    Assurance.UNVERIFIED: "не проверено семантически — кандидат, не подтверждённый дефект; нужен просмотр человеком",
+    Assurance.REJECTED: "отклонено",
+}
+ASSURANCE_SHORT_RU = {Assurance.ESTABLISHED_BY_RULE: "доказано кодом", Assurance.CRITIC_SUPPORTED: "подтверждено критиком",
+                      Assurance.UNVERIFIED: "не проверено", Assurance.REJECTED: "отклонено"}
 VERIFICATION_RU = {"verified": "все цитаты найдены в исходном тексте",
                    "partially_verified": "найдена часть цитат; опубликованы только найденные",
                    "rejected": "цитаты не подтверждены"}
+CRITIC_STEP = "кандидаты прошли семантическую проверку независимым критиком и программной арифметикой"
+NO_CRITIC_STEP = ("семантической проверки в версии агента, сделавшей этот прогон, не было: все опубликованные замечания — "
+                  "кандидаты с найденными цитатами, а не подтверждённые дефекты")
+def limitations(run: AnalysisRun) -> str:
+    """Limitations paragraph; it names the semantic check only if this run actually had one."""
+    critic = ("Семантическая проверка выполняется той же моделью в другой роли, поэтому её ошибки могут совпадать с "
+              "ошибками основного прохода." if any(record.id == "critic" for record in run.passes)
+              else "Семантической проверки в этом прогоне не было: опубликованные замечания — кандидаты.")
+    return ("Проверка статическая и автоматическая: оценивается текст документа, а не предметная область за его пределами. "
+            f"{critic} Результаты модели могут различаться между прогонами.")
+
+
 KEY_TYPES = (
     ("Непроверяемые формулировки", {"unverifiable"}),
     ("Противоречивые формулировки", {"contradiction", "inconsistency"}),
@@ -101,7 +122,19 @@ def _req_label(run: AnalysisRun, requirement_id: str) -> str:
 def _finding_ref(finding: Finding) -> str:
     label = SEVERITY_RU[finding.severity.value] if finding.category is Category.DEFECT else (
         f"вопрос, приоритет: {SEVERITY_RU[finding.severity.value]}" if finding.category is Category.QUESTION else "рекомендация")
+    if finding.assurance is Assurance.UNVERIFIED:
+        label += ", не проверено"
     return f"**{finding.id}** [{label}] {_text(finding.title)}"
+
+
+def defect_count_line(summary) -> str:
+    """One wording for the published-defect counts, shared by every report format."""
+    severity = summary.findings_by_severity
+    confirmed = summary.defects_established + summary.defects_critic_supported
+    return (f"Дефектов с подтверждёнными цитатами: {summary.findings_total}, из них подтверждено {confirmed} "
+            f"(программно {summary.defects_established}, критиком {summary.defects_critic_supported}) и не проверено "
+            f"семантически {summary.defects_unverified}; по критичности: критичных {severity.get('critical', 0)}, "
+            f"существенных {severity.get('major', 0)}, незначительных {severity.get('minor', 0)}.")
 
 
 def _source(finding: Finding) -> str:
@@ -109,6 +142,23 @@ def _source(finding: Finding) -> str:
         return f"правило `{finding.rule_id}`"
     return {"review_each": "проверка требования", "set_acceptance": "проход «критерии приёмки»", "set_logic": "проход «согласованность»",
             "set_interface": "проход «интерфейс»", "set_review": "проход «полнота набора»"}.get(finding.found_by or "", "модель")
+
+
+def token_limit_text(usage) -> str:
+    """Hard attempt cap and soft token cap, worded the same in every report format."""
+    attempts = f"попыток не более {usage.max_requests} (жёсткий лимит)" if usage.max_requests else "попыток без лимита"
+    if usage.max_total_tokens:
+        allowance = f" и резерв на ответ {usage.output_allowance}" if usage.output_allowance else ""
+        tokens = (f"токенов ≈{usage.max_total_tokens} (мягкий лимит: перед каждой попыткой резервируются оценка запроса"
+                  f"{allowance}; фактический расход может отличаться)")
+    else:
+        tokens = "токенов без лимита"
+    text = f"{attempts}; {tokens}"
+    if usage.token_overrun:
+        text += f"; **фактический расход превысил лимит токенов на {usage.token_overrun}**"
+    if usage.budget_exhausted:
+        text += "; **лимит исчерпан**"
+    return text
 
 
 def _usage_rows(run: AnalysisRun) -> list[tuple[str, str]]:
@@ -131,8 +181,9 @@ def _usage_rows(run: AnalysisRun) -> list[tuple[str, str]]:
     if usage.resumed_calls:
         rows.append(("Ответов взято из записи прерванного живого прогона (--resume)",
                      f"{usage.resumed_calls}, токенов в записи: {usage.resumed_total_tokens}; новых запросов по ним не было"))
-    rows.append(("Лимиты прогона", f"попыток не более {usage.max_requests or '∞'}, токенов не более {usage.max_total_tokens or '∞'}"
-                 + ("; **лимит исчерпан**" if usage.budget_exhausted else "")))
+    rows.append(("Лимиты прогона", token_limit_text(usage)))
+    if usage.cancelled:
+        rows.append(("Остановка", f"анализ остановлен пользователем: {usage.cancelled}"))
     rows.append(("Переключения на резервную модель", "; ".join(usage.fallback_events) or "не было"))
     return rows
 
@@ -186,6 +237,7 @@ def _finding_card(run: AnalysisRun, finding: Finding) -> list[str]:
     lines = [
         f"### {finding.id}. {_text(finding.title)}", "",
         f"- **Категория:** {CATEGORY_RU[finding.category]} · **Критичность:** {severity}",
+        f"- **Доказанность:** {ASSURANCE_RU[finding.assurance]}",
         f"- **Критерий:** {title(finding.criterion)} · **Тип:** {TYPE_RU.get(finding.type.value, finding.type.value)}"
         f" · **Уровень:** {'набор требований' if finding.scope.value == 'set' else 'отдельное требование'} · **Источник:** {_source(finding)}",
         f"- **Требования:** {requirements}",
@@ -209,6 +261,8 @@ def _finding_card(run: AnalysisRun, finding: Finding) -> list[str]:
 
 
 def _passes_table(run: AnalysisRun) -> list[str]:
+    if not run.passes:
+        return ["Охват проходов не записан: прогон сделан версией агента, которая ещё не вела учёт проходов."]
     lines = ["| Проход | Метод | Статус | Охват | Кандидатов | Примечание |", "| :--- | :--- | :--- | :--- | :---: | :--- |"]
     for record in run.passes:
         reach = (f"{record.units_checked} из {record.units_total} {record.unit_name}" if record.units_total is not None
@@ -219,7 +273,8 @@ def _passes_table(run: AnalysisRun) -> list[str]:
     return lines
 
 
-def render_markdown(run: AnalysisRun) -> str:
+def render_markdown(run: AnalysisRun, note: str | None = None) -> str:
+    """`note` states the provenance of a re-rendered saved result (historical run, no new analysis)."""
     summary = run.summary
     readiness = run.readiness
     by_id = {finding.id: finding for finding in run.findings}
@@ -227,6 +282,8 @@ def render_markdown(run: AnalysisRun) -> str:
     questions = [finding for finding in run.findings if finding.category is Category.QUESTION]
     advice = [finding for finding in run.findings if finding.category is Category.RECOMMENDATION]
     out: list[str] = [f"# Отчёт о проверке требований: {_text(run.passport.document_title or run.passport.document_name)}", ""]
+    if note:
+        out += [f"> **Происхождение отчёта.** {_text(note)}", ""]
     out += ["Отчёт сформирован автоматически агентом ReqSentinel AI. Каждое замечание ссылается на место в документе цитатой, "
             "вырезанной из исходного текста. Цитата доказывает, где находится спорный текст; что текст действительно означает "
             "дефект, отдельно проверяют независимый критик и программные правила (раздел 5, Приложение Д). Дефекты, вопросы "
@@ -237,10 +294,9 @@ def render_markdown(run: AnalysisRun) -> str:
     out += ["## 2. Краткий вывод", "", f"**{VERDICT_RU[readiness.verdict]}.**", ""]
     out += [f"- {_text(reason)}" for reason in readiness.reasons]
     severity = summary.findings_by_severity
-    out += ["", f"Требований выделено: **{summary.requirements_total}**. Подтверждённых дефектов: **{summary.findings_total}** "
-            f"(критичных {severity.get('critical', 0)}, существенных {severity.get('major', 0)}, "
-            f"незначительных {severity.get('minor', 0)}). Вопросов владельцу: **{summary.questions_total}**. "
-            f"Рекомендаций: {summary.recommendations_total}. Отклонённых кандидатов: {summary.candidates_rejected}.", ""]
+    out += ["", f"Требований выделено: **{summary.requirements_total}**. {defect_count_line(summary)} "
+            f"Вопросов владельцу: **{summary.questions_total}**. Рекомендаций: {summary.recommendations_total}. "
+            f"Отклонённых кандидатов: {summary.candidates_rejected}.", ""]
 
     # ------------------------------------------------------------------ extraction
     out += ["## 3. Как агент нарезал требования", "",
@@ -329,8 +385,10 @@ def render_markdown(run: AnalysisRun) -> str:
     # ------------------------------------------------------------------ summary
     out += ["## 6. Сводка", "", "| Показатель | Значение |", "| :--- | :--- |",
             f"| Требований выделено | {summary.requirements_total} |",
-            f"| Требований с подтверждёнными дефектами | {summary.requirements_with_violations} |",
-            f"| Подтверждённых дефектов всего | {summary.findings_total} |",
+            f"| Требований с опубликованными дефектами | {summary.requirements_with_violations} |",
+            f"| Дефектов с подтверждёнными цитатами | {summary.findings_total} |",
+            f"| — доказано программно / подтверждено критиком | {summary.defects_established} / {summary.defects_critic_supported} |",
+            f"| — не проверено семантически (кандидаты) | {summary.defects_unverified} |",
             f"| — на уровне отдельных требований | {summary.findings_requirement_scope} |",
             f"| — на уровне набора | {summary.findings_set_scope} |",
             f"| Критичных / существенных / незначительных | {severity.get('critical', 0)} / {severity.get('major', 0)} / "
@@ -370,7 +428,9 @@ def render_markdown(run: AnalysisRun) -> str:
         out.append("")
 
     # ------------------------------------------------------------------ appendices
-    out += ["## Приложение А. Подтверждённые дефекты", ""]
+    out += ["## Приложение А. Дефекты с подтверждёнными цитатами", "",
+            "У каждого дефекта указана доказанность: «доказано программно», «подтверждено независимым критиком» или "
+            "«не проверено семантически». Непроверенный дефект — кандидат, а не подтверждённый дефект.", ""]
     if found:
         for finding in found:
             out += _finding_card(run, finding)
@@ -426,13 +486,11 @@ def render_markdown(run: AnalysisRun) -> str:
     out += ["## Приложение Д. Покрытие анализа и ограничения", "", *_passes_table(run), ""]
     unproven = sum(assessment.status is Status.UNCERTAIN and not assessment.finding_ids
                    for review in run.reviews for assessment in review.assessments)
-    not_checked = [finding.id for finding in run.findings if finding.semantic and finding.semantic.verdict is SemanticVerdict.NOT_CHECKED]
+    not_checked = [finding.id for finding in run.findings if finding.assurance is Assurance.UNVERIFIED]
     out += [f"- Статусов «требует уточнения» без подтверждённого замечания: {unproven}.",
             f"- Опубликованных замечаний без семантической проверки: {len(not_checked)}" + (f" ({', '.join(not_checked)})." if not_checked else "."),
             f"- Текста с формулировкой обязательства вне выделенных требований: {len(run.uncovered_normative)}.",
-            "- Проверка статическая и автоматическая: оценивается текст документа, а не предметная область за его пределами. "
-            "Семантическая проверка выполняется той же моделью в другой роли, поэтому её ошибки могут совпадать с ошибками "
-            "основного прохода. Результаты модели могут различаться между прогонами.", ""]
+            f"- {limitations(run)}", ""]
 
     out += ["## Приложение Е. Методика", "",
             "**Критерии.** Названия критериев взяты из перечней ISO/IEC/IEEE 29148:2018 (п. 5.2.5 — отдельное требование, "
@@ -452,9 +510,11 @@ def render_markdown(run: AnalysisRun) -> str:
             "дубли и висячие ссылки, коды ответа и их подписи, семантику методов HTTP, типы полей, единицы денег, диапазоны, "
             "пустые разделы и переходы статусов. 6) Каждая цитата проверена по исходнику: в отчёт попадает текст, вырезанный из "
             "документа (предложение целиком); цитата короче 6 знаков принимается, только если это целая ячейка или блок. "
-            "7) Кандидаты с подтверждёнными цитатами прошли семантическую проверку: независимый критик пытался опровергнуть "
-            "каждый по всему документу (с подсказками программы о возможных опровержениях), а противоречие, которое опровергается "
-            "арифметикой примера, отклоняется программой. 8) Критичность, статусы, количества и вывод вычислены программно.", "",
+            + ("7) Кандидаты с подтверждёнными цитатами прошли семантическую проверку: независимый критик пытался опровергнуть "
+               "каждый по всему документу (с подсказками программы о возможных опровержениях), а противоречие, которое "
+               "опровергается арифметикой примера, отклоняется программой. "
+               if any(record.id == "critic" for record in run.passes) else f"7) {NO_CRITIC_STEP[0].upper()}{NO_CRITIC_STEP[1:]}. ")
+            + "8) Критичность, статусы, количества и вывод вычислены программно.", "",
             "**Критичность (вычисляется кодом).** Критичная — дефект подтверждён семантически, все цитаты найдены, части документа "
             "требуют несовместимого поведения или реализация/приёмка без решения невозможна, И возможны неверные суммы, уведомления "
             "клиенту или риски безопасности. Существенная — есть хотя бы одно из этих последствий. Незначительная — остальное или "
