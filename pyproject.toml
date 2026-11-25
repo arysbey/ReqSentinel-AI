@@ -45,3 +45,4 @@ ignore = ["E501"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["S105", "S106"]  # test-only dummy credentials
+".claude/hooks/*" = ["S105"]  # regular expressions that DETECT secrets, not secrets

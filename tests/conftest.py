@@ -29,7 +29,7 @@ def pytest_collection_modifyitems(config, items):
 
 @pytest.fixture
 def settings() -> Settings:
-    return Settings(api_key="test-key-not-real", min_interval_s=0, max_retries=2, review_batch_size=4)
+    return Settings(api_key="test-key-not-real", min_interval_s=0, max_retries=2, review_batch_size=4, fallback_models=[])
 
 
 def cashback_answers(stage: str, system: str, prompt: str) -> dict:

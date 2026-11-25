@@ -29,6 +29,9 @@ def build_requirements(document: Document, wire: WireExtraction) -> tuple[list[R
             elif block_id not in block_ids:
                 block_ids.append(block_id)
         block_ids = [block_id for block_id in block_ids if not document.block(block_id).is_blank]
+        rows = [block_id for block_id in block_ids if document.block(block_id).kind is not BlockKind.TABLE_HEADER]
+        if rows:  # a table header is structure: the row blocks already carry their column names
+            block_ids = rows
         if not block_ids:
             notes.append(f"Требование без подтверждённого места в документе отброшено: «{item.statement[:60]}».")
             continue

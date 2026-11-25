@@ -264,6 +264,41 @@ def test_gemini_gives_up_after_bounded_retries(settings):
     assert len(requests) == settings.max_retries + 1 and len(sleeps) == settings.max_retries
 
 
+def test_gemini_falls_back_to_the_next_model_and_says_so(settings):
+    settings.fallback_models = ["backup-model"]
+    busy = httpx.Response(503, json={"error": {"message": "busy"}})
+    provider, requests, _ = _gemini([busy] * (settings.max_retries + 1) + [_ok('{"value": 1}'), _ok('{"value": 2}')], settings)
+    notices: list[str] = []
+    provider._notify = notices.append
+    first = provider.generate(stage="s", system="sys", prompt="p", schema={})
+    assert first.model == "backup-model" and first.attempts == settings.max_retries + 2
+    assert "backup-model" in notices[0] and settings.model in notices[0]
+    second = provider.generate(stage="s", system="sys", prompt="p", schema={})
+    assert second.model == "backup-model" and second.attempts == 1  # sticky: no new attempts on the failed model
+    assert [str(request.url).split("/models/")[1].split(":")[0] for request in requests[-2:]] == ["backup-model"] * 2
+
+
+def test_resume_reuses_recorded_answers_and_reports_it(settings, tmp_path):
+    calls = []
+
+    def flaky(stage, system, prompt):
+        calls.append(stage)
+        if stage == "set_review" and calls.count("set_review") == 1:
+            raise errors.LLMUnavailable("busy", "retry")
+        return cashback_answers(stage, system, prompt)
+
+    live = MockProvider(flaky)
+    live.mode = RunMode.LIVE
+    with pytest.raises(errors.LLMUnavailable):
+        analyse(CASHBACK, settings, live, trace_dir=tmp_path)
+    done_before = len(calls)
+    run = analyse(CASHBACK, settings, live, trace_dir=tmp_path, resume=True)
+    assert calls[done_before:] == ["set_review"]  # only the stage that had failed is requested again
+    assert run.passport.resumed_calls == done_before - 1 and run.passport.status == "COMPLETED"
+    assert "взято из записи прерванного живого прогона" in render_markdown(run)
+    assert sum(record.resumed for record in run.llm_calls) == done_before - 1
+
+
 def test_gemini_daily_quota_and_auth_errors_are_not_retried(settings):
     daily = httpx.Response(429, json={"error": {"message": "daily", "details": [{"violations": [{"quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier"}]}]}})
     provider, requests, _ = _gemini([daily], settings)

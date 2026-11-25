@@ -1,0 +1,7 @@
+{
+  "inputs/official/README.md": "c99d7b49880da13e9606cf171ea0b73bc1202bbfa47473f7e0ff24edf418c534",
+  "inputs/official/docs/requirements.md": "e7dae55e5453a250d93e335f5ff9c7f775f4457ccddd333f4a67e47b20d74381",
+  "inputs/official/.env.example": "5625fc59902b0f5c2bc6cbd061a7f38d5d30c25d46ce2dafd79489ffd19afa6e",
+  "inputs/official/.gitignore": "9dc874ccc4796327f238ace86a0e7c39f863eb2fed349990cbee8d4a419a1a89",
+  "inputs/kickoff-transcript.txt": "ddd2582878620c9bcbf0a08427577cd941c4e1b3a9ce37f8131bb76adc70e4d8"
+}

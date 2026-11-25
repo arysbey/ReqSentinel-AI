@@ -74,19 +74,21 @@ def _passport(run: AnalysisRun) -> list[str]:
     else:
         version += " (запуск вне Git-репозитория, коммит недоступен)"
     actual = ", ".join(f"`{name}`" for name in p.model_versions) or "—"
+    resumed = (f"; из них {p.resumed_calls} ответ(ов) взято из записи прерванного живого прогона (--resume)"
+               if p.resumed_calls else "")
     tokens = run.summary.llm_total_tokens
     rows = [
         ("Документ", f"`{p.document_name}`" + (f" — «{p.document_title}»" if p.document_title else "")),
         ("SHA-256 входного файла", f"`{p.document_sha256}`"),
         ("Формат и объём", f"{p.document_format}, {volume}, {document.size_bytes} байт, блоков текста: {len(document.blocks)}"),
         ("Дата и время прогона", f"{p.started_at} — {p.finished_at or '—'} ({p.duration_s} с)"),
-        ("Модель", f"{p.provider}, `{p.model}` (версия в ответах сервиса: {actual})"),
+        ("Модель", f"{p.provider}, основная `{p.model}`; фактически отвечали: {actual}"),
         ("Режим", f"**{p.mode}**"),
         ("Агент", f"{p.agent_name}, версия {version}"),
         ("Версия рубрики критериев", p.rubric_version),
         ("Идентификатор прогона", f"`{p.run_id}`"),
         ("Статус завершения", "прогон завершён полностью" if p.status == "COMPLETED" else "**прогон завершён не полностью**"),
-        ("Обращений к модели", f"{run.summary.llm_requests}" + (f", токенов всего: {tokens}" if tokens is not None else "")),
+        ("Обращений к модели", f"{run.summary.llm_requests}" + (f", токенов всего: {tokens}" if tokens is not None else "") + resumed),
     ]
     lines = ["| Параметр | Значение |", "| :--- | :--- |"] + [f"| {name} | {_cell(value)} |" for name, value in rows]
     if p.mode is not RunMode.LIVE:
@@ -313,6 +315,6 @@ def render_markdown(run: AnalysisRun) -> str:
         for record in run.llm_calls:
             usage = " / ".join("—" if value is None else str(value) for value in
                                (record.prompt_tokens, record.output_tokens, record.thinking_tokens, record.total_tokens))
-            out.append(f"| {record.stage}{' (повтор после ошибки схемы)' if record.repaired else ''} | `{record.model}` | {record.attempts} | {record.duration_s} | {usage} |")
+            out.append(f"| {record.stage}{' (повтор после ошибки схемы)' if record.repaired else ''}{' (из записи)' if record.resumed else ''} | `{record.model}` | {record.attempts} | {record.duration_s} | {usage} |")
         out.append("")
     return "\n".join(out).rstrip() + "\n"

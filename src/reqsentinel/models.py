@@ -268,6 +268,7 @@ class LLMCallRecord(BaseModel):
     thinking_tokens: int | None = None
     total_tokens: int | None = None
     repaired: bool = False
+    resumed: bool = False
 
 
 class RunPassport(BaseModel):
@@ -290,6 +291,7 @@ class RunPassport(BaseModel):
     rubric_version: str
     status: str = "COMPLETED"
     incomplete_reasons: list[str] = Field(default_factory=list)
+    resumed_calls: int = 0
 
 
 class Summary(BaseModel):

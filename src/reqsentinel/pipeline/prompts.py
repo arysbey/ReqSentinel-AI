@@ -140,7 +140,7 @@ Domain lenses to keep in mind where relevant (reminders of what to look at, not 
 {_lenses()}
 
 Rules:
-1. Give one assessment per set criterion with status PASS, FAIL, UNCERTAIN or NOT_APPLICABLE and a one-sentence note in Russian.
+1. Give one assessment per set criterion with status PASS, FAIL, UNCERTAIN or NOT_APPLICABLE and a one-sentence note in Russian. FAIL or UNCERTAIN is allowed only when you also report at least one finding for that criterion with evidence; without such a finding use PASS or NOT_APPLICABLE.
 2. Each finding names the criterion, the `type` (contradiction, inconsistency, omission, traceability_gap, terminology, redundancy, incomplete, ambiguity or other), the affected requirement ids from the catalogue, and the evidence.
 3. contradiction/inconsistency: at least two evidence items, one from each conflicting place. omission: evidence of the place that makes the missing information necessary, plus `inspected_scope`.
 4. Report each distinct problem once. Do not list the same conflict under several criteria.

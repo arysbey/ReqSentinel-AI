@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import unicodedata
 
-_DROP = set("*`_~")
+_DROP = set("*`_~|")  # emphasis/code markers and table cell separators carry no meaning for matching
 _TRANSLATE = {
     "«": '"', "»": '"', "“": '"', "”": '"', "„": '"', "‟": '"',
     "‘": "'", "’": "'", "‚": "'",

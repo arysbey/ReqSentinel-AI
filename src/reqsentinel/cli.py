@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import __version__
 from .config import load_settings
-from .errors import EXIT_INCOMPLETE, EXIT_OK, EXIT_USAGE, OutputError, ReqSentinelError
+from .errors import EXIT_INCOMPLETE, EXIT_OK, EXIT_USAGE, ConfigError, OutputError, ReqSentinelError
 from .models import AnalysisRun
 
 
@@ -69,6 +69,8 @@ def build_parser() -> argparse.ArgumentParser:
     review.add_argument("--env-file", type=Path, default=None, help="файл с переменными окружения (по умолчанию ./.env)")
     review.add_argument("--trace-dir", type=Path, default=None,
                         help="каталог для записи запросов и сырых ответов модели (для аудита и replay)")
+    review.add_argument("--resume", action="store_true",
+                        help="вместе с --trace-dir: не запрашивать заново ответы, уже полученные в прерванном живом прогоне")
     review.add_argument("--replay", type=Path, default=None, metavar="DIR",
                         help="не обращаться к модели, а воспроизвести ответы из каталога трассировки прежнего живого прогона")
     review.add_argument("--quiet", "-q", action="store_true", help="не печатать ход выполнения")
@@ -101,9 +103,11 @@ def _review(args: argparse.Namespace) -> int:
             load_document(args.input)
         from .llm.gemini import GeminiProvider
 
-        provider = GeminiProvider(settings)
+        provider = GeminiProvider(settings, notify=progress)
     progress(f"Режим: {provider.mode}. Модель: {provider.model}.")
-    run = analyse(args.input, settings, provider, trace_dir=args.trace_dir, progress=progress)
+    if args.resume and args.trace_dir is None:
+        raise ConfigError("Параметр --resume работает только вместе с --trace-dir.", "Добавьте --trace-dir <каталог>.")
+    run = analyse(args.input, settings, provider, trace_dir=args.trace_dir, resume=args.resume, progress=progress)
     save_reports(run, output, json_output)
     progress(f"Отчёт записан: {output}" + (f"\nJSON-копия: {json_output}" if json_output else ""))
     if run.passport.incomplete_reasons:

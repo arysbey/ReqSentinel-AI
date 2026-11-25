@@ -17,7 +17,7 @@ from .verify import LOW_CONFIDENCE, verify_requirement_finding, verify_set_findi
 from .wire import WireReview, WireSetReview
 
 FULL_CONTEXT_CHAR_LIMIT = 120_000  # documents up to this size are always shown to the model in full
-NO_PROOF_NOTE = "Модель отметила возможную проблему, но подтверждённого текстом доказательства нет."
+NO_PROOF_NOTE = "(Замечание модели без подтверждённой цитаты: нарушением не считается, требует взгляда человека.)"
 NOT_REVIEWED_NOTE = "Модель не вернула оценку по этому требованию — проверка не выполнена."
 
 
@@ -97,7 +97,7 @@ def settle_statuses(reviews: list[RequirementReview], set_assessments: list[Crit
             assessment.status = Status.UNCERTAIN
         elif assessment.model_status in (Status.FAIL, Status.UNCERTAIN):
             assessment.status = Status.UNCERTAIN
-            assessment.note = NO_PROOF_NOTE if not assessment.note or assessment.model_status is Status.FAIL else assessment.note
+            assessment.note = f"{assessment.note} {NO_PROOF_NOTE}" if assessment.note else NO_PROOF_NOTE
         else:
             assessment.status = assessment.model_status
 

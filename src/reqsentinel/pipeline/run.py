@@ -11,7 +11,7 @@ from pathlib import Path
 from .. import __version__
 from ..config import Settings
 from ..ingest import load_document
-from ..llm.base import Budget, Provider, StructuredClient
+from ..llm.base import Budget, Provider, StructuredClient, load_resume
 from ..models import AnalysisRun, BlockKind, Document, RunPassport
 from ..rubric import RUBRIC_VERSION
 from .decide import decide, order_and_number, summarise
@@ -45,6 +45,7 @@ def _title(document: Document) -> str | None:
 
 
 def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, trace_dir: Path | None = None,
+            resume: bool = False,
             progress: Progress = lambda message: None, sleep: Callable[[float], None] = time.sleep) -> AnalysisRun:
     started = datetime.now().astimezone()
     clock = time.monotonic()
@@ -65,6 +66,7 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
     client = StructuredClient(
         provider=provider, budget=Budget(settings.max_requests, settings.max_total_tokens),
         min_interval_s=settings.min_interval_s, trace_dir=(trace_dir / run_id) if trace_dir else None, sleep=sleep,
+        resume=load_resume(trace_dir) if resume and trace_dir else {},
     )
     incomplete: list[str] = []
     if not document.extraction_complete:
@@ -97,6 +99,7 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
 
     run.llm_calls = client.records
     passport.model_versions = client.model_versions
+    passport.resumed_calls = client.resumed_calls
     passport.incomplete_reasons = incomplete
     passport.status = "INCOMPLETE" if incomplete else "COMPLETED"
     finished = datetime.now().astimezone()

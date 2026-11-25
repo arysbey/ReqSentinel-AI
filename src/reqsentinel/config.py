@@ -11,6 +11,7 @@ from pathlib import Path
 from .errors import ConfigError
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_FALLBACK_MODELS = ("gemini-3.6-flash", "gemini-3.1-flash-lite")
 THINKING_LEVELS = {"minimal", "low", "medium", "high", "xhigh"}
 
 
@@ -39,6 +40,7 @@ def read_env_file(path: Path) -> dict[str, str]:
 class Settings:
     api_key: str = field(default="", repr=False)
     model: str = DEFAULT_MODEL
+    fallback_models: list[str] = field(default_factory=lambda: list(DEFAULT_FALLBACK_MODELS))
     thinking_level: str | None = None
     timeout_s: float = 120.0
     max_retries: int = 4
@@ -86,9 +88,13 @@ def load_settings(env_file: Path | None = None, model: str | None = None) -> Set
             f"Недопустимое значение GEMINI_THINKING_LEVEL: «{thinking}».",
             f"Допустимые значения: {', '.join(sorted(THINKING_LEVELS))} или пусто.",
         )
+    fallback_raw = values.get("GEMINI_FALLBACK_MODELS")
+    fallbacks = (list(DEFAULT_FALLBACK_MODELS) if fallback_raw is None
+                 else [name.strip().removeprefix("models/") for name in fallback_raw.split(",") if name.strip()])
     return Settings(
         api_key=values.get("GEMINI_API_KEY", "").strip(),
         model=(model or values.get("GEMINI_MODEL", "").strip() or DEFAULT_MODEL).removeprefix("models/"),
+        fallback_models=fallbacks,
         thinking_level=thinking,
         timeout_s=_number(values, "REQSENTINEL_TIMEOUT_S", 120.0, float),
         max_retries=_number(values, "REQSENTINEL_MAX_RETRIES", 4, int),

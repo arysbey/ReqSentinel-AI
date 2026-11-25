@@ -21,7 +21,9 @@ T = TypeVar("T", bound=BaseModel)
 @dataclass
 class RawResponse:
     text: str
+    model: str | None = None
     model_version: str | None = None
+    from_cache: bool = False
     prompt_tokens: int | None = None
     output_tokens: int | None = None
     thinking_tokens: int | None = None
@@ -76,6 +78,8 @@ class StructuredClient:
     min_interval_s: float = 0.0
     max_repairs: int = 1
     trace_dir: Path | None = None
+    resume: dict[str, dict] = field(default_factory=dict)
+    resumed_calls: int = 0
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
     records: list[LLMCallRecord] = field(default_factory=list)
@@ -88,17 +92,21 @@ class StructuredClient:
         current_prompt = prompt
         last_error = ""
         for repair in range(self.max_repairs + 1):
-            self.budget.check(stage)
-            self._pace()
             started = self.clock()
-            response = self.provider.generate(stage=stage, system=system, prompt=current_prompt, schema=schema)
+            response = self._cached(system, current_prompt)
+            if response is None:
+                self.budget.check(stage)
+                self._pace()
+                started = self.clock()
+                response = self.provider.generate(stage=stage, system=system, prompt=current_prompt, schema=schema)
+                self._last_call = self.clock()
+                self.budget.spend(response)
             duration = self.clock() - started
-            self._last_call = self.clock()
-            self.budget.spend(response)
-            if response.model_version and response.model_version not in self.model_versions:
-                self.model_versions.append(response.model_version)
+            used = response.model or self.provider.model
+            if used not in self.model_versions:
+                self.model_versions.append(used)
             self.records.append(LLMCallRecord(
-                stage=stage, model=response.model_version or self.provider.model, attempts=response.attempts,
+                stage=stage, model=used, attempts=0 if response.from_cache else response.attempts, resumed=response.from_cache,
                 duration_s=round(duration, 2), prompt_tokens=response.prompt_tokens, output_tokens=response.output_tokens,
                 thinking_tokens=response.thinking_tokens, total_tokens=response.total_tokens, repaired=repair > 0,
             ))
@@ -119,6 +127,18 @@ class StructuredClient:
             "Повторите запуск; если ошибка повторяется, выберите другую модель в GEMINI_MODEL.",
         )
 
+    def _cached(self, system: str, prompt: str) -> RawResponse | None:
+        """Answer recorded by an earlier, interrupted LIVE run for a byte-identical request (opt-in via --resume)."""
+        for model in getattr(self.provider, "models", [self.provider.model]):
+            record = self.resume.get(request_hash(model, system, prompt))
+            if record is not None:
+                usage = record.get("usage") or {}
+                self.resumed_calls += 1
+                return RawResponse(text=record["response_text"], model=model, model_version=record.get("model_version"),
+                                   prompt_tokens=usage.get("prompt"), output_tokens=usage.get("output"),
+                                   thinking_tokens=usage.get("thinking"), total_tokens=usage.get("total"), from_cache=True)
+        return None
+
     def _pace(self) -> None:
         if self.min_interval_s and self._last_call is not None:
             wait = self.min_interval_s - (self.clock() - self._last_call)
@@ -132,8 +152,9 @@ class StructuredClient:
         self.trace_dir.mkdir(parents=True, exist_ok=True)
         payload = {
             "sequence": self._sequence, "stage": stage, "mode": str(self.provider.mode), "provider": self.provider.name,
-            "model": self.provider.model, "model_version": response.model_version,
-            "request_sha256": request_hash(self.provider.model, system, prompt),
+            "model": response.model or self.provider.model, "model_version": response.model_version,
+            "resumed": response.from_cache,
+            "request_sha256": request_hash(response.model or self.provider.model, system, prompt),
             "system": system, "prompt": prompt, "response_text": response.text, "validation_error": error,
             "usage": {"prompt": response.prompt_tokens, "output": response.output_tokens,
                       "thinking": response.thinking_tokens, "total": response.total_tokens},
@@ -141,6 +162,19 @@ class StructuredClient:
         }
         target = self.trace_dir / f"{self._sequence:02d}_{stage}.json"
         target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def load_resume(trace_root: Path) -> dict[str, dict]:
+    """Index validated LIVE answers of all earlier runs under a trace directory by request hash."""
+    answers: dict[str, dict] = {}
+    for file in sorted(trace_root.glob("*/*.json")) if trace_root.is_dir() else []:
+        try:
+            record = json.loads(file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if record.get("mode") == str(RunMode.LIVE) and not record.get("validation_error") and record.get("response_text"):
+            answers[record["request_sha256"]] = record
+    return answers
 
 
 def request_hash(model: str, system: str, prompt: str) -> str:
