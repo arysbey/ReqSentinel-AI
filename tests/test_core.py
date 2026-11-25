@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 import httpx
 import pytest
@@ -22,7 +23,7 @@ from reqsentinel.pipeline.wire import WireEvidence, WireReview
 from reqsentinel.report.markdown import render_markdown
 from reqsentinel.textnorm import locate
 
-from .conftest import FIXTURES, cashback_answers
+from .conftest import FIXTURES, cashback_answers, supporting_critic
 
 CASHBACK = FIXTURES / "loyalty_cashback.md"
 
@@ -155,6 +156,13 @@ def test_no_findings_means_ready(settings):
         if stage.startswith("review_"):
             for review in answer["reviews"]:
                 review["statuses"] = {name: "PASS" for name in review["statuses"]}
+        # A model that really checked everything says so: READY now requires full confirmed coverage of the set passes
+        # (an unconfirmed acceptance criterion or pair makes the verdict READY_WITH_CONDITIONS, see test_audit_fixes.py).
+        if stage == "set_acceptance":
+            answer["checks"] = [{"acceptance_id": "REQ-007", "rule_ids": [], "follows": "yes", "reasoning": "ok"}]
+        if stage == "set_logic":
+            answer["pairs"] = [{"first": first, "second": second, "relation": "consistent", "reasoning": "ok"}
+                               for first, second in re.findall(r"(REQ-\d+)[^\n]*? ↔ (REQ-\d+)", prompt)]
         return answer
 
     run = analyse(CASHBACK, settings, MockProvider(clean))
@@ -165,6 +173,10 @@ def test_no_findings_means_ready(settings):
 def _altered(change):
     def handler(stage, system, prompt):
         answer = cashback_answers(stage, system, prompt)
+        if stage.startswith("critic_"):
+            answer = {"prompt": prompt, **answer}
+            change(stage, answer)  # the change may replace the verdicts using the prompt
+            return {"verdicts": answer["verdicts"]}
         if stage != "extract":
             answer["findings"] = []
             for assessment in answer.get("assessments", []):
@@ -215,10 +227,17 @@ def test_different_defects_on_the_same_place_are_not_merged(settings):
             first = _finding("REQ-003", "B007", "Кэшбэк начисляется быстро после покупки", severity="major")
             second = dict(first, type="unverifiable", title="Другое замечание")
             answer["findings"] = [first, second, dict(first, title="Повтор первого")]
+        if stage.startswith("critic_"):
+            # Milestone 2: severity is computed by code from impact facts confirmed by the critic, not copied from the
+            # model's "major"; the critic here confirms that both defects block acceptance testing.
+            answer.update(supporting_critic(answer["prompt"], {title: {"impact": {"blocks_testing": True}}
+                                                               for title in ("Замечание", "Другое замечание")}))
     run = analyse(CASHBACK, settings, MockProvider(_altered(change)))
     assert {finding.title for finding in run.findings} == {"Замечание", "Другое замечание"}
+    assert {finding.severity for finding in run.findings} == {Severity.MAJOR}
     assert [finding.duplicate for finding in run.rejected_findings] == [True]
-    assert run.readiness.verdict is Readiness.READY_WITH_CONDITIONS  # major findings; the duplicate does not add a reason
+    assert run.readiness.verdict is Readiness.READY_WITH_CONDITIONS  # major findings
+    assert len(run.readiness.reasons) == 1  # the duplicate does not add a reason
 
 
 def test_no_requirements_extracted_is_an_incomplete_analysis(settings):
@@ -400,11 +419,17 @@ def test_resume_reuses_recorded_answers_and_reports_it(settings, tmp_path):
 
     live = MockProvider(flaky)
     live.mode = RunMode.LIVE
-    with pytest.raises(errors.LLMUnavailable):
-        analyse(CASHBACK, settings, live, trace_dir=tmp_path)
+    # Milestone 2: an unavailable model no longer aborts the run. The partial result is kept, the failed pass and
+    # every later LLM pass are reported as not done, and the verdict is INCOMPLETE (previously: an exception).
+    interrupted = analyse(CASHBACK, settings, live, trace_dir=tmp_path)
+    assert interrupted.passport.status == "INCOMPLETE" and interrupted.readiness.verdict is Readiness.INCOMPLETE
+    passes = {record.id: record.status.value for record in interrupted.passes}
+    assert passes["set_review"] == "failed" and passes["critic"] == "skipped"
+    assert calls[-1] == "set_review" and not any(stage.startswith("critic_") for stage in calls)  # nothing after the stop
     done_before = len(calls)
     run = analyse(CASHBACK, settings, live, trace_dir=tmp_path, resume=True)
-    assert calls[done_before:] == ["set_review"]  # only the stage that had failed is requested again
+    # only the stage that had failed is requested again, then the semantic check that never ran
+    assert calls[done_before:] == ["set_review", "critic_01"]
     assert run.passport.resumed_calls == done_before - 1 and run.passport.status == "COMPLETED"
     assert "взято из записи прерванного живого прогона" in render_markdown(run)
     assert sum(record.resumed for record in run.llm_calls) == done_before - 1
@@ -423,9 +448,12 @@ def test_gemini_daily_quota_and_auth_errors_are_not_retried(settings):
         provider.generate(stage="s", system="sys", prompt="p", schema={})
     assert settings.api_key not in caught.value.render() and len(requests) == 1
 
+    # Changed on purpose: a missing model is no longer a configuration stop; it is the provider's "model unavailable"
+    # error, so the fallback chain and the run's stop logic handle it (see test_audit_fixes.py). It is still an error.
     provider, _, _ = _gemini([httpx.Response(404, json={"error": {"message": "no such model"}})], settings)
-    with pytest.raises(errors.ConfigError):
+    with pytest.raises(errors.LLMUnavailable) as missing:
         provider.generate(stage="s", system="sys", prompt="p", schema={})
+    assert not isinstance(missing.value, errors.ConfigError)
 
 
 def test_gemini_truncated_answer_is_an_error(settings):

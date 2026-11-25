@@ -1,0 +1,63 @@
+"""Severity is computed by code from impact facts, not taken from a model label.
+
+Impact facts (answered literally by the semantic critic, or fixed per deterministic rule):
+- conflicting_obligations — two places demand incompatible behaviour in the same situation;
+- blocks_implementation — the behaviour cannot be implemented correctly without an owner decision;
+- blocks_testing — an acceptance test cannot be written or its verdict depends on which text is followed;
+- customer_or_money_impact — wrong amounts, wrong or missing customer communication, security/compliance exposure;
+- local_wording_only — the meaning is recoverable from context.
+
+Rule (also printed in the report):
+- recommendation → info;
+- critical — a SUPPORTED defect with all citations verified, at least one of {conflicting obligations, blocks
+  implementation, blocks testing} AND customer/money impact; self-reported model confidence below 0.5 caps it at major;
+- major — any of {conflicting obligations, blocks implementation, blocks testing, customer/money impact};
+- minor — otherwise, or when only the wording is affected;
+- an item that was not semantically checked is never critical.
+"""
+from __future__ import annotations
+
+from ..models import Category, Finding, Impact, SemanticVerdict, Severity, Verification
+
+LOW_CONFIDENCE = 0.5
+_FLAG_RU = {
+    "conflicting_obligations": "части документа требуют несовместимого поведения",
+    "blocks_implementation": "без решения владельца реализовать нельзя",
+    "blocks_testing": "критерий приёмки нельзя проверить однозначно",
+    "customer_or_money_impact": "возможны неверные суммы, уведомления клиенту или риски безопасности",
+    "local_wording_only": "смысл восстанавливается из контекста",
+}
+
+
+def assign_severity(finding: Finding) -> None:
+    finding.model_severity = finding.model_severity or finding.severity
+    if finding.category is Category.RECOMMENDATION:
+        finding.severity = Severity.INFO
+        finding.severity_basis = "Рекомендация: в документе нет ошибки, предлагается улучшение."
+        return
+    impact = finding.impact_flags or Impact()
+    flags = [name for name, value in impact.model_dump().items() if value]
+    strong = impact.conflicting_obligations or impact.blocks_implementation or impact.blocks_testing
+    harm = impact.customer_or_money_impact
+    verdict = finding.semantic.verdict if finding.semantic else SemanticVerdict.NOT_CHECKED
+    proven = verdict is SemanticVerdict.SUPPORTED and finding.verification is Verification.VERIFIED
+    confident = finding.confidence is None or finding.confidence >= LOW_CONFIDENCE
+    if impact.local_wording_only and not harm and not impact.conflicting_obligations:
+        severity = Severity.MINOR
+    elif strong and harm and proven and confident:
+        severity = Severity.CRITICAL
+    elif strong or harm:
+        severity = Severity.MAJOR
+    else:
+        severity = Severity.MINOR
+    reasons = "; ".join(_FLAG_RU[name] for name in flags) or "влияние ограничено формулировкой"
+    caps = []
+    if strong and harm and severity is not Severity.CRITICAL:
+        if verdict is not SemanticVerdict.SUPPORTED:
+            caps.append("не подтверждено семантической проверкой")
+        if finding.verification is not Verification.VERIFIED:
+            caps.append("подтверждена только часть цитат")
+        if not confident:
+            caps.append("модель сама указала низкую уверенность")
+    finding.severity = severity
+    finding.severity_basis = f"Основание: {reasons}." + (f" Не критичная, потому что {', '.join(caps)}." if caps else "")

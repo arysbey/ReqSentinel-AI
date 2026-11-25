@@ -74,6 +74,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="вместе с --trace-dir: не запрашивать заново ответы, уже полученные в прерванном живом прогоне")
     review.add_argument("--replay", type=Path, default=None, metavar="DIR",
                         help="не обращаться к модели, а воспроизвести ответы из каталога трассировки прежнего живого прогона")
+    review.add_argument("--no-fallback", action="store_true",
+                        help="не переключаться на резервные модели: при недоступности основной прогон останавливается")
     review.add_argument("--quiet", "-q", action="store_true", help="не печатать ход выполнения")
     return parser
 
@@ -82,6 +84,8 @@ def _review(args: argparse.Namespace) -> int:
     from .pipeline.run import analyse
 
     settings = load_settings(args.env_file, args.model)
+    if args.no_fallback:
+        settings.fallback_models = []
     output: Path = args.output
     json_output = None if args.no_json else (args.json_output or output.with_suffix(".json"))
     if json_output is not None and json_output.resolve() == output.resolve():

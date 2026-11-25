@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import io
+import os
 from pathlib import Path
 
+import httpx
 import pytest
 
 from reqsentinel.config import Settings
@@ -122,7 +124,66 @@ def cashback_answers(stage: str, system: str, prompt: str) -> dict:
                  "owner_question": None, "confidence": 0.7},
             ],
         }
+    if stage == "set_acceptance":
+        return {"checks": [], "findings": []}
+    if stage == "set_logic":
+        return {"pairs": [], "dimensions": [], "findings": []}
+    if stage.startswith("critic_"):
+        return supporting_critic(prompt)
     raise AssertionError(f"unexpected stage {stage}")
+
+
+# Impact facts the scripted critic attaches to the cashback candidates. They reproduce the severities the fixture was
+# written for (contradiction of a money limit → critical; untestable / unimplementable rule → major; wording → minor).
+CRITIC_IMPACT = {
+    "Лимит кэшбэка задан и отменён": {"conflicting_obligations": True, "blocks_implementation": True,
+                                      "customer_or_money_impact": True},
+    "Срок начисления не измерим": {"blocks_testing": True},
+    "Не описан возврат покупки": {"blocks_implementation": True},
+}
+
+
+def critic_candidates(prompt: str) -> list[tuple[str, str]]:
+    """(candidate id, title) pairs of the candidates shown to the critic, in prompt order."""
+    pairs, current = [], None
+    for line in prompt.splitlines():
+        if line.startswith('<candidate id="'):
+            current = line.split('"')[1]
+        elif current and line.startswith("title: "):
+            pairs.append((current, line.removeprefix("title: ")))
+            current = None
+    return pairs
+
+
+def supporting_critic(prompt: str, verdicts: dict[str, dict] | None = None) -> dict:
+    """A critic that confirms every candidate as a defect unless `verdicts` (by title) says otherwise."""
+    answers = []
+    for candidate_id, heading in critic_candidates(prompt):
+        answer = {"candidate_id": candidate_id, "verdict": "SUPPORTED", "category": "defect",
+                  "reasoning": "Цитаты подтверждают утверждение; опровержения в документе нет.",
+                  "counter_evidence": [], "duplicate_of": None, "impact": CRITIC_IMPACT.get(heading, {}), "owner_question": None}
+        answer.update((verdicts or {}).get(heading, {}))
+        answers.append(answer)
+    return {"verdicts": answers}
+
+
+@pytest.fixture(autouse=True)
+def isolated_environment(monkeypatch, request):
+    """No test inherits the developer's credentials, model settings or `.env`, and none can reach the network.
+
+    Live tests (`--run-live`) are the only exception: they need the real key and the real transport.
+    """
+    if request.config.getoption("--run-live") and "live" in request.keywords:
+        return
+    for name in list(os.environ):
+        if name.startswith(("GEMINI_", "REQSENTINEL_", "GOOGLE_")):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("REQSENTINEL_NO_DOTENV", "1")
+
+    def refuse(self, request):
+        raise AssertionError(f"unit tests must not open network connections (attempted {request.url.host})")
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", refuse)
 
 
 @pytest.fixture

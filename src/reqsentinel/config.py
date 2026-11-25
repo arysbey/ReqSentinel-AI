@@ -73,10 +73,15 @@ def _number(values: dict[str, str], key: str, default, cast):
 
 
 def load_settings(env_file: Path | None = None, model: str | None = None) -> Settings:
-    """Process environment wins over `.env`; `.env` is looked up in the current directory by default."""
+    """Process environment wins over `.env`; `.env` is looked up in the current directory by default.
+
+    `REQSENTINEL_NO_DOTENV=1` disables the implicit lookup (tests and clean-clone checks use it so that a developer's
+    local key is never picked up); an explicit `env_file` is still read.
+    """
     values: dict[str, str] = {}
-    candidate = env_file if env_file is not None else Path.cwd() / ".env"
-    if candidate.is_file():
+    implicit = os.environ.get("REQSENTINEL_NO_DOTENV", "").strip() not in ("1", "true", "yes")
+    candidate = env_file if env_file is not None else (Path.cwd() / ".env" if implicit else None)
+    if candidate is not None and candidate.is_file():
         values.update(read_env_file(candidate))
     elif env_file is not None:
         raise ConfigError(f"Файл конфигурации не найден: {env_file}", "Проверьте параметр --env-file.")

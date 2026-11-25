@@ -1,12 +1,17 @@
 """Russian Markdown report. A pure function of the validated `AnalysisRun` — no model text is added here."""
 from __future__ import annotations
 
+import re
+
 from ..models import (
     AnalysisRun,
     BlockRole,
+    Category,
     Finding,
+    PassStatus,
     Readiness,
     RunMode,
+    SemanticVerdict,
     SourceSpan,
     Status,
 )
@@ -16,19 +21,29 @@ from ..textnorm import shorten
 STATUS_MARK = {Status.PASS: "✓", Status.FAIL: "✗", Status.UNCERTAIN: "?", Status.NOT_APPLICABLE: "—"}
 STATUS_RU = {Status.PASS: "выполнен", Status.FAIL: "нарушен", Status.UNCERTAIN: "требует уточнения", Status.NOT_APPLICABLE: "неприменим"}
 SEVERITY_RU = {"critical": "критичная", "major": "существенная", "minor": "незначительная", "info": "рекомендация"}
+CATEGORY_RU = {Category.DEFECT: "дефект", Category.QUESTION: "вопрос владельцу", Category.RECOMMENDATION: "рекомендация"}
 VERDICT_RU = {
     Readiness.READY: "ГОТОВ — по документу можно начинать разработку и тестирование",
-    Readiness.READY_WITH_CONDITIONS: "ГОТОВ С УСЛОВИЯМИ — начинать можно после устранения перечисленных дефектов",
+    Readiness.READY_WITH_CONDITIONS: "ГОТОВ С УСЛОВИЯМИ — начинать можно после устранения перечисленных дефектов и ответов на вопросы",
     Readiness.NOT_READY: "НЕ ГОТОВ — начинать разработку и тестирование по документу нельзя",
     Readiness.INCOMPLETE: "АНАЛИЗ НЕ ЗАВЕРШЁН — вывод о готовности не делается",
 }
+SEMANTIC_RU = {
+    SemanticVerdict.SUPPORTED: "подтверждено", SemanticVerdict.CONTRADICTED_BY_SOURCE: "опровергнуто текстом документа",
+    SemanticVerdict.INSUFFICIENT_EVIDENCE: "доказательств недостаточно", SemanticVerdict.REQUIRES_CLARIFICATION: "требует решения владельца",
+    SemanticVerdict.DUPLICATE: "дубликат", SemanticVerdict.NOT_CHECKED: "не проверялось",
+}
+METHOD_RU = {"llm_critic": "независимый критик (LLM)", "rule": "программная проверка", "arithmetic": "арифметическая проверка",
+             "not_run": "не выполнялась"}
+PASS_STATUS_RU = {PassStatus.DONE: "выполнен", PassStatus.NOT_APPLICABLE: "неприменим", PassStatus.FAILED: "**не выполнен**",
+                  PassStatus.SKIPPED: "**пропущен**"}
 TYPE_RU = {
     "ambiguity": "двусмысленность", "unverifiable": "непроверяемость", "incomplete": "неполная формулировка",
     "contradiction": "противоречие", "inconsistency": "несогласованность", "omission": "пропуск",
     "not_singular": "несколько требований в одном", "design_constraint": "лишнее проектное решение",
     "infeasible": "неосуществимость", "incorrect": "некорректность", "unnecessary": "избыточное требование",
     "traceability_gap": "разрыв прослеживаемости", "terminology": "терминология", "redundancy": "дублирование",
-    "nonconforming": "нарушение оформления", "other": "прочее",
+    "nonconforming": "нарушение оформления или соглашения", "other": "прочее",
 }
 KIND_RU = {
     "business_goal": "бизнес-цель", "functional": "функциональное", "non_functional": "нефункциональное", "data": "данные",
@@ -40,14 +55,32 @@ ROLE_RU = {
     BlockRole.TEMPLATE: "незаполненные поля шаблона", BlockRole.METADATA: "реквизиты документа",
     BlockRole.STRUCTURE: "заголовки и шапки таблиц", BlockRole.UNCLASSIFIED: "не классифицировано",
 }
-VERIFICATION_RU = {"verified": "подтверждено: все цитаты найдены в исходном тексте",
-                   "partially_verified": "подтверждено частично: опубликованы только найденные цитаты",
-                   "rejected": "не подтверждено"}
+VERIFICATION_RU = {"verified": "все цитаты найдены в исходном тексте",
+                   "partially_verified": "найдена часть цитат; опубликованы только найденные",
+                   "rejected": "цитаты не подтверждены"}
+KEY_TYPES = (
+    ("Непроверяемые формулировки", {"unverifiable"}),
+    ("Противоречивые формулировки", {"contradiction", "inconsistency"}),
+    ("Неполные формулировки и пропуски", {"incomplete", "omission", "traceability_gap"}),
+)
+
+
+_LINK_SYNTAX = re.compile(r"!\[|\]\(")
 
 
 def _text(value: str | None) -> str:
-    """Model- or document-derived text on one line, unable to open HTML or start a new Markdown block."""
-    return " ".join((value or "").split()).replace("<", "&lt;")
+    """Model- or document-derived text on one line, unable to open HTML, a link/image or a new Markdown block.
+
+    Link and image syntax is neutralised by escaping only («![» → «!\\[», «](» → «]\\(»): the printed characters stay the
+    same, so a reader or a checker that drops backslash escapes sees the source quotation unchanged.
+    """
+    flat = " ".join((value or "").split()).replace("<", "&lt;")
+    return _LINK_SYNTAX.sub(lambda match: "!\\[" if match.group(0) == "![" else "]\\(", flat)
+
+
+def _code(value: str | None) -> str:
+    """Inline code for a name taken from the input: a backtick in it would end the code span early."""
+    return "`" + " ".join((value or "").split()).replace("`", "'") + "`"
 
 
 def _cell(text: str | None) -> str:
@@ -66,7 +99,42 @@ def _req_label(run: AnalysisRun, requirement_id: str) -> str:
 
 
 def _finding_ref(finding: Finding) -> str:
-    return f"**{finding.id}** [{SEVERITY_RU[finding.severity.value]}] {_text(finding.title)}"
+    label = SEVERITY_RU[finding.severity.value] if finding.category is Category.DEFECT else (
+        f"вопрос, приоритет: {SEVERITY_RU[finding.severity.value]}" if finding.category is Category.QUESTION else "рекомендация")
+    return f"**{finding.id}** [{label}] {_text(finding.title)}"
+
+
+def _source(finding: Finding) -> str:
+    if finding.rule_id:
+        return f"правило `{finding.rule_id}`"
+    return {"review_each": "проверка требования", "set_acceptance": "проход «критерии приёмки»", "set_logic": "проход «согласованность»",
+            "set_interface": "проход «интерфейс»", "set_review": "проход «полнота набора»"}.get(finding.found_by or "", "модель")
+
+
+def _usage_rows(run: AnalysisRun) -> list[tuple[str, str]]:
+    usage = run.passport.usage
+    if usage is None:
+        return [("Обращений к модели", str(run.summary.llm_requests))]
+    rows = []
+    if run.passport.mode is RunMode.LIVE:
+        tokens = (f"запрос {usage.fresh_prompt_tokens}, ответ {usage.fresh_output_tokens}, рассуждение {usage.fresh_thinking_tokens}, "
+                  f"всего {usage.fresh_total_tokens}" + (f", из кэша сервиса {usage.fresh_cached_tokens}" if usage.fresh_cached_tokens else ""))
+        if not usage.fresh_usage_complete:
+            tokens += f"; для части ответов сервис не сообщил расход (оценка по длине: ≈{usage.estimated_tokens_without_usage})"
+        rows += [("Новые обращения к API", f"попыток {usage.fresh_attempts}, из них неудачных {usage.fresh_failed_attempts}; "
+                                           f"успешных ответов {usage.fresh_successful_calls}"),
+                 ("Токены новых обращений (по данным сервиса)", tokens)]
+    if usage.mock_calls:
+        rows.append(("Ответы заглушки (MOCK)", str(usage.mock_calls)))
+    if usage.replayed_calls:
+        rows.append(("Ответы из записи (REPLAY)", f"{usage.replayed_calls}, токенов в записи: {usage.replayed_total_tokens}"))
+    if usage.resumed_calls:
+        rows.append(("Ответов взято из записи прерванного живого прогона (--resume)",
+                     f"{usage.resumed_calls}, токенов в записи: {usage.resumed_total_tokens}; новых запросов по ним не было"))
+    rows.append(("Лимиты прогона", f"попыток не более {usage.max_requests or '∞'}, токенов не более {usage.max_total_tokens or '∞'}"
+                 + ("; **лимит исчерпан**" if usage.budget_exhausted else "")))
+    rows.append(("Переключения на резервную модель", "; ".join(usage.fallback_events) or "не было"))
+    return rows
 
 
 def _passport(run: AnalysisRun) -> list[str]:
@@ -79,11 +147,8 @@ def _passport(run: AnalysisRun) -> list[str]:
     else:
         version += " (запуск вне Git-репозитория, коммит недоступен)"
     actual = ", ".join(f"`{name}`" for name in p.model_versions) or "—"
-    resumed = (f"; из них {p.resumed_calls} ответ(ов) взято из записи прерванного живого прогона (--resume)"
-               if p.resumed_calls else "")
-    tokens = run.summary.llm_total_tokens
     rows = [
-        ("Документ", f"`{p.document_name}`" + (f" — «{p.document_title}»" if p.document_title else "")),
+        ("Документ", _code(p.document_name) + (f" — «{_text(p.document_title)}»" if p.document_title else "")),
         ("SHA-256 входного файла", f"`{p.document_sha256}`"),
         ("Формат и объём", f"{p.document_format}, {volume}, {document.size_bytes} байт, блоков текста: {len(document.blocks)}"),
         ("Дата и время прогона", f"{p.started_at} — {p.finished_at or '—'} ({p.duration_s} с)"),
@@ -93,58 +158,89 @@ def _passport(run: AnalysisRun) -> list[str]:
         ("Версия рубрики критериев", p.rubric_version),
         ("Идентификатор прогона", f"`{p.run_id}`"),
         ("Статус завершения", "прогон завершён полностью" if p.status == "COMPLETED" else "**прогон завершён не полностью**"),
-        ("Обращений к модели", f"{run.summary.llm_requests}" + (f", токенов всего: {tokens}" if tokens is not None else "") + resumed),
+        *_usage_rows(run),
     ]
     lines = ["| Параметр | Значение |", "| :--- | :--- |"] + [f"| {name} | {_cell(value)} |" for name, value in rows]
     if p.mode is not RunMode.LIVE:
         lines = [f"> **Внимание.** Отчёт сформирован в режиме {p.mode}: это не результат живого обращения к LLM "
                  "и он не может сдаваться как итоговый отчёт агента.", "", *lines]
     for warning in document.warnings:
-        lines += ["", f"> Предупреждение при чтении документа: {warning}"]
+        lines += ["", f"> Предупреждение при чтении документа: {_text(warning)}"]
+    return lines
+
+
+def _semantic_line(finding: Finding) -> list[str]:
+    if finding.semantic is None:
+        return []
+    check = finding.semantic
+    lines = [f"- **Семантическая проверка:** {SEMANTIC_RU[check.verdict]} ({METHOD_RU.get(check.method, check.method)})"
+             + (f". {_text(check.reasoning)}" if check.reasoning else "")]
+    lines += [f"  - Учтённый текст документа: {_quote(item.span, 200)}" for item in check.counter_evidence if item.span]
     return lines
 
 
 def _finding_card(run: AnalysisRun, finding: Finding) -> list[str]:
     requirements = ", ".join(_req_label(run, req_id) for req_id in finding.requirement_ids) or "набор в целом"
+    severity = SEVERITY_RU[finding.severity.value] if finding.category is not Category.QUESTION else (
+        f"приоритет вопроса — {SEVERITY_RU[finding.severity.value]}")
     lines = [
         f"### {finding.id}. {_text(finding.title)}", "",
-        f"- **Критичность:** {SEVERITY_RU[finding.severity.value]}",
-        f"- **Критерий:** {title(finding.criterion)} · **Тип дефекта:** {TYPE_RU.get(finding.type.value, finding.type.value)}"
-        f" · **Уровень:** {'набор требований' if finding.scope.value == 'set' else 'отдельное требование'}",
+        f"- **Категория:** {CATEGORY_RU[finding.category]} · **Критичность:** {severity}",
+        f"- **Критерий:** {title(finding.criterion)} · **Тип:** {TYPE_RU.get(finding.type.value, finding.type.value)}"
+        f" · **Уровень:** {'набор требований' if finding.scope.value == 'set' else 'отдельное требование'} · **Источник:** {_source(finding)}",
         f"- **Требования:** {requirements}",
         "- **Доказательства из документа:**",
     ]
     lines += [f"  - {_quote(span)}" for span in finding.verified_spans]
-    lines.append(f"- **В чём дефект:** {_text(finding.explanation)}")
+    lines.append(f"- **В чём суть:** {_text(finding.explanation)}")
     if finding.inspected_scope:
         lines.append(f"- **Где искали недостающее:** {_text(finding.inspected_scope)}")
     if finding.impact:
         lines.append(f"- **Чем грозит:** {_text(finding.impact)}")
     if finding.suggestion:
         lines.append(f"- **Предложение по исправлению (вариант агента):** {_text(finding.suggestion)}")
-    confidence = f", уверенность модели {finding.confidence:.2f}" if finding.confidence is not None else ""
-    lines.append(f"- **Проверка доказательств:** {VERIFICATION_RU[finding.verification.value]}{confidence}")
+    if finding.severity_basis:
+        lines.append(f"- **Почему такая критичность:** {_text(finding.severity_basis)}")
+    lines += _semantic_line(finding)
+    confidence = f"; уверенность, указанная моделью, {finding.confidence:.2f} (не вероятность)" if finding.confidence is not None else ""
+    lines.append(f"- **Проверка цитат:** {VERIFICATION_RU[finding.verification.value]}{confidence}")
     lines += [f"  - {_text(note)}" for note in finding.verification_notes]
     return lines + [""]
+
+
+def _passes_table(run: AnalysisRun) -> list[str]:
+    lines = ["| Проход | Метод | Статус | Охват | Кандидатов | Примечание |", "| :--- | :--- | :--- | :--- | :---: | :--- |"]
+    for record in run.passes:
+        reach = (f"{record.units_checked} из {record.units_total} {record.unit_name}" if record.units_total is not None
+                 and record.unit_name else "—")
+        note = " ".join(filter(None, [record.reason, *record.notes]))
+        lines.append(f"| {_cell(record.title)} | {record.method} | {PASS_STATUS_RU[record.status]} | {_cell(reach)} | "
+                     f"{record.candidates} | {_cell(note)} |")
+    return lines
 
 
 def render_markdown(run: AnalysisRun) -> str:
     summary = run.summary
     readiness = run.readiness
     by_id = {finding.id: finding for finding in run.findings}
+    found = [finding for finding in run.findings if finding.category is Category.DEFECT]
+    questions = [finding for finding in run.findings if finding.category is Category.QUESTION]
+    advice = [finding for finding in run.findings if finding.category is Category.RECOMMENDATION]
     out: list[str] = [f"# Отчёт о проверке требований: {_text(run.passport.document_title or run.passport.document_name)}", ""]
-    out += ["Отчёт сформирован автоматически агентом ReqSentinel AI. У каждого нарушения есть цитата, вырезанная из исходного "
-            "текста документа, с указанием места: она доказывает, где находится спорный текст, но сам вывод остаётся оценкой "
-            "модели и требует взгляда человека. Количества и вывод о готовности вычислены программно.", ""]
+    out += ["Отчёт сформирован автоматически агентом ReqSentinel AI. Каждое замечание ссылается на место в документе цитатой, "
+            "вырезанной из исходного текста. Цитата доказывает, где находится спорный текст; что текст действительно означает "
+            "дефект, отдельно проверяют независимый критик и программные правила (раздел 5, Приложение Д). Дефекты, вопросы "
+            "владельцу и рекомендации разделены. Количества, критичность и вывод о готовности вычислены программно.", ""]
 
     out += ["## 1. Паспорт прогона", "", *_passport(run), ""]
 
     out += ["## 2. Краткий вывод", "", f"**{VERDICT_RU[readiness.verdict]}.**", ""]
-    out += [f"- {reason}" for reason in readiness.reasons]
+    out += [f"- {_text(reason)}" for reason in readiness.reasons]
     severity = summary.findings_by_severity
-    out += ["", f"Требований выделено: **{summary.requirements_total}**. Подтверждённых нарушений: **{summary.findings_total}** "
+    out += ["", f"Требований выделено: **{summary.requirements_total}**. Подтверждённых дефектов: **{summary.findings_total}** "
             f"(критичных {severity.get('critical', 0)}, существенных {severity.get('major', 0)}, "
-            f"незначительных {severity.get('minor', 0)}, рекомендаций {severity.get('info', 0)}).", ""]
+            f"незначительных {severity.get('minor', 0)}). Вопросов владельцу: **{summary.questions_total}**. "
+            f"Рекомендаций: {summary.recommendations_total}. Отклонённых кандидатов: {summary.candidates_rejected}.", ""]
 
     # ------------------------------------------------------------------ extraction
     out += ["## 3. Как агент нарезал требования", "",
@@ -166,14 +262,18 @@ def render_markdown(run: AnalysisRun) -> str:
     out += ["", f"Покрытие текста: всего блоков {summary.blocks_total}; из них {coverage}.", ""]
     unclassified = [block for block in run.document.blocks if run.block_roles.get(block.id) is BlockRole.UNCLASSIFIED]
     if unclassified:
-        listed = "; ".join(f"{block.location()}: «{shorten(block.text, 60)}»" for block in unclassified[:15])
+        listed = "; ".join(f"{block.location()}: «{_text(shorten(block.text, 60))}»" for block in unclassified[:15])
         out += [f"Блоки, которые модель не отнесла ни к требованиям, ни к вспомогательному тексту ({len(unclassified)}): {listed}.", ""]
+    if run.uncovered_normative:
+        listed = "; ".join(f"{span.location}: «{_text(shorten(span.quote, 90))}»" for span in run.uncovered_normative[:12])
+        out += [f"Текст с формулировкой обязательства, который не вошёл ни в одно требование ({len(run.uncovered_normative)}; "
+                f"найден программно, проверьте вручную): {listed}.", ""]
 
     # ------------------------------------------------------------------ per requirement
     out += ["## 4. Проверка каждого требования", "",
-            "Обозначения: ✓ — критерий выполнен; ✗ — нарушение подтверждено цитатой; ? — требуется уточнение у владельца "
-            "или модель отметила проблему без подтверждённого доказательства; — — критерий неприменим.", "",
-            "| Требование | " + " | ".join(criterion.short for criterion in INDIVIDUAL) + " | Нарушения |",
+            "Обозначения: ✓ — критерий выполнен; ✗ — дефект подтверждён; ? — нужен ответ владельца, или модель отметила "
+            "проблему без подтверждённого доказательства; — — критерий неприменим.", "",
+            "| Требование | " + " | ".join(criterion.short for criterion in INDIVIDUAL) + " | Замечания |",
             "| :--- | " + " | ".join(":---:" for _ in INDIVIDUAL) + " | :--- |"]
     reviews = {review.requirement_id: review for review in run.reviews}
     for requirement in run.requirements:
@@ -190,7 +290,8 @@ def render_markdown(run: AnalysisRun) -> str:
         if review is None or not review.reviewed:
             out += ["Проверка не выполнена: модель не вернула оценку по этому требованию.", ""]
             continue
-        problems = [assessment for assessment in review.assessments if assessment.status in (Status.FAIL, Status.UNCERTAIN)]
+        problems = [assessment for assessment in review.assessments if assessment.status in (Status.FAIL, Status.UNCERTAIN)
+                    or assessment.finding_ids]
         if not problems:
             out += ["Нарушений по критериям не выявлено.", ""]
             continue
@@ -206,17 +307,20 @@ def render_markdown(run: AnalysisRun) -> str:
 
     # ------------------------------------------------------------------ set
     out += ["## 5. Проверка всего набора требований", "",
-            "| Критерий набора | Результат | Комментарий | Нарушения |", "| :--- | :--- | :--- | :--- |"]
+            "Набор проверяется несколькими целевыми проходами; программа заранее подбирает пары требований и факты (числа, "
+            "сроки, статусы, поля интерфейса), которые нужно сопоставить. Охват каждого прохода записан — пропущенный проход "
+            "виден в таблице и делает анализ незавершённым.", "", *_passes_table(run), "",
+            "| Критерий набора | Результат | Комментарий | Замечания |", "| :--- | :--- | :--- | :--- |"]
     for assessment in run.set_assessments:
         out.append(f"| {title(assessment.criterion)} | {STATUS_MARK[assessment.status]} {STATUS_RU[assessment.status]} "
                    f"| {_cell(assessment.note)} | {', '.join(assessment.finding_ids) or '—'} |")
     out.append("")
-    set_findings = [finding for finding in run.findings if finding.scope.value == "set"]
-    if set_findings:
-        out += ["Нарушения, видимые только при сопоставлении разных мест документа:", ""]
-        for finding in set_findings:
+    set_items = [finding for finding in run.findings if finding.scope.value == "set"]
+    if set_items:
+        out += ["Замечания, видимые только при сопоставлении разных мест документа:", ""]
+        for finding in set_items:
             places = "; ".join(_quote(span, 160) for span in finding.verified_spans)
-            out.append(f"- {_finding_ref(finding)} ({TYPE_RU.get(finding.type.value, finding.type.value)}). {places}")
+            out.append(f"- {_finding_ref(finding)} ({TYPE_RU.get(finding.type.value, finding.type.value)}; {_source(finding)}). {places}")
         out.append("")
     elif run.set_assessments:
         out += ["Нарушений на уровне набора не подтверждено.", ""]
@@ -224,17 +328,23 @@ def render_markdown(run: AnalysisRun) -> str:
     # ------------------------------------------------------------------ summary
     out += ["## 6. Сводка", "", "| Показатель | Значение |", "| :--- | :--- |",
             f"| Требований выделено | {summary.requirements_total} |",
-            f"| Требований с подтверждёнными нарушениями | {summary.requirements_with_violations} |",
-            f"| Подтверждённых нарушений всего | {summary.findings_total} |",
+            f"| Требований с подтверждёнными дефектами | {summary.requirements_with_violations} |",
+            f"| Подтверждённых дефектов всего | {summary.findings_total} |",
             f"| — на уровне отдельных требований | {summary.findings_requirement_scope} |",
             f"| — на уровне набора | {summary.findings_set_scope} |",
-            f"| Критичных / существенных / незначительных / рекомендаций | {severity.get('critical', 0)} / {severity.get('major', 0)} / "
-            f"{severity.get('minor', 0)} / {severity.get('info', 0)} |",
-            f"| Кандидатов от модели всего / отклонено проверкой | {summary.candidates_total} / {summary.candidates_rejected} |",
+            f"| Критичных / существенных / незначительных | {severity.get('critical', 0)} / {severity.get('major', 0)} / "
+            f"{severity.get('minor', 0)} |",
+            f"| Вопросов владельцу / рекомендаций | {summary.questions_total} / {summary.recommendations_total} |",
+            f"| Кандидатов всего / отклонено проверкой | {summary.candidates_total} / {summary.candidates_rejected} |",
             f"| Цитат проверено / подтверждено исходным текстом | {summary.evidence_total} / {summary.evidence_verified} |", ""]
+    out += ["| Ключевой тип дефекта | Количество | Замечания |", "| :--- | :---: | :--- |"]
+    for label, types in KEY_TYPES:
+        ids = [finding.id for finding in found if finding.type.value in types]
+        out.append(f"| {label} | {len(ids)} | {', '.join(ids) or '—'} |")
+    out.append("")
     if summary.findings_by_type:
         types = ", ".join(f"{TYPE_RU.get(name, name)} — {count}" for name, count in sorted(summary.findings_by_type.items(), key=lambda item: -item[1]))
-        out += [f"По типам дефектов: {types}.", ""]
+        out += [f"Все дефекты по типам: {types}.", ""]
     out += ["**Критичные дефекты:**", ""]
     critical = [by_id[finding_id] for finding_id in summary.critical_finding_ids]
     if critical:
@@ -247,7 +357,7 @@ def render_markdown(run: AnalysisRun) -> str:
 
     # ------------------------------------------------------------------ verdict
     out += ["## 7. Итог", "", f"**{VERDICT_RU[readiness.verdict]}.**", ""]
-    out += [f"- {reason}" for reason in readiness.reasons]
+    out += [f"- {_text(reason)}" for reason in readiness.reasons]
     out.append("")
     if readiness.fix_first:
         out += ["**Что исправить в первую очередь:**", ""]
@@ -259,40 +369,71 @@ def render_markdown(run: AnalysisRun) -> str:
         out.append("")
 
     # ------------------------------------------------------------------ appendices
-    out += ["## Приложение А. Детали нарушений", ""]
-    if run.findings:
-        for finding in run.findings:
+    out += ["## Приложение А. Подтверждённые дефекты", ""]
+    if found:
+        for finding in found:
             out += _finding_card(run, finding)
     else:
         out += ["Подтверждённых нарушений нет.", ""]
 
-    questions = [finding for finding in run.findings if finding.owner_question]
+    queue = [*questions, *[finding for finding in found if finding.owner_question]]
     out += ["## Приложение Б. Очередь решений для владельца требований", "",
-            "Вопросы, на которые должен ответить владелец документа или аналитик. Варианты — предложения агента, а не принятые решения.", ""]
-    if questions:
-        for number, finding in enumerate(questions, start=1):
+            "Вопросы, на которые должен ответить владелец документа или аналитик, по убыванию важности. Варианты — предложения "
+            "агента, а не принятые решения.", ""]
+    if queue:
+        for number, finding in enumerate(queue, start=1):
             question = finding.owner_question
-            out += [f"**{number}. {_text(question.question)}** (к {finding.id})", ""]
-            if question.why_it_matters:
+            text = question.question if question else f"Подтвердите или опровергните: {finding.title}"
+            out += [f"**{number}. {_text(text)}** (к {finding.id}, {CATEGORY_RU[finding.category]}, "
+                    f"важность — {SEVERITY_RU[finding.severity.value]})", ""]
+            if finding.category is Category.QUESTION:
+                out.append(f"- Суть: {_text(finding.explanation)}")
+            if question and question.why_it_matters:
                 out.append(f"- Почему важно: {_text(question.why_it_matters)}")
             out += [f"- Место в документе: {_quote(span, 160)}" for span in finding.verified_spans]
-            out += [f"- Вариант {index}: {_text(option)}" for index, option in enumerate(question.options, start=1)]
-            if question.acceptance_scenario:
-                out.append(f"- Сценарий приёмки для закрепления решения: {_text(question.acceptance_scenario)}")
+            if question:
+                out += [f"- Вариант {index}: {_text(option)}" for index, option in enumerate(question.options, start=1)]
+                if question.acceptance_scenario:
+                    out.append(f"- Сценарий приёмки для закрепления решения: {_text(question.acceptance_scenario)}")
+            if finding.category is Category.QUESTION and finding.semantic and finding.semantic.reasoning:
+                out.append(f"- Почему это вопрос, а не дефект: {_text(finding.semantic.reasoning)}")
             out.append("")
     else:
         out += ["Вопросов нет.", ""]
 
-    out += ["## Приложение В. Журнал проверки доказательств", "",
-            f"Модель предложила кандидатов: {summary.candidates_total}. Опубликовано после проверки: {summary.findings_total}. "
-            f"Отклонено: {summary.candidates_rejected}. Отклонённые кандидаты не считаются нарушениями и приведены для прозрачности.", ""]
+    out += ["## Приложение В. Рекомендации (необязательные улучшения)", ""]
+    if advice:
+        for finding in advice:
+            places = "; ".join(_quote(span, 160) for span in finding.verified_spans)
+            out += [f"- {_finding_ref(finding)}. {_text(finding.explanation)} {places}"
+                    + (f" Предложение: {_text(finding.suggestion)}" if finding.suggestion else "")]
+        out.append("")
+    else:
+        out += ["Рекомендаций нет.", ""]
+
+    out += ["## Приложение Г. Отклонённые и неподтверждённые кандидаты", "",
+            f"Кандидатов всего: {summary.candidates_total}. Опубликовано: {len(run.findings)}. Отклонено: {summary.candidates_rejected}. "
+            "Отклонённые кандидаты не считаются дефектами и приведены для прозрачности: цитата не найдена в исходнике, текст "
+            "документа опровергает утверждение, доказательств недостаточно или это дубликат.", ""]
     if run.rejected_findings:
-        out += ["| № | Кандидат | Требования | Причина отклонения |", "| :--- | :--- | :--- | :--- |"]
+        out += ["| № | Кандидат | Источник | Требования | Причина отклонения |", "| :--- | :--- | :--- | :--- | :--- |"]
         for finding in run.rejected_findings:
-            out.append(f"| {finding.id} | {_cell(finding.title)} | {_cell(', '.join(finding.requirement_ids))} | {_cell(' '.join(finding.verification_notes))} |")
+            out.append(f"| {finding.id} | {_cell(finding.title)} | {_cell(_source(finding))} | {_cell(', '.join(finding.requirement_ids))} "
+                       f"| {_cell(' '.join(finding.verification_notes))} |")
         out.append("")
 
-    out += ["## Приложение Г. Методика", "",
+    out += ["## Приложение Д. Покрытие анализа и ограничения", "", *_passes_table(run), ""]
+    unproven = sum(assessment.status is Status.UNCERTAIN and not assessment.finding_ids
+                   for review in run.reviews for assessment in review.assessments)
+    not_checked = [finding.id for finding in run.findings if finding.semantic and finding.semantic.verdict is SemanticVerdict.NOT_CHECKED]
+    out += [f"- Статусов «требует уточнения» без подтверждённого замечания: {unproven}.",
+            f"- Опубликованных замечаний без семантической проверки: {len(not_checked)}" + (f" ({', '.join(not_checked)})." if not_checked else "."),
+            f"- Текста с формулировкой обязательства вне выделенных требований: {len(run.uncovered_normative)}.",
+            "- Проверка статическая и автоматическая: оценивается текст документа, а не предметная область за его пределами. "
+            "Семантическая проверка выполняется той же моделью в другой роли, поэтому её ошибки могут совпадать с ошибками "
+            "основного прохода. Результаты модели могут различаться между прогонами.", ""]
+
+    out += ["## Приложение Е. Методика", "",
             "**Критерии.** Названия критериев взяты из перечней ISO/IEC/IEEE 29148:2018 (п. 5.2.5 — отдельное требование, "
             "п. 5.2.6 — набор требований) и IEEE Std 830-1998 (п. 4.3). Формулировки ниже — рабочая трактовка агента, "
             "а не цитаты стандартов; отчёт не является сертификацией соответствия стандартам.", "",
@@ -301,29 +442,45 @@ def render_markdown(run: AnalysisRun) -> str:
         level = "требование" if criterion.scope == "requirement" else "набор"
         out.append(f"| {criterion.title} | {level} | {'; '.join(criterion.sources)} | {_cell(ALL[criterion.id].meaning)} |")
     out += ["",
-            "**Как получен отчёт.** 1) Документ разобран на блоки с номерами строк (страниц). 2) Модель выделила требования; "
-            "программа проверила, что каждый указанный блок и идентификатор существуют в тексте. 3) Модель оценила каждое требование "
-            "и набор в целом. 4) Программа проверила каждую цитату: блок существует, фрагмент найден в нём; в отчёт попадает текст, "
-            "вырезанный из исходника (предложение целиком), а не написанный моделью. Цитата короче 6 знаков принимается, только "
-            "если это целая ячейка или блок. Замечание к требованию должно опираться на его собственный текст. Противоречие "
-            "публикуется только при двух подтверждённых местах. "
-            "5) Кандидаты без подтверждения отклонены (Приложение В). 6) Итоговые статусы, количества и вывод вычислены программно.", "",
-            "**Критичность.** Критичная — реализация или тестирование невозможны либо части документа требуют несовместимого поведения; "
-            "существенная — вероятны переделки, неверное поведение в реальном сценарии или непроверяемое обязательство; "
-            "незначительная — локальная неясность; рекомендация — необязательное улучшение. Критичность предлагает модель; программа "
-            "снижает её до существенной при уверенности ниже 0,5 или частично подтверждённых цитатах.", "",
-            "**Вывод о готовности.** НЕ ГОТОВ — есть хотя бы один подтверждённый критичный дефект; ГОТОВ С УСЛОВИЯМИ — критичных нет, "
-            "есть существенные либо остались замечания модели без подтверждения; ГОТОВ — только незначительные и рекомендации и нет "
-            "неподтверждённых замечаний; АНАЛИЗ НЕ ЗАВЕРШЁН — часть документа или этапов не обработана.", "",
-            "**Ограничения.** Проверка статическая и автоматическая: оценивается текст документа, а не предметная область за его пределами. "
-            "Совпадение цитаты с исходником подтверждает место, но не гарантирует верность вывода модели — решение остаётся за человеком. "
-            "Результаты модели могут отличаться между прогонами.", ""]
+            "**Как получен отчёт.** 1) Документ разобран на блоки с номерами строк (страниц); программа извлекла факты: суммы и "
+            "единицы, проценты, диапазоны, сроки и периоды, ограничения частоты, статусы и переходы, методы и поля интерфейса, "
+            "идентификаторы и ссылки. 2) Модель выделила требования; программа проверила каждое место и идентификатор. "
+            "3) Модель оценила каждое требование по 9 критериям. 4) Набор проверен целевыми проходами: критерии приёмки против "
+            "правил, согласованность правил и величин, контракт интерфейса, полнота и прослеживаемость; программа заранее подобрала "
+            "пары требований по общим терминам, фактам и ссылкам. 5) Детерминированные правила проверили арифметику примеров, "
+            "дубли и висячие ссылки, коды ответа и их подписи, семантику методов HTTP, типы полей, единицы денег, диапазоны, "
+            "пустые разделы и переходы статусов. 6) Каждая цитата проверена по исходнику: в отчёт попадает текст, вырезанный из "
+            "документа (предложение целиком); цитата короче 6 знаков принимается, только если это целая ячейка или блок. "
+            "7) Кандидаты с подтверждёнными цитатами прошли семантическую проверку: независимый критик пытался опровергнуть "
+            "каждый по всему документу (с подсказками программы о возможных опровержениях), а противоречие, которое опровергается "
+            "арифметикой примера, отклоняется программой. 8) Критичность, статусы, количества и вывод вычислены программно.", "",
+            "**Критичность (вычисляется кодом).** Критичная — дефект подтверждён семантически, все цитаты найдены, части документа "
+            "требуют несовместимого поведения или реализация/приёмка без решения невозможна, И возможны неверные суммы, уведомления "
+            "клиенту или риски безопасности. Существенная — есть хотя бы одно из этих последствий. Незначительная — остальное или "
+            "только неточность формулировки. Рекомендация — в документе нет ошибки. Уверенность, указанная моделью, не считается "
+            "вероятностью; низкая уверенность только запрещает критичность.", "",
+            "**Вывод о готовности.** НЕ ГОТОВ — есть подтверждённый критичный дефект; ГОТОВ С УСЛОВИЯМИ — есть существенные дефекты, "
+            "открытые вопросы владельцу, непроверенные замечания или сомнения модели без подтверждения; ГОТОВ — только "
+            "незначительные дефекты и рекомендации; АНАЛИЗ НЕ ЗАВЕРШЁН — часть документа или проходов не обработана.", "",
+            "**Что в отчёте проверено по исходному тексту.** Пояснения, описания последствий и предложения по исправлению — "
+            "текст модели: по исходному документу проверяются только цитаты (место и дословность), а не эти формулировки. "
+            "Их нужно читать как мнение модели, подтверждённое цитатами.", ""]
     if run.llm_calls:
         out += ["**Обращения к модели в этом прогоне:**", "",
-                "| Этап | Модель | Попыток | Время, с | Токены: запрос / ответ / рассуждение / всего |", "| :--- | :--- | :---: | :---: | :--- |"]
+                "| Этап | Модель | Источник | Попыток (неудачных) | Время, с | Токены: запрос / ответ / рассуждение / всего |",
+                "| :--- | :--- | :--- | :---: | :---: | :--- |"]
         for record in run.llm_calls:
             usage = " / ".join("—" if value is None else str(value) for value in
                                (record.prompt_tokens, record.output_tokens, record.thinking_tokens, record.total_tokens))
-            out.append(f"| {record.stage}{' (повтор после ошибки схемы)' if record.repaired else ''}{' (из записи)' if record.resumed else ''} | `{record.model}` | {record.attempts} | {record.duration_s} | {usage} |")
+            flags = (" (повтор после ошибки схемы)" if record.repaired else "") + (" (из записи)" if record.resumed else "") + (
+                f" (ошибка: {_cell(record.error)})" if record.failed else "")
+            out.append(f"| {record.stage}{flags} | `{record.model}` | {record.source} | {record.attempts} ({record.failed_attempts}) "
+                       f"| {record.duration_s} | {usage} |")
         out.append("")
+        if run.passport.usage and run.passport.usage.by_stage:
+            out += ["| Группа этапов | Вызовов | Попыток (неудачных) | Время, с | Токенов |", "| :--- | :---: | :---: | :---: | :---: |"]
+            for stage in run.passport.usage.by_stage:
+                out.append(f"| {stage.stage_group} | {stage.calls} | {stage.attempts} ({stage.failed_attempts}) | {stage.duration_s} "
+                           f"| {'—' if stage.total_tokens is None else stage.total_tokens} |")
+            out.append("")
     return "\n".join(out).rstrip() + "\n"

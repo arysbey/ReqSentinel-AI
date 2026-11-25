@@ -1,4 +1,14 @@
-"""Pipeline orchestration. The CLI and any UI call `analyse()`; there is one analysis engine."""
+"""Pipeline orchestration. The CLI and any UI call `analyse()`; there is one analysis engine.
+
+Order: parse → deterministic facts and rules → extraction → review of each requirement → focused set passes
+→ anchor verification (already done per candidate) → semantic check (arithmetic guard + LLM critic) →
+severity by code → de-duplication → statuses, counts and the readiness verdict by code.
+
+When the model service stops answering (exhausted quota, unavailability after bounded retries and the
+explicit fallback chain, or the run's own request budget) the run does NOT crash and does NOT invent output:
+the remaining model stages are skipped and recorded, deterministic results are kept, the verdict becomes
+INCOMPLETE_ANALYSIS and every answer received so far stays in the trace for --resume.
+"""
 from __future__ import annotations
 
 import subprocess
@@ -9,29 +19,65 @@ from datetime import datetime
 from pathlib import Path
 
 from .. import __version__
+from ..analysis.facts import collect
+from ..analysis.graph import build_model
+from ..analysis.rules import RULE_IDS, run_rules
 from ..config import Settings
+from ..errors import LLMError
 from ..ingest import load_document
 from ..llm.base import Budget, Provider, StructuredClient, load_resume
-from ..models import AnalysisRun, BlockKind, BlockRole, Document, RunPassport
-from ..rubric import RUBRIC_VERSION
+from ..models import (
+    AnalysisPass,
+    AnalysisRun,
+    BlockKind,
+    BlockRole,
+    CriterionAssessment,
+    Document,
+    PassStatus,
+    RunMode,
+    RunPassport,
+    SemanticCheck,
+    SemanticVerdict,
+    StageUsage,
+    Status,
+    UsageSummary,
+)
+from ..rubric import RUBRIC_VERSION, SET_IDS
+from .critic import STOP_ERRORS, critique
 from .decide import decide, order_and_number, summarise
-from .extract import extract_requirements
-from .stages import review_requirements, review_set, settle_statuses
-from .verify import deduplicate
+from .extract import extract_requirements, uncovered_normative
+from .severity import assign_severity
+from .stages import (
+    NOT_REVIEWED_NOTE,
+    acceptance_pass,
+    coverage_pass,
+    interface_pass,
+    logic_pass,
+    review_requirements,
+    settle_statuses,
+)
+from .verify import block_owners, deduplicate, rule_finding
 
 Progress = Callable[[str], None]
 MAX_UNCLASSIFIED_SHARE = 0.25  # above this the model's split of the document is not trusted as complete
+MAX_NOT_CHECKED_SHARE = 0.25  # above this share of candidates without a semantic verdict the analysis is incomplete
+VERDICT_RU = {
+    SemanticVerdict.CONTRADICTED_BY_SOURCE: "опровергнуто текстом документа",
+    SemanticVerdict.INSUFFICIENT_EVIDENCE: "цитаты не доказывают утверждение",
+    SemanticVerdict.DUPLICATE: "дубликат другого замечания",
+}
+RULE_COUNT = len(RULE_IDS)
 
 
-def git_revision() -> tuple[str | None, bool | None]:
+def git_revision(root: Path | None = None) -> tuple[str | None, bool | None]:
     """Commit of the agent's own source tree, if it is run from a Git checkout."""
-    root = Path(__file__).resolve().parents[3]
+    root = root or Path(__file__).resolve().parents[3]
     if not (root / ".git").exists():
         return None, None
     try:
         commit = subprocess.run(["git", "-C", str(root), "rev-parse", "--short=12", "HEAD"], capture_output=True,
                                 text=True, timeout=10, check=True).stdout.strip()
-        status = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no"],
+        status = subprocess.run(["git", "-C", str(root), "status", "--porcelain"],  # untracked files count; artifacts/ is gitignored
                                 capture_output=True, text=True, timeout=10, check=True).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return None, None
@@ -43,6 +89,51 @@ def _title(document: Document) -> str | None:
         if block.kind is BlockKind.HEADING:
             return block.text
     return None
+
+
+def _stage_group(stage: str) -> str:
+    for prefix in ("review", "critic"):
+        if stage.startswith(prefix + "_"):
+            return prefix
+    return stage
+
+
+def usage_summary(client: StructuredClient, budget: Budget, provider: Provider, settings: Settings) -> UsageSummary:
+    usage = UsageSummary(max_requests=settings.max_requests, max_total_tokens=settings.max_total_tokens,
+                         budget_exhausted=budget.exhausted)
+    if provider.mode is RunMode.LIVE:
+        attempts = budget.attempts
+        usage.fresh_attempts = len(attempts)
+        usage.fresh_failed_attempts = budget.failed_attempts
+        usage.fresh_successful_calls = sum(attempt.outcome == "ok" for attempt in attempts)
+        usage.fresh_prompt_tokens = sum(attempt.prompt_tokens or 0 for attempt in attempts)
+        usage.fresh_output_tokens = sum(attempt.output_tokens or 0 for attempt in attempts)
+        usage.fresh_thinking_tokens = sum(attempt.thinking_tokens or 0 for attempt in attempts)
+        usage.fresh_total_tokens = budget.observed_tokens
+        usage.fresh_cached_tokens = sum(attempt.cached_tokens or 0 for attempt in attempts)
+        usage.fresh_usage_complete = budget.usage_known
+        usage.estimated_tokens_without_usage = budget.estimated_tokens
+    elif provider.mode is RunMode.MOCK:
+        usage.mock_calls = budget.requests
+    resumed = [record for record in client.records if record.source == "resumed"]
+    usage.resumed_calls = len(resumed)
+    usage.resumed_total_tokens = sum(record.total_tokens or 0 for record in resumed)
+    replayed = [record for record in client.records if record.source == "replay"]
+    usage.replayed_calls = len(replayed)
+    usage.replayed_total_tokens = sum(record.total_tokens or 0 for record in replayed)
+    usage.fallback_events = [f"{event['stage']}: {event['from']} → {event['to']} ({event['reason']})"
+                             for event in getattr(provider, "fallback_events", [])]
+    groups: dict[str, StageUsage] = {}
+    for record in client.records:
+        group = groups.setdefault(_stage_group(record.stage), StageUsage(stage_group=_stage_group(record.stage)))
+        group.calls += 1
+        group.attempts += record.attempts
+        group.failed_attempts += record.failed_attempts
+        group.duration_s = round(group.duration_s + record.duration_s, 2)
+        if group.total_tokens is not None:
+            group.total_tokens = None if record.total_tokens is None and not record.failed else group.total_tokens + (record.total_tokens or 0)
+    usage.by_stage = list(groups.values())
+    return usage
 
 
 def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, trace_dir: Path | None = None,
@@ -64,60 +155,181 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
         model=provider.model, rubric_version=RUBRIC_VERSION,
     )
     run = AnalysisRun(passport=passport, document=document)
+    budget = Budget(settings.max_requests, settings.max_total_tokens)
     client = StructuredClient(
-        provider=provider, budget=Budget(settings.max_requests, settings.max_total_tokens),
-        min_interval_s=settings.min_interval_s, trace_dir=(trace_dir / run_id) if trace_dir else None, sleep=sleep,
+        provider=provider, budget=budget, min_interval_s=settings.min_interval_s,
+        trace_dir=(trace_dir / run_id) if trace_dir else None, sleep=sleep,
         resume=load_resume(trace_dir) if resume and trace_dir else {},
     )
     incomplete: list[str] = []
     if not document.extraction_complete:
         incomplete.append("Текст документа извлечён не полностью: " + " ".join(document.warnings))
 
+    facts = collect(document)
+    rule_candidates, relations = run_rules(document, facts)
+
     progress(f"Выделение требований ({len(document.blocks)} блоков текста)…")
-    run.requirements, run.block_roles, notes = extract_requirements(client, document)
+    extract_failure: LLMError | None = None
+    try:
+        run.requirements, run.block_roles, notes = extract_requirements(client, document)
+    except LLMError as exc:  # no extraction: the run is INCOMPLETE with zero requirements, deterministic rules still run
+        extract_failure = exc
+        run.requirements, run.block_roles, notes = [], {}, []
     for note in notes:
         progress(f"Замечание проверки структуры: {note}")
     progress(f"Выделено требований: {len(run.requirements)}.")
 
     content_blocks = [block for block in document.blocks if block.kind is not BlockKind.HEADING and not block.is_blank]
     unclassified = sum(role is BlockRole.UNCLASSIFIED for role in run.block_roles.values())
-    if not run.requirements:
+    if extract_failure is not None:
+        pass  # already reported above; "the model found no requirements" would be a false statement
+    elif not run.requirements:
         incomplete.append("Модель не выделила ни одного требования, хотя в документе есть текст: такой результат нельзя "
                           "считать проверкой документа.")
     elif content_blocks and unclassified / len(content_blocks) > MAX_UNCLASSIFIED_SHARE:
         incomplete.append(f"Модель не отнесла ни к требованиям, ни к вспомогательному тексту {unclassified} из "
                           f"{len(content_blocks)} содержательных блоков: покрытие документа не подтверждено.")
+    run.uncovered_normative = uncovered_normative(document, run.requirements, run.block_roles)
+    owners = block_owners(run.requirements)
+    by_id = {requirement.id: requirement for requirement in run.requirements}
+    passes: list[AnalysisPass] = [AnalysisPass(
+        id="extract", title="Выделение требований", method="llm",
+        status=PassStatus.FAILED if extract_failure is not None else PassStatus.DONE, stage="extract",
+        unit_name="содержательных блоков", units_total=len(content_blocks),
+        units_checked=0 if extract_failure is not None else len(content_blocks) - unclassified,
+        reason=f"{extract_failure.code}: {extract_failure.message}" if extract_failure is not None else None,
+        notes=[f"Текст с формулировкой обязательства вне выделенных требований: {len(run.uncovered_normative)}."]
+        if run.uncovered_normative else [])]
 
+    stop = extract_failure if isinstance(extract_failure, STOP_ERRORS) else None
     candidates = []
     if run.requirements:
         progress("Проверка каждого требования по критериям качества…")
-        run.reviews, found, problems = review_requirements(client, document, run.requirements, settings.review_batch_size)
+        run.reviews, found, problems, stop = review_requirements(client, document, run.requirements,
+                                                                 settings.review_batch_size, owners)
         candidates.extend(found)
         incomplete.extend(problems)
-        progress("Проверка набора требований целиком…")
-        run.set_assessments, found, problems = review_set(client, document, run.requirements)
-        candidates.extend(found)
-        incomplete.extend(problems)
+        reviewed = sum(review.reviewed for review in run.reviews)
+        passes.append(AnalysisPass(
+            id="review_each", title="Проверка каждого требования (9 критериев)", method="llm",
+            status=PassStatus.DONE if stop is None and reviewed == len(run.requirements) else PassStatus.FAILED,
+            stage="review", unit_name="требований", units_total=len(run.requirements), units_checked=reviewed,
+            reason=f"Остановлено: {stop.code}" if stop else None))
+        model = build_model(document, run.requirements, facts)
+        steps = [
+            ("set_acceptance", "Критерии приёмки против правил",
+             lambda: acceptance_pass(client, document, run.requirements, model, facts, relations, owners)),
+            ("set_logic", "Согласованность правил, чисел, единиц, времени, статусов и терминов",
+             lambda: logic_pass(client, document, run.requirements, model, facts, relations, owners)),
+            ("set_interface", "Контракт интерфейса (API) и его соответствие остальному документу",
+             lambda: interface_pass(client, document, run.requirements, facts, owners)),
+        ]
+        for pass_id, title, step in steps:
+            if stop is not None:
+                passes.append(AnalysisPass(id=pass_id, title=title, method="llm", status=PassStatus.SKIPPED,
+                                           reason=f"Не выполнялся: обращения к модели остановлены ({stop.code})."))
+                continue
+            progress(f"Анализ набора: {title.lower()}…")
+            result = step()
+            passes.append(result.record)
+            candidates.extend(result.candidates)
+            stop = stop or result.error
+        observations = [f"уже выявлено детерминированной проверкой (не повторять): {candidate.title}"
+                        for candidate in rule_candidates if candidate.mechanical]
+        if stop is None:
+            progress("Анализ набора: полнота, прослеживаемость, критерии набора…")
+            result = coverage_pass(client, document, run.requirements, model, run.uncovered_normative, observations, owners)
+            passes.append(result.record)
+            candidates.extend(result.candidates)
+            run.set_assessments = result.assessments
+            stop = stop or result.error
+        else:
+            passes.append(AnalysisPass(id="set_review", title="Полнота, прослеживаемость и критерии набора", method="llm",
+                                       status=PassStatus.SKIPPED,
+                                       reason=f"Не выполнялся: обращения к модели остановлены ({stop.code})."))
+            run.set_assessments = [CriterionAssessment(criterion=criterion, status=Status.UNCERTAIN, note=NOT_REVIEWED_NOTE)
+                                   for criterion in SET_IDS]
 
-    progress(f"Проверка доказательств: кандидатов {len(candidates)}…")
-    rejected = [finding for finding in candidates if not finding.published]
-    published, duplicates = deduplicate([finding for finding in candidates if finding.published])
+    # deterministic rules: every candidate goes through the same anchor verification
+    rule_findings = []
+    for candidate in rule_candidates:
+        finding = rule_finding(document, candidate, by_id, owners)
+        finding.found_by = "rules"
+        if candidate.mechanical and finding.anchored:
+            finding.semantic = SemanticCheck(verdict=SemanticVerdict.SUPPORTED, method="rule",
+                                             reasoning="Утверждение проверено программой без участия модели.")
+        rule_findings.append(finding)
+    passes.append(AnalysisPass(id="rules", title="Детерминированные правила (числа, деньги, HTTP, идентификаторы, разделы, статусы)",
+                               method="rules", status=PassStatus.DONE, unit_name="правил", units_total=RULE_COUNT,
+                               units_checked=RULE_COUNT, candidates=len(rule_candidates),
+                               notes=[f"Проверенных кодом соотношений (примеры расчётов): {len(relations)}."] if relations else []))
+
+    rejected = [finding for finding in [*candidates, *rule_findings] if not finding.anchored]
+    mechanical = [finding for finding in rule_findings if finding.anchored and finding.semantic is not None]
+    for number, finding in enumerate(mechanical, start=1):
+        finding.candidate_id = f"R{number:02d}"
+    to_check, duplicates = deduplicate([finding for finding in [*candidates, *rule_findings]
+                                        if finding.anchored and finding.semantic is None])
+    progress(f"Семантическая проверка кандидатов: {len(to_check)}…")
+    outcome = critique(client, document, run.requirements, to_check, mechanical, relations, stop_before=stop is not None)
+    critic_status = (PassStatus.NOT_APPLICABLE if not to_check else PassStatus.SKIPPED if stop is not None
+                     else PassStatus.FAILED if outcome.error is not None or outcome.failed_batches or (outcome.total and not outcome.calls)
+                     else PassStatus.DONE)
+    passes.append(AnalysisPass(
+        id="critic", title="Семантическая проверка кандидатов (критик + арифметика)", method="llm+rules",
+        status=critic_status, stage="critic", unit_name="кандидатов", units_total=outcome.total, units_checked=outcome.checked,
+        notes=outcome.problems, reason=(f"Остановлено: {outcome.error.code}" if outcome.error else
+                                        f"Не получен ответ критика по группам кандидатов: {outcome.failed_batches}."
+                                        if outcome.failed_batches else
+                                        "Кандидатов для проверки нет." if not to_check else None)))
+    stop = stop or outcome.error
+
+    published, refuted = [], []
+    for finding in [*to_check, *mechanical]:
+        verdict = finding.semantic.verdict
+        if verdict in (SemanticVerdict.SUPPORTED, SemanticVerdict.REQUIRES_CLARIFICATION, SemanticVerdict.NOT_CHECKED):
+            published.append(finding)
+            continue
+        finding.duplicate = verdict is SemanticVerdict.DUPLICATE
+        reason = finding.semantic.reasoning or ""
+        method = {"arithmetic": "арифметическая проверка", "llm_critic": "критик"}.get(finding.semantic.method, finding.semantic.method)
+        target = f" ({finding.semantic.duplicate_of})" if finding.semantic.duplicate_of else ""
+        finding.verification_notes.append(f"Семантическая проверка ({method}): {VERDICT_RU[verdict]}{target}. {reason}".strip())
+        refuted.append(finding)
+    for finding in published:
+        assign_severity(finding)
+    published, late_duplicates = deduplicate(published)
+    not_checked = [finding for finding in published if finding.semantic.verdict is SemanticVerdict.NOT_CHECKED]
+    if to_check and len(not_checked) / len(to_check) > MAX_NOT_CHECKED_SHARE:
+        incomplete.append(f"Семантическая проверка не выполнена для {len(not_checked)} из {len(to_check)} кандидатов.")
+
     run.findings = order_and_number(document, published)
-    run.rejected_findings = rejected + duplicates
+    run.rejected_findings = [*rejected, *duplicates, *refuted, *late_duplicates]
     for number, finding in enumerate(run.rejected_findings, start=1):
         finding.id = f"X-{number:03d}"
     settle_statuses(run.reviews, run.set_assessments, run.findings)
 
+    for record in passes:
+        if record.status in (PassStatus.FAILED, PassStatus.SKIPPED) and record.id != "critic":
+            incomplete.append(f"Этап «{record.title}» не выполнен: {record.reason or 'причина не указана'}")
+        elif record.id == "critic" and record.status in (PassStatus.FAILED, PassStatus.SKIPPED):
+            incomplete.append(f"Семантическая проверка не выполнена: {record.reason or 'причина не указана'}")
+    if stop is not None:
+        incomplete.append(f"Обращения к модели остановлены: {stop.message} Полученные ответы сохранены в трассировке; "
+                          "продолжить без повторных запросов можно с --trace-dir и --resume.")
+    run.passes = passes
     run.llm_calls = client.records
     passport.model_versions = client.model_versions
     passport.resumed_calls = client.resumed_calls
-    passport.incomplete_reasons = incomplete
+    passport.incomplete_reasons = list(dict.fromkeys(incomplete))
     passport.status = "INCOMPLETE" if incomplete else "COMPLETED"
+    passport.usage = usage_summary(client, budget, provider, settings)
     finished = datetime.now().astimezone()
     passport.finished_at = finished.isoformat(timespec="seconds")
     passport.duration_s = round(time.monotonic() - clock, 1)
     run.summary = summarise(run)
     run.readiness = decide(run)
-    progress(f"Готово: требований {run.summary.requirements_total}, подтверждённых нарушений {run.summary.findings_total}, "
+    progress(f"Готово: требований {run.summary.requirements_total}, подтверждённых дефектов {run.summary.findings_total}, "
+             f"вопросов {run.summary.questions_total}, рекомендаций {run.summary.recommendations_total}, "
              f"отклонено кандидатов {run.summary.candidates_rejected}.")
     return run

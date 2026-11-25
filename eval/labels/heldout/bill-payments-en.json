@@ -1,0 +1,125 @@
+{
+  "document": "heldout/bill-payments-en.md",
+  "clean": true,
+  "defects": [
+    {
+      "id": "D1",
+      "family": "missing",
+      "types": [
+        "omission",
+        "incomplete"
+      ],
+      "category": "question",
+      "severity_at_least": "minor",
+      "min_locations": 1,
+      "optional": true,
+      "locations": [
+        {
+          "quote": "A Payment in status COMPLETED shall not change status afterwards"
+        }
+      ],
+      "summary": "The set of Payment statuses is never defined; COMPLETED is used without a status model."
+    },
+    {
+      "id": "D2",
+      "family": "missing",
+      "types": [
+        "omission",
+        "incomplete",
+        "traceability_gap"
+      ],
+      "category": "question",
+      "severity_at_least": "minor",
+      "min_locations": 1,
+      "optional": true,
+      "locations": [
+        {
+          "quote": "a mistaken Payment is corrected by a new reversal operation linked to it"
+        }
+      ],
+      "summary": "The reversal operation has no API description or acceptance row of its own."
+    }
+  ],
+  "traps": [
+    {
+      "id": "T1",
+      "locations": [
+        {
+          "quote": "1.5 % equals 0.30 EUR, which is below the minimum, so the Fee is 0.50 EUR"
+        }
+      ],
+      "summary": "Fee example with the minimum fee applied.",
+      "why_not_a_defect": "Arithmetic agrees with section 4."
+    },
+    {
+      "id": "T2",
+      "locations": [
+        {
+          "quote": "The object form is intentional"
+        }
+      ],
+      "summary": "Request amount is a string, response amount is an object.",
+      "why_not_a_defect": "The difference is explained as intentional."
+    },
+    {
+      "id": "T3",
+      "locations": [
+        {
+          "quote": "This is deliberate so that the existence of other customers' Payments is not revealed"
+        }
+      ],
+      "summary": "404 for another customer's Payment.",
+      "why_not_a_defect": "Deliberate, with a stated reason."
+    },
+    {
+      "id": "T4",
+      "locations": [
+        {
+          "quote": "Fee: the charge defined in section 4"
+        }
+      ],
+      "summary": "Term Fee defined elsewhere.",
+      "why_not_a_defect": "Definition lives in another section on purpose."
+    },
+    {
+      "id": "T5",
+      "locations": [
+        {
+          "quote": "Tax and fine payments are excluded on purpose"
+        }
+      ],
+      "summary": "Scope exclusion.",
+      "why_not_a_defect": "Exclusion is stated as deliberate."
+    }
+  ],
+  "requirements": [
+    {
+      "quote": "BP-1.**",
+      "original_id": "BP-1"
+    },
+    {
+      "quote": "BP-2.**",
+      "original_id": "BP-2"
+    },
+    {
+      "quote": "BP-3.**",
+      "original_id": "BP-3"
+    },
+    {
+      "quote": "BP-4.**",
+      "original_id": "BP-4"
+    },
+    {
+      "quote": "BP-5.**",
+      "original_id": "BP-5"
+    },
+    {
+      "quote": "BP-6.**",
+      "original_id": "BP-6"
+    },
+    {
+      "quote": "BP-7.**",
+      "original_id": "BP-7"
+    }
+  ]
+}

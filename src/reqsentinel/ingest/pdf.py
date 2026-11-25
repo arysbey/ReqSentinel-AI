@@ -12,6 +12,7 @@ from collections import Counter
 
 from ..errors import CorruptedDocument, NoExtractableText, ProtectedDocument
 from ..models import Block, BlockKind, Section
+from ..textnorm import shorten
 from .markdown import _Builder
 
 _LIST_START = re.compile(r"^(?:[•●▪◦‣·*\-–—]|\(?\d{1,3}[.)]|[A-Za-zА-Яа-яЁё]{1,6}[-–]?\d{1,4}(?:\.\d+)*[.):])\s+\S")
@@ -143,18 +144,38 @@ def parse_pdf(data: bytes) -> tuple[list[Block], list[Section], int, list[str], 
     body_size = sizes.most_common(1)[0][0] if sizes else 0.0
     heading_sizes = sorted({size for size in sizes if body_size and size >= body_size * 1.12}, reverse=True)
 
-    builder = _Builder()
-    for page_number, lines in enumerate(pages, start=1):
-        paragraph: list[str] = []
-        start_line = 0
-        last_line = 0
-        kind = BlockKind.PARAGRAPH
-        marker: str | None = None
+    numbered, dropped = _drop_page_furniture(pages)
+    if dropped:
+        listed = "; ".join(f"«{shorten(text, 40)}»" for text in list(dict.fromkeys(dropped))[:5])
+        more = "" if len(set(dropped)) <= 5 else f" и ещё {len(set(dropped)) - 5}"
+        warnings.append("Колонтитулы и номера страниц, повторяющиеся на страницах, не включены в анализируемый текст "
+                        f"(например: {listed}{more}).")
 
-        for line_number, (text, size) in enumerate(lines, start=1):
+    builder = _Builder()
+    paragraph: list[str] = []
+    start_page = start_line = last_page = last_line = 0
+    kind = BlockKind.PARAGRAPH
+    marker: str | None = None
+    carried = 0
+
+    def flush() -> None:
+        _flush(builder, paragraph, kind, marker, start_page, start_line, last_line, last_page)
+
+    for page_number, lines in enumerate(numbered, start=1):
+        for position, (line_number, text, size) in enumerate(lines):
             is_heading = bool(heading_sizes) and size in heading_sizes and len(text) <= 160
+            if position == 0 and paragraph:
+                # A paragraph cut by the page break continues on the next page when it did not end a sentence and
+                # the next page starts with a lower-case continuation rather than a heading or a new list item.
+                continues = (not is_heading and not paragraph[-1].endswith(_SENTENCE_END) and not _LIST_START.match(text)
+                             and text[:1].islower())
+                if continues:
+                    carried += 1
+                else:
+                    flush()
+                    paragraph, kind, marker = [], BlockKind.PARAGRAPH, None
             if is_heading:
-                _flush(builder, paragraph, kind, marker, page_number, start_line, last_line)
+                flush()
                 paragraph, kind, marker = [], BlockKind.PARAGRAPH, None
                 level = min(heading_sizes.index(size) + 1, 6)
                 previous = builder.blocks[-1] if builder.blocks else None
@@ -170,21 +191,80 @@ def parse_pdf(data: bytes) -> tuple[list[Block], list[Section], int, list[str], 
                 continue
             starts_item = bool(_LIST_START.match(text))
             if paragraph and (starts_item or paragraph[-1].endswith(_SENTENCE_END)):
-                _flush(builder, paragraph, kind, marker, page_number, start_line, last_line)
+                flush()
                 paragraph, kind, marker = [], BlockKind.PARAGRAPH, None
             if not paragraph:
-                start_line = line_number
+                start_page, start_line = page_number, line_number
                 bullet = _BULLET.match(text)
                 if bullet:
                     kind, marker, text = BlockKind.LIST_ITEM, bullet.group(1), text[bullet.end():]
             paragraph.append(text)
-            last_line = line_number
-        _flush(builder, paragraph, kind, marker, page_number, start_line, last_line)
+            last_page, last_line = page_number, line_number
+    flush()
+    if carried:
+        warnings.append(f"Абзацев, разорванных границей страницы и склеенных при чтении: {carried}; их место указано "
+                        "как диапазон страниц.")
     return builder.blocks, builder.sections, page_count, warnings, complete
 
 
+_PAGE_NUMBER = re.compile(r"^(?:(?:стр\.?|страница|page|p\.)\s*)?[-–—]?\s*\d{1,4}\s*(?:(?:из|of|/)\s*\d{1,4})?\s*[-–—]?$",
+                          re.IGNORECASE)
+
+
+_OBLIGATION = re.compile(r"долж(?:ен|на|но|ны)\b|обязан\w*|не допускается|\bshall\b|\bmust\b|\brequired\b", re.IGNORECASE)
+MAX_FURNITURE_CHARS = 40  # a longer line is content, however often it repeats
+MIN_PAGES_FOR_REPETITION = 3  # two pages cannot show what "repeats": a repeated sentence may be content
+
+
+def _drop_page_furniture(pages: list[list[tuple[str, float]]]) -> tuple[list[list[tuple[int, str, float]]], list[str]]:
+    """Number the lines of each page (1-based, as printed) and drop running headers, footers and page numbers.
+
+    Returns (pages without furniture, the dropped lines). Only the first two and last two lines of a page are considered.
+    A line is furniture if it is a bare number equal to its own page number («3», «стр. 3 из 9»); or, in documents of at
+    least three pages with text, if it repeats verbatim at the top or bottom of at least half of those pages; or if it
+    repeats with only its digits changed AND contains the number of its own page («Положение о лимитах — стр. 3»).
+    A repetition-based line longer than 40 characters, or one that contains obligation wording, is content and is kept.
+    """
+    numbered = [[(index, text, size) for index, (text, size) in enumerate(lines, start=1)] for lines in pages]
+    with_text = [lines for lines in numbered if lines]
+    if len(with_text) < 2:
+        return numbered, []
+    threshold = max(2, (len(with_text) + 1) // 2)
+    repetition_allowed = len(with_text) >= MIN_PAGES_FOR_REPETITION
+
+    def edges(lines):
+        return {index for index in (0, 1, len(lines) - 2, len(lines) - 1) if 0 <= index < len(lines)}
+
+    def norm(text: str) -> str:
+        return " ".join(text.lower().split())
+
+    def shape(text: str) -> str:
+        return re.sub(r"\d+", "#", norm(text))
+
+    exact: Counter[str] = Counter()
+    shapes: Counter[str] = Counter()
+    for lines in with_text:
+        exact.update({norm(lines[index][1]) for index in edges(lines)})
+        shapes.update({shape(lines[index][1]) for index in edges(lines)})
+    cleaned = []
+    dropped: list[str] = []
+    for page_number, lines in enumerate(numbered, start=1):
+        drop = set()
+        for index in edges(lines):
+            text = lines[index][1].strip()
+            own_number = str(page_number) in re.findall(r"\d+", text)
+            repeated = ((repetition_allowed and exact[norm(text)] >= threshold) or (own_number and shapes[shape(text)] >= threshold))
+            content = len(text) > MAX_FURNITURE_CHARS or bool(_OBLIGATION.search(text))
+            if (own_number and _PAGE_NUMBER.match(text)) or (repeated and not content):
+                drop.add(index)
+                dropped.append(text)
+        cleaned.append([line for index, line in enumerate(lines) if index not in drop])
+    return cleaned, dropped
+
+
 def _flush(builder: _Builder, paragraph: list[str], kind: BlockKind, marker: str | None, page: int,
-           line_start: int, line_end: int) -> None:
+           line_start: int, line_end: int, page_end: int | None = None) -> None:
     if paragraph:
         builder.add(kind, " ".join(paragraph), page=page, line_start=line_start, line_end=line_end, marker=marker,
+                    page_end=page_end if page_end and page_end != page else None,
                     level=1 if kind is BlockKind.LIST_ITEM else None)

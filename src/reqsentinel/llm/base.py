@@ -11,11 +11,14 @@ from typing import Protocol, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
-from ..errors import BudgetExceeded, LLMOutputError
+from ..errors import LLMError, LLMOutputError
 from ..models import LLMCallRecord, RunMode
+from .budget import Budget
 from .schema import response_schema
 
 T = TypeVar("T", bound=BaseModel)
+
+__all__ = ["Budget", "Provider", "RawResponse", "StructuredClient", "load_resume", "request_hash", "usable_trace"]
 
 
 @dataclass
@@ -28,45 +31,22 @@ class RawResponse:
     output_tokens: int | None = None
     thinking_tokens: int | None = None
     total_tokens: int | None = None
-    attempts: int = 1
+    cached_tokens: int | None = None
+    attempts: int = 1  # attempts sent to the service for this answer, failed ones included
+    failed_attempts: int = 0
 
 
 class Provider(Protocol):
-    """One request → one raw text answer. Transport retries live inside the provider."""
+    """One request → one raw text answer. Transport retries live inside the provider.
+
+    A provider that sends requests must call `budget.reserve()` before EVERY attempt and `budget.record()` after it.
+    """
 
     name: str
     model: str
     mode: RunMode
 
-    def generate(self, *, stage: str, system: str, prompt: str, schema: dict) -> RawResponse: ...
-
-
-@dataclass
-class Budget:
-    max_requests: int
-    max_total_tokens: int
-    requests: int = 0
-    total_tokens: int = 0
-    tokens_known: bool = True
-
-    def check(self, stage: str) -> None:
-        if self.max_requests and self.requests >= self.max_requests:
-            raise BudgetExceeded(
-                f"Исчерпан бюджет запросов к модели ({self.max_requests}) на этапе «{stage}». Прогон остановлен.",
-                "Увеличьте REQSENTINEL_MAX_REQUESTS или сократите документ.",
-            )
-        if self.max_total_tokens and self.total_tokens >= self.max_total_tokens:
-            raise BudgetExceeded(
-                f"Исчерпан бюджет токенов ({self.max_total_tokens}) на этапе «{stage}». Прогон остановлен.",
-                "Увеличьте REQSENTINEL_MAX_TOTAL_TOKENS или сократите документ.",
-            )
-
-    def spend(self, response: RawResponse) -> None:
-        self.requests += response.attempts
-        if response.total_tokens is None:
-            self.tokens_known = False
-        else:
-            self.total_tokens += response.total_tokens
+    def generate(self, *, stage: str, system: str, prompt: str, schema: dict, budget: Budget) -> RawResponse: ...
 
 
 @dataclass
@@ -92,32 +72,47 @@ class StructuredClient:
         current_prompt = prompt
         last_error = ""
         for repair in range(self.max_repairs + 1):
-            started = self.clock()
             response = self._cached(system, current_prompt)
+            started = self.clock()
             if response is None:
-                self.budget.check(stage)
                 self._pace()
                 started = self.clock()
-                response = self.provider.generate(stage=stage, system=system, prompt=current_prompt, schema=schema)
+                before = self.budget.requests
+                try:
+                    response = self.provider.generate(stage=stage, system=system, prompt=current_prompt, schema=schema,
+                                                      budget=self.budget)
+                except LLMError as exc:
+                    self._last_call = self.clock()
+                    attempts = self.budget.requests - before
+                    self.records.append(LLMCallRecord(
+                        stage=stage, model=self.provider.model, source=self._source(), attempts=attempts,
+                        failed_attempts=attempts, duration_s=round(self.clock() - started, 2), repaired=repair > 0,
+                        failed=True, error=f"{exc.code}: {exc.message}"[:300],
+                    ))
+                    raise
                 self._last_call = self.clock()
-                self.budget.spend(response)
             duration = self.clock() - started
             used = response.model or self.provider.model
             if used not in self.model_versions:
                 self.model_versions.append(used)
             self.records.append(LLMCallRecord(
-                stage=stage, model=used, attempts=0 if response.from_cache else response.attempts, resumed=response.from_cache,
+                stage=stage, model=used, source="resumed" if response.from_cache else self._source(),
+                attempts=0 if response.from_cache else response.attempts,
+                failed_attempts=0 if response.from_cache else response.failed_attempts, resumed=response.from_cache,
                 duration_s=round(duration, 2), prompt_tokens=response.prompt_tokens, output_tokens=response.output_tokens,
-                thinking_tokens=response.thinking_tokens, total_tokens=response.total_tokens, repaired=repair > 0,
+                thinking_tokens=response.thinking_tokens, total_tokens=response.total_tokens,
+                cached_tokens=response.cached_tokens, repaired=repair > 0,
             ))
             try:
                 parsed = response_model.model_validate(_load_json(response.text))
             except (ValueError, ValidationError) as exc:
                 last_error = _describe(exc)
+                self.records[-1].error = f"schema: {last_error}"[:300]
                 self._trace(stage, system, current_prompt, response, error=last_error)
+                feedback = last_error.replace("<", "‹")  # the error text may quote model output: it cannot form a tag
                 current_prompt = (
                     f"{prompt}\n\n<validation_feedback>\nYour previous answer was rejected by the schema validator:\n"
-                    f"{last_error}\nReturn the complete corrected JSON object only.\n</validation_feedback>"
+                    f"{feedback}\nReturn the complete corrected JSON object only.\n</validation_feedback>"
                 )
                 continue
             self._trace(stage, system, current_prompt, response, error=None)
@@ -126,6 +121,9 @@ class StructuredClient:
             f"Модель {self.max_repairs + 1} раз(а) вернула ответ, не прошедший проверку схемы, на этапе «{stage}»: {last_error}",
             "Повторите запуск; если ошибка повторяется, выберите другую модель в GEMINI_MODEL.",
         )
+
+    def _source(self) -> str:
+        return {RunMode.LIVE: "live", RunMode.MOCK: "mock", RunMode.REPLAY: "replay"}[self.provider.mode]
 
     def _cached(self, system: str, prompt: str) -> RawResponse | None:
         """Answer recorded by an earlier, interrupted LIVE run for a byte-identical request (opt-in via --resume)."""
@@ -136,7 +134,8 @@ class StructuredClient:
                 self.resumed_calls += 1
                 return RawResponse(text=record["response_text"], model=model, model_version=record.get("model_version"),
                                    prompt_tokens=usage.get("prompt"), output_tokens=usage.get("output"),
-                                   thinking_tokens=usage.get("thinking"), total_tokens=usage.get("total"), from_cache=True)
+                                   thinking_tokens=usage.get("thinking"), total_tokens=usage.get("total"),
+                                   cached_tokens=usage.get("cached"), from_cache=True, attempts=0)
         return None
 
     def _pace(self) -> None:
@@ -158,8 +157,8 @@ class StructuredClient:
             "system": system, "prompt": prompt, "response_text": response.text,
             "response_sha256": hashlib.sha256(response.text.encode("utf-8")).hexdigest(), "validation_error": error,
             "usage": {"prompt": response.prompt_tokens, "output": response.output_tokens,
-                      "thinking": response.thinking_tokens, "total": response.total_tokens},
-            "attempts": response.attempts,
+                      "thinking": response.thinking_tokens, "total": response.total_tokens, "cached": response.cached_tokens},
+            "attempts": response.attempts, "failed_attempts": response.failed_attempts,
         }
         target = self.trace_dir / f"{self._sequence:02d}_{stage}.json"
         target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")

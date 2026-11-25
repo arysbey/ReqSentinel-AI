@@ -1,0 +1,207 @@
+{
+  "document": "dev/p2p-limits.md",
+  "clean": false,
+  "defects": [
+    {
+      "id": "D1",
+      "family": "conflict",
+      "types": [
+        "contradiction",
+        "inconsistency"
+      ],
+      "category": "defect",
+      "severity_at_least": "major",
+      "min_locations": 2,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "суточный лимит составляет 3 000 000 KZT"
+        },
+        {
+          "quote": "2 500 000 KZT"
+        },
+        {
+          "quote": "отправляет переводы на 2 900 000 KZT за сутки"
+        }
+      ],
+      "summary": "Суточный лимит для усиленной верификации: 3 000 000 KZT в ЛИМ-4 и 2 500 000 KZT в таблице раздела 3."
+    },
+    {
+      "id": "D2",
+      "family": "conflict",
+      "types": [
+        "contradiction",
+        "inconsistency"
+      ],
+      "category": "defect",
+      "severity_at_least": "major",
+      "min_locations": 2,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "определяются по дате и времени создания платёжного поручения клиентом"
+        },
+        {
+          "quote": "учитывается в суточном объёме за 1 февраля по дате зачисления"
+        }
+      ],
+      "summary": "Сутки определяются по дате создания поручения (ЛИМ-3), а критерий ПР-2 относит перевод к суткам по дате зачисления."
+    },
+    {
+      "id": "D3",
+      "family": "vague",
+      "types": [
+        "ambiguity",
+        "unverifiable"
+      ],
+      "category": "defect",
+      "severity_at_least": "minor",
+      "min_locations": 1,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "обрабатывать превышение лимита быстро и понятно для пользователя"
+        }
+      ],
+      "summary": "ЛИМ-5 использует непроверяемые слова «быстро и понятно» без измеримых критериев."
+    },
+    {
+      "id": "D4",
+      "family": "missing",
+      "types": [
+        "omission",
+        "traceability_gap",
+        "incomplete"
+      ],
+      "category": "defect",
+      "severity_at_least": "minor",
+      "min_locations": 1,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "Сообщение об отказе должно содержать причину отказа и оставшийся доступный лимит"
+        },
+        {
+          "quote": "Каждое требование раздела 2 должно иметь хотя бы один критерий приёмки в разделе 5"
+        }
+      ],
+      "summary": "Для ЛИМ-7 нет критерия приёмки, хотя раздел 1 требует критерий для каждого требования."
+    },
+    {
+      "id": "D5",
+      "family": "conflict",
+      "types": [
+        "contradiction",
+        "inconsistency"
+      ],
+      "category": "defect",
+      "severity_at_least": "major",
+      "min_locations": 2,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "ограничено 50 операциями"
+        },
+        {
+          "quote": "Максимум переводов в сутки"
+        },
+        {
+          "quote": "Клиент отправляет 51-й перевод за сутки"
+        }
+      ],
+      "summary": "Число переводов в сутки: 50 в ЛИМ-8 и 30 в таблице раздела 3."
+    },
+    {
+      "id": "D6",
+      "family": "missing",
+      "types": [
+        "omission",
+        "traceability_gap",
+        "incomplete"
+      ],
+      "category": "defect",
+      "severity_at_least": "minor",
+      "min_locations": 1,
+      "optional": true,
+      "locations": [
+        {
+          "quote": "обрабатывать превышение лимита быстро и понятно для пользователя"
+        },
+        {
+          "quote": "Каждое требование раздела 2 должно иметь хотя бы один критерий приёмки в разделе 5"
+        }
+      ],
+      "summary": "Для ЛИМ-5 нет критерия приёмки, хотя раздел 1 требует критерий для каждого требования (необязательная метка: тот же дефект уже записан как расплывчатая формулировка D3)."
+    }
+  ],
+  "traps": [
+    {
+      "id": "T1",
+      "locations": [
+        {
+          "quote": "Комиссия: 200 000 × 0,5 % = 1 000 KZT"
+        }
+      ],
+      "summary": "Пример комиссии арифметически согласован с тарифом 0,5 % и минимумом 100 KZT.",
+      "why_not_a_defect": "200 000 × 0,5 % = 1 000 KZT, что выше минимума."
+    },
+    {
+      "id": "T2",
+      "locations": [
+        {
+          "quote": "рассчитывается по тарифу из раздела 4"
+        }
+      ],
+      "summary": "Тариф определён в разделе 4, а не рядом с ЛИМ-6.",
+      "why_not_a_defect": "Информация определена в другом разделе, на который есть явная ссылка."
+    },
+    {
+      "id": "T3",
+      "locations": [
+        {
+          "quote": "Это исключение сделано намеренно: средства не покидают клиента"
+        }
+      ],
+      "summary": "Переводы между своими счетами намеренно исключены из лимитов.",
+      "why_not_a_defect": "Исключение названо исключением и обосновано."
+    }
+  ],
+  "requirements": [
+    {
+      "quote": "ЛИМ-1.**",
+      "original_id": "ЛИМ-1"
+    },
+    {
+      "quote": "ЛИМ-2.**",
+      "original_id": "ЛИМ-2"
+    },
+    {
+      "quote": "ЛИМ-3.**",
+      "original_id": "ЛИМ-3"
+    },
+    {
+      "quote": "ЛИМ-4.**",
+      "original_id": "ЛИМ-4"
+    },
+    {
+      "quote": "ЛИМ-5.**",
+      "original_id": "ЛИМ-5"
+    },
+    {
+      "quote": "ЛИМ-6.**",
+      "original_id": "ЛИМ-6"
+    },
+    {
+      "quote": "ЛИМ-7.**",
+      "original_id": "ЛИМ-7"
+    },
+    {
+      "quote": "ЛИМ-8.**",
+      "original_id": "ЛИМ-8"
+    },
+    {
+      "quote": "ЛИМ-9.**",
+      "original_id": "ЛИМ-9"
+    }
+  ]
+}

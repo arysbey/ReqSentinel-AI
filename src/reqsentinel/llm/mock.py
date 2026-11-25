@@ -8,6 +8,7 @@ from pathlib import Path
 from ..errors import LLMError
 from ..models import RunMode
 from .base import RawResponse, request_hash, usable_trace
+from .budget import AttemptLog, Budget
 
 Handler = Callable[[str, str, str], "str | dict"]
 
@@ -23,10 +24,20 @@ class MockProvider:
         self._handler = handler
         self.calls: list[tuple[str, str, str]] = []
 
-    def generate(self, *, stage: str, system: str, prompt: str, schema: dict) -> RawResponse:
+    def generate(self, *, stage: str, system: str, prompt: str, schema: dict, budget: Budget | None = None) -> RawResponse:
+        """Accounts one attempt per call exactly like a live provider, so budget logic is testable offline."""
+        if budget is not None:
+            budget.reserve(stage)
         self.calls.append((stage, system, prompt))
-        answer = self._handler(stage, system, prompt)
+        try:
+            answer = self._handler(stage, system, prompt)
+        except LLMError as exc:
+            if budget is not None:
+                budget.record(AttemptLog(stage, self.model, f"error:{exc.code}", 0.0))
+            raise
         text = answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)
+        if budget is not None:
+            budget.record(AttemptLog(stage, self.model, "ok", 0.0, 0, 0, None, 0))
         return RawResponse(text=text, model_version=self.model, prompt_tokens=0, output_tokens=0, total_tokens=0)
 
 
@@ -61,7 +72,8 @@ class ReplayProvider:
             )
         self.name = f"replay записи живого прогона ({trace_dir.name})"
 
-    def generate(self, *, stage: str, system: str, prompt: str, schema: dict) -> RawResponse:
+    def generate(self, *, stage: str, system: str, prompt: str, schema: dict, budget: Budget | None = None) -> RawResponse:
+        """No request is sent, so no attempt is charged; replayed usage is reported separately."""
         record = self._answers.get(request_hash(self.model, system, prompt))
         if record is None:
             raise LLMError(
@@ -72,4 +84,5 @@ class ReplayProvider:
         usage = record.get("usage") or {}
         return RawResponse(text=record["response_text"], model_version=record.get("model_version"),
                            prompt_tokens=usage.get("prompt"), output_tokens=usage.get("output"),
-                           thinking_tokens=usage.get("thinking"), total_tokens=usage.get("total"))
+                           thinking_tokens=usage.get("thinking"), total_tokens=usage.get("total"),
+                           cached_tokens=usage.get("cached"), attempts=0)

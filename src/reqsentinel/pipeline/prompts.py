@@ -34,13 +34,21 @@ Judgement rules:
 Language: write every free-text field (statement, title, explanation, impact, suggestion, question, options, acceptance_scenario, note, inspected_scope) in Russian. Keep identifiers and quotes exactly as in the document."""
 
 
-_CLOSING_TAG = re.compile(r"</\s*(document|requirements?)\b", re.IGNORECASE)
+# Every wrapper element the prompts (and the structured client's repair feedback) put around untrusted text.
+WRAPPER_TAGS = ("candidates?", "established", "acceptance_criteria", "pairs_to_examine", "facts_checked_by_code",
+                "observations_by_code", "document", "requirements?", "validation_feedback")
+_WRAPPER_TAG = re.compile(r"<(\s*/?)\s*(" + "|".join(WRAPPER_TAGS) + r")\b", re.IGNORECASE)
 
 
 def _inert(text: str) -> str:
-    """Document text must not be able to close the data element or start a line that looks like a new block."""
-    text = _CLOSING_TAG.sub(lambda match: "<\\/" + match.group(1), text)
+    """Untrusted text must not be able to open or close a wrapper element or start a line that looks like a new block."""
+    text = _WRAPPER_TAG.sub(lambda match: "<\\" + match.group(1).strip() + match.group(2), text)
     return text.replace("\n", "\n    ")  # continuation lines are indented: only real blocks start with [B###]
+
+
+def inert_line(text: str) -> str:
+    """Single-line variant for identifiers and labels: whitespace (newlines included) collapses to one space."""
+    return _inert(" ".join(text.split()))
 
 
 def _render_block(block: Block) -> str:
@@ -98,6 +106,7 @@ Rules:
 6. Every block that is NOT part of any requirement and is not a heading goes to `other_blocks` with a role: context (explanations, diagrams or flows described in prose, architecture overview), example (sample payloads, sample commands), template_placeholder (empty or unfilled template fields, unchecked checklists, placeholder text), metadata (document attributes such as names, owners, links, authorship). Headings need not be listed.
 7. Descriptions of interfaces (methods, parameters, response fields, status codes, processing steps, special rules) are requirements. Flows and diagrams written as prose are requirements when they state behaviour not stated elsewhere, otherwise context.
 8. Return requirements in document order. Do not evaluate quality at this step.
+9. When one block without its own identifier (for example a paragraph) states several independent obligations, return one requirement per obligation and set `fragment` to the exact sentence or clause copied from that block. Leave `fragment` null when the requirement is the whole block(s). Never split an item that has its own identifier or bullet.
 
 {render_document(document)}"""
 
@@ -135,8 +144,83 @@ Rules:
 {render_document(document, context_blocks)}"""
 
 
-def set_review_prompt(document: Document, catalog: list[Requirement]) -> str:
-    return f"""Task: review the specification AS A WHOLE SET. Individual wording defects are handled in another step; here look for problems that are visible only when several places are compared, and for what is missing from the set.
+def _hints(title: str, lines: list[str]) -> str:
+    if not lines:
+        return ""
+    body = "\n".join(_inert(line) for line in lines)
+    return f"<{title}>\n{body}\n</{title}>\n\n"
+
+
+_SET_FINDING_RULES = """Finding rules:
+- Each finding names the set criterion, the `type`, the affected requirement ids from the catalogue and the evidence.
+- contradiction/inconsistency: at least two evidence items, one from each conflicting place. omission: evidence of the place that makes the missing information necessary, plus `inspected_scope`.
+- Statements that are compatible (an explicitly stated exception, a special case, arithmetic that agrees, information given in another section) are NOT defects — report nothing for them.
+- When the document does not say how two rules interact and only the owner can decide, report type ambiguity or omission with an owner_question instead of a contradiction.
+- Report each distinct problem once. `impact`, `suggestion` and `owner_question` as described: concrete consequence, a proposal, the decision the owner must take with options and an acceptance scenario."""
+
+
+def acceptance_prompt(document: Document, catalog: list[Requirement], hints: list[str], facts: list[str]) -> str:
+    return f"""Task: check every acceptance criterion against the rules of the specification. Only acceptance criteria are examined here; other comparisons are made in other steps.
+
+Method, for EACH acceptance criterion listed in <acceptance_criteria>:
+1. Identify the rule(s) that determine its expected result. The related requirements listed are a starting point; look at the whole document.
+2. Re-derive the expected result yourself from the rules as written: apply them step by step to the initial conditions and the action — amounts and units, which events count and which are excluded, the date and time zone that decide the period, thresholds and limits, frequency limits, status changes.
+3. Compare your result with the expected result written in the criterion: follows = yes if they agree, no if the written result contradicts the rules, unclear if the rules do not determine the result.
+4. Write the derivation in `reasoning` (Russian, short).
+
+Report a finding for every `no` (criterion set_validatable or set_consistent; type contradiction or inconsistency; evidence from the acceptance criterion AND from the rule it contradicts) and for every `unclear` that matters for testing (type ambiguity or omission with owner_question). Return one check per acceptance criterion.
+
+{_SET_FINDING_RULES}
+
+{_hints("acceptance_criteria", hints)}{_hints("facts_checked_by_code", facts)}{render_catalog(catalog)}
+
+{render_document(document)}"""
+
+
+def logic_prompt(document: Document, catalog: list[Requirement], pairs: list[str], facts: list[str]) -> str:
+    return f"""Task: find logical conflicts BETWEEN requirements, and inconsistencies of numbers, units, time semantics, states and terminology across the document. Acceptance criteria are checked in another step; interface contracts in another.
+
+Method:
+1. Examine the pairs in <pairs_to_examine> first. For each pair build a concrete scenario in which both requirements apply at the same time (same customer or object, same period, same event) and check whether both can be satisfied together. relation = consistent, conflict, unclear (both can apply but the document does not say how they interact) or unrelated. Put the scenario in `reasoning`.
+2. Then look beyond the listed pairs: rules that act on the same event, counter, limit, status, message or period.
+3. numbers_units: the same quantity has the same unit, range, inclusivity and precision everywhere; amounts that are compared or added are in comparable units.
+4. time: which event's timestamp decides a period, the time zone, period boundaries, deadlines and what they are measured from.
+5. states: allowed and forbidden transitions, final states.
+6. terminology: one term for one concept.
+Record in `dimensions` whether you checked each of: rules, numbers_units, time, states, terminology.
+
+{_SET_FINDING_RULES}
+
+{_hints("pairs_to_examine", pairs)}{_hints("facts_checked_by_code", facts)}{render_catalog(catalog)}
+
+{render_document(document)}"""
+
+
+def interface_prompt(document: Document, catalog: list[Requirement], facts: list[str]) -> str:
+    return f"""Task: review the interface (API) descriptions as a contract, and against the rest of the document.
+
+Check each aspect and record it in `aspects` (status ok, problem or not_applicable, with a short Russian note):
+- method_semantics: the declared method matches what the operation does (reading versus creating or changing data); description, URL and method agree with each other.
+- parameters: each parameter has a type, size or range, a mandatory flag and a meaning; constraints agree with the business rules elsewhere; request examples (URLs, commands, payloads) match the parameter list.
+- response_fields: types and meanings agree between the response description, the examples and the request.
+- status_codes: each code has a trigger; one situation maps to one code; headings and labels agree with the text and examples under them; success and failure can be told apart.
+- errors: rejected input, missing authorisation and missing resources are specified.
+- examples: every example agrees with the contract it illustrates.
+- integration_fit: requirements elsewhere that rely on this interface (reading, saving, changing or deleting data, repeated delivery) can be fulfilled with the operations that are documented. An operation the rest of the document needs but the interface does not offer is an omission.
+
+Judgement:
+- A deliberate design choice made for a stated or evident reason (for example a status code chosen for security reasons) is not a defect. If the document declares something and also contradicts it, report the inconsistency; if the intent is merely unclear, report a question (owner_question) rather than a defect.
+- Refer to HTTP semantics (RFC 9110) only where the document's own text conflicts with it, and present it as an interoperability convention, not as a legal or regulatory violation.
+
+{_SET_FINDING_RULES}
+
+{_hints("facts_checked_by_code", facts)}{render_catalog(catalog)}
+
+{render_document(document)}"""
+
+
+def set_review_prompt(document: Document, catalog: list[Requirement], hints: list[str] | None = None) -> str:
+    return f"""Task: review the specification AS A WHOLE SET. Individual wording defects are handled in another step; here look for problems that are visible only when several places are compared, and above all for what is missing from the set. Acceptance criteria versus rules, conflicts between rules and interface contracts are examined in dedicated steps; report such a problem here only if you are certain it would otherwise be missed.
 
 Method — work through these comparisons systematically:
 1. Business rules against each other: can two rules demand different behaviour in the same situation?
@@ -160,7 +244,67 @@ Rules:
 3. contradiction/inconsistency: at least two evidence items, one from each conflicting place. omission: evidence of the place that makes the missing information necessary, plus `inspected_scope`.
 4. Report each distinct problem once. Do not list the same conflict under several criteria.
 5. `impact`, `suggestion` and `owner_question` as described: concrete consequence, a proposal, and the decision the owner must take with options and an acceptance scenario.
+6. Before reporting something as missing, search the whole document: information given in another section is not missing.
+
+{_hints("observations_by_code", hints or [])}{render_catalog(catalog)}
+
+{render_document(document)}"""
+
+
+CRITIC_SYSTEM = SYSTEM + """
+
+Role in this step: you are an INDEPENDENT CRITIC. Another reviewer proposed candidate defects. Try to refute each one with the document and keep only what the document itself proves. You may disagree with the other reviewer at any point."""
+
+
+def critic_prompt(document: Document, catalog: list[Requirement], candidates: list[str]) -> str:
+    return f"""Task: give a verdict on every candidate in <candidates>.
+
+For each candidate:
+1. Read the cited places in full together with their section.
+2. Search the whole document for text that resolves, explains or refutes the claim: definitions or values given in other sections, explicitly stated exceptions, explained design decisions, worked examples. `possibly_related` places and facts checked by code are hints only.
+3. verdict:
+   - SUPPORTED — read in the context of the whole document, the cited text proves the claim.
+   - CONTRADICTED_BY_SOURCE — the document contains text that refutes the claim (the "missing" information is given elsewhere, the "conflicting" statements are compatible, the arithmetic agrees, the behaviour is defined). Copy that text exactly into `counter_evidence`.
+   - INSUFFICIENT_EVIDENCE — the cited text does not prove the claim and nothing settles it.
+   - REQUIRES_CLARIFICATION — a genuine gap or ambiguity that only the document owner can settle; fill `owner_question`.
+   - DUPLICATE — the same problem as another candidate; give its id in `duplicate_of`.
+4. category: defect (the document is wrong, contradictory, untestable, or lacks something it needs), question (an owner decision is needed), recommendation (an optional improvement or a convention; nothing in the document is wrong).
+5. impact — answer each flag literally:
+   - conflicting_obligations: two places of the document demand incompatible behaviour in the same situation;
+   - blocks_implementation: a developer cannot implement the affected behaviour correctly without a decision;
+   - blocks_testing: an acceptance test cannot be written, or passes or fails depending on which text is followed;
+   - customer_or_money_impact: a realistic scenario leads to wrong amounts, wrong or missing customer notifications or decisions, or a security or compliance exposure;
+   - local_wording_only: the meaning is recoverable from the context; only the wording is unclear.
+6. `reasoning`: 1–3 Russian sentences with the decisive point.
+
+Rules: two genuine quotations are not a contradiction if their meanings are compatible. A preference for another design is a recommendation, not a defect. Be strict but fair: a real defect is SUPPORTED even if it is small. The program computes severity from the impact flags; do not argue about severity. Return exactly one verdict per candidate id.
+
+<candidates>
+{chr(10).join(candidates)}
+</candidates>
 
 {render_catalog(catalog)}
+
+{render_document(document)}"""
+
+
+def baseline_prompt(document: Document) -> str:
+    """Single-pass baseline: same document, same criteria and evidence rules, one request."""
+    return f"""Task: review the whole specification in ONE pass. Identify its requirements yourself, review each requirement against the individual criteria and the whole set against the set criteria, and report every defect you find.
+
+Criteria for an individual requirement:
+{_criteria(INDIVIDUAL)}
+
+Criteria for the set:
+{_criteria(SET)}
+
+Domain lenses to keep in mind where relevant (reminders of what to look at, not defects to find):
+{_lenses()}
+
+Rules:
+1. Each finding: scope (requirement or set), criterion, type, severity, title, explanation, requirement_text (short Russian summary of the requirement concerned, empty for set-level findings), evidence, impact, suggestion, confidence.
+2. contradiction/inconsistency: at least two evidence items, one from each conflicting place. omission: name in the explanation where you looked for the missing information.
+3. Compare business rules with each other, acceptance criteria with the rules, interface descriptions with the rest of the document, examples with the contracts they illustrate, and look for missing scenarios.
+4. Report each distinct problem once. `requirements_found` is the number of requirements you identified.
 
 {render_document(document)}"""

@@ -1,0 +1,175 @@
+{
+  "document": "heldout/deposit-interest.md",
+  "clean": false,
+  "defects": [
+    {
+      "id": "D1",
+      "family": "conflict",
+      "types": [
+        "contradiction",
+        "inconsistency"
+      ],
+      "category": "defect",
+      "severity_at_least": "major",
+      "min_locations": 2,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "Начисление процентов начинается с даты открытия депозита"
+        },
+        {
+          "quote": "Первый день начисления 12 июня, по дате зачисления"
+        }
+      ],
+      "summary": "ДП-2 начинает начисление с даты открытия (подписания договора), а ПР-2 — с даты зачисления взноса."
+    },
+    {
+      "id": "D2",
+      "family": "conflict",
+      "types": [
+        "contradiction",
+        "inconsistency"
+      ],
+      "category": "defect",
+      "severity_at_least": "major",
+      "min_locations": 2,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "от 8 % до 10 % в зависимости от срока"
+        },
+        {
+          "quote": "3 месяца | 7,5 %"
+        }
+      ],
+      "summary": "Диапазон ставок 8–10 % в ДП-3 не совпадает с таблицей, где для 3 месяцев указано 7,5 %."
+    },
+    {
+      "id": "D3",
+      "family": "missing",
+      "types": [
+        "incomplete",
+        "omission"
+      ],
+      "category": "defect",
+      "severity_at_least": "major",
+      "min_locations": 1,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "проценты пересчитываются по ставке для досрочного расторжения"
+        }
+      ],
+      "summary": "ДП-5 ссылается на ставку для досрочного расторжения, которая нигде не задана."
+    },
+    {
+      "id": "D4",
+      "family": "vague",
+      "types": [
+        "ambiguity",
+        "unverifiable"
+      ],
+      "category": "defect",
+      "severity_at_least": "minor",
+      "min_locations": 1,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "незамедлительно перечислить сумму вклада и проценты"
+        }
+      ],
+      "summary": "«Незамедлительно» не имеет измеримого срока."
+    },
+    {
+      "id": "D5",
+      "family": "missing",
+      "types": [
+        "omission",
+        "traceability_gap"
+      ],
+      "category": "question",
+      "severity_at_least": "minor",
+      "min_locations": 1,
+      "optional": true,
+      "locations": [
+        {
+          "quote": "Накопленные проценты капитализируются в конце каждого месяца"
+        }
+      ],
+      "summary": "Для капитализации нет критерия приёмки и примера расчёта."
+    }
+  ],
+  "traps": [
+    {
+      "id": "T1",
+      "locations": [
+        {
+          "quote": "1 000 000 × 12 % × 30 / 365 = 9 863,01 KZT"
+        }
+      ],
+      "summary": "Пример расчёта процентов за 30 дней.",
+      "why_not_a_defect": "Арифметика верна: 1 000 000 × 0,12 × 30 / 365 = 9 863,01."
+    },
+    {
+      "id": "T2",
+      "locations": [
+        {
+          "quote": "Остаток на конец дня: сумма на депозитном счёте"
+        },
+        {
+          "quote": "депозит «Стандарт» такой ставки не имеет"
+        }
+      ],
+      "summary": "Ставка 12 % в примере и критерии ПР-1 вне диапазона продукта; термин определён в разделе 1.",
+      "why_not_a_defect": "Ставка в примере названа иллюстративной; термин определён в глоссарии."
+    },
+    {
+      "id": "T3",
+      "locations": [
+        {
+          "quote": "это исключение принято намеренно, расчёт описан отдельной спецификацией"
+        }
+      ],
+      "summary": "Расчёт налога исключён из документа.",
+      "why_not_a_defect": "Исключение заявлено как намеренное."
+    }
+  ],
+  "requirements": [
+    {
+      "quote": "ДП-1.**",
+      "original_id": "ДП-1"
+    },
+    {
+      "quote": "ДП-2.**",
+      "original_id": "ДП-2"
+    },
+    {
+      "quote": "ДП-3.**",
+      "original_id": "ДП-3"
+    },
+    {
+      "quote": "ДП-4.**",
+      "original_id": "ДП-4"
+    },
+    {
+      "quote": "ДП-5.**",
+      "original_id": "ДП-5"
+    },
+    {
+      "quote": "ДП-6.**",
+      "original_id": "ДП-6"
+    },
+    {
+      "quote": "ДП-7.**",
+      "original_id": "ДП-7"
+    },
+    {
+      "quote": "ДП-8.**",
+      "original_id": "ДП-8"
+    },
+    {
+      "quote": "ДП-9.**",
+      "original_id": "ДП-9"
+    }
+  ]
+}

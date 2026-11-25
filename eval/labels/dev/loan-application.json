@@ -1,0 +1,202 @@
+{
+  "document": "dev/loan-application.md",
+  "clean": false,
+  "defects": [
+    {
+      "id": "D1",
+      "family": "conflict",
+      "types": [
+        "contradiction",
+        "inconsistency"
+      ],
+      "category": "defect",
+      "severity_at_least": "major",
+      "min_locations": 2,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "Статус «Отклонена» является конечным: после отклонения заявка не изменяется и не возобновляется"
+        },
+        {
+          "quote": "после чего она возвращается в статус «На рассмотрении»"
+        },
+        {
+          "quote": "Клиент пытается открыть отклонённую заявку для правки"
+        },
+        {
+          "quote": "Клиент исправил данные в отклонённой заявке"
+        }
+      ],
+      "summary": "КР-5 объявляет статус «Отклонена» конечным, а КР-6 возвращает отклонённую заявку в рассмотрение."
+    },
+    {
+      "id": "D2",
+      "family": "missing",
+      "types": [
+        "incomplete",
+        "omission",
+        "unverifiable"
+      ],
+      "category": "defect",
+      "severity_at_least": "major",
+      "min_locations": 1,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "Размер штрафа за просрочку платежа: будет определён позднее"
+        }
+      ],
+      "summary": "Требование КР-8 не завершено: размер штрафа не определён."
+    },
+    {
+      "id": "D3",
+      "family": "structure",
+      "types": [
+        "not_singular"
+      ],
+      "category": "defect",
+      "severity_at_least": "minor",
+      "min_locations": 1,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "проверять полноту анкеты, запрашивать данные в кредитном бюро, рассчитывать скоринговый балл"
+        }
+      ],
+      "summary": "КР-3 объединяет несколько независимых действий в одном требовании."
+    },
+    {
+      "id": "D4",
+      "family": "vague",
+      "types": [
+        "ambiguity",
+        "incomplete",
+        "unverifiable"
+      ],
+      "category": "defect",
+      "severity_at_least": "minor",
+      "min_locations": 1,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "текущей долговой нагрузке и другим факторам"
+        }
+      ],
+      "summary": "Перечень факторов скоринга открыт («и другим факторам»), расчёт нельзя проверить."
+    },
+    {
+      "id": "D5",
+      "family": "missing",
+      "types": [
+        "omission",
+        "traceability_gap",
+        "incomplete"
+      ],
+      "category": "defect",
+      "severity_at_least": "minor",
+      "min_locations": 1,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "через push-уведомление и в разделе «Мои заявки»"
+        },
+        {
+          "quote": "каждое требование КР-n должно иметь строку в таблице критериев приёмки раздела 6"
+        }
+      ],
+      "summary": "Для КР-7 нет строки в таблице критериев приёмки, хотя раздел 1 требует её для каждого требования."
+    },
+    {
+      "id": "D6",
+      "family": "missing",
+      "types": [
+        "omission",
+        "traceability_gap",
+        "incomplete"
+      ],
+      "category": "defect",
+      "severity_at_least": "minor",
+      "min_locations": 1,
+      "optional": true,
+      "locations": [
+        {
+          "quote": "Размер штрафа за просрочку платежа: будет определён позднее"
+        },
+        {
+          "quote": "каждое требование КР-n должно иметь строку в таблице критериев приёмки раздела 6"
+        }
+      ],
+      "summary": "Для КР-8 нет строки в таблице критериев приёмки (необязательная метка: требование и так не завершено, D2)."
+    }
+  ],
+  "traps": [
+    {
+      "id": "T1",
+      "locations": [
+        {
+          "quote": "600 000 × 12 % / 12 = 6 000 KZT"
+        }
+      ],
+      "summary": "Пример процентов за первый месяц согласуется с КР-9.",
+      "why_not_a_defect": "Арифметика верна и совпадает с правилом."
+    },
+    {
+      "id": "T2",
+      "locations": [
+        {
+          "quote": "ограничиваются значениями из таблицы 1 раздела 5"
+        }
+      ],
+      "summary": "Границы суммы и срока заданы в таблице раздела 5.",
+      "why_not_a_defect": "Информация вынесена в справочный раздел со ссылкой."
+    },
+    {
+      "id": "T3",
+      "locations": [
+        {
+          "quote": "для них действуют отдельные спецификации, это исключение принято намеренно"
+        }
+      ],
+      "summary": "Кредитные карты и ипотека намеренно исключены из области применения.",
+      "why_not_a_defect": "Исключение заявлено и обосновано."
+    }
+  ],
+  "requirements": [
+    {
+      "quote": "КР-1.**",
+      "original_id": "КР-1"
+    },
+    {
+      "quote": "КР-2.**",
+      "original_id": "КР-2"
+    },
+    {
+      "quote": "КР-3.**",
+      "original_id": "КР-3"
+    },
+    {
+      "quote": "КР-4.**",
+      "original_id": "КР-4"
+    },
+    {
+      "quote": "КР-5.**",
+      "original_id": "КР-5"
+    },
+    {
+      "quote": "КР-6.**",
+      "original_id": "КР-6"
+    },
+    {
+      "quote": "КР-7.**",
+      "original_id": "КР-7"
+    },
+    {
+      "quote": "КР-8.**",
+      "original_id": "КР-8"
+    },
+    {
+      "quote": "КР-9.**",
+      "original_id": "КР-9"
+    }
+  ]
+}

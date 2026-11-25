@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -21,9 +22,16 @@ PYTHON = ROOT / ".venv" / ("Scripts/python.exe" if sys.platform == "win32" else 
 OFFICIAL = "inputs/official/docs/requirements.md"
 
 
+def clean_env() -> dict[str, str]:
+    """The checks never see the developer's model credentials or settings, and never read `.env`."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("GEMINI_", "REQSENTINEL_", "GOOGLE_"))}
+    env["REQSENTINEL_NO_DOTENV"] = "1"
+    return env
+
+
 def step(title: str, command: list[str]) -> bool:
     print(f"\n=== {title}\n$ {' '.join(command)}", flush=True)
-    result = subprocess.run(command, cwd=ROOT)
+    result = subprocess.run(command, cwd=ROOT, env=clean_env())
     print(f"--> {'OK' if result.returncode == 0 else f'FAILED (exit {result.returncode})'}", flush=True)
     return result.returncode == 0
 
@@ -57,6 +65,9 @@ def release_checks(result_file: Path) -> list[str]:
         problems.append("summary counts do not match the findings")
     if not run.get("requirements"):
         problems.append("the result contains no requirements")
+    not_done = [record.get("id") for record in run.get("passes", []) if record.get("status") in ("failed", "skipped")]
+    if not_done:
+        problems.append(f"analysis passes not completed: {', '.join(not_done)}")
     return problems
 
 
@@ -68,7 +79,7 @@ def main() -> int:
         print("Project environment not found. Run `uv sync` first.", file=sys.stderr)
         return 1
     results = [
-        step("lint", [str(PYTHON), "-m", "ruff", "check", "src", "tests", "tools", ".claude/hooks", ".claude/launch.py"]),
+        step("lint", [str(PYTHON), "-m", "ruff", "check", "src", "tests", "tools", "eval", ".claude/hooks", ".claude/launch.py"]),
         step("tests (no model requests)", [str(PYTHON), "-m", "pytest", "-q"]),
     ]
     if shutil.which("uv"):

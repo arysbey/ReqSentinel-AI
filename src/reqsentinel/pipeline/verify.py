@@ -11,12 +11,15 @@ Candidates that fail are kept in the audit list with the reason and are not publ
 """
 from __future__ import annotations
 
+import re
+
 from ..models import (
     Block,
     Document,
     Evidence,
     Finding,
     FindingType,
+    Origin,
     OwnerQuestion,
     Requirement,
     Scope,
@@ -94,17 +97,36 @@ def _distinct_places(finding: Finding) -> int:
     return len(seen)
 
 
+BlockOwners = dict[str, list[tuple[str, str]]]  # block id -> [(requirement id, normalised quote of its span)]
+
+
+def block_owners(requirements: list[Requirement]) -> BlockOwners:
+    owners: BlockOwners = {}
+    for requirement in requirements:
+        for span in requirement.spans:
+            owners.setdefault(span.block_id, []).append((requirement.id, normalize(span.quote)))
+    return owners
+
+
+def owners_of(owners: BlockOwners, span: SourceSpan) -> list[str]:
+    """Requirements whose own text contains (or is contained in) the cited span; all owners of the block otherwise."""
+    entries = owners.get(span.block_id, [])
+    quote = normalize(span.quote)
+    precise = [req_id for req_id, text in entries if quote in text or text in quote]
+    return precise or [req_id for req_id, _ in entries]
+
+
 def _finalise(document: Document, finding: Finding, requirements: dict[str, Requirement],
-              block_owner: dict[str, str]) -> Finding:
+              block_owner: BlockOwners) -> Finding:
     notes = finding.verification_notes
     unknown = [req_id for req_id in finding.requirement_ids if req_id not in requirements]
     if unknown:
         notes.append(f"Неизвестные идентификаторы требований отброшены: {', '.join(unknown)}.")
     known = [req_id for req_id in finding.requirement_ids if req_id in requirements]
     for span in finding.verified_spans:  # traceability: requirements that own the cited blocks
-        owner = block_owner.get(span.block_id)
-        if owner and owner not in known:
-            known.append(owner)
+        for owner in owners_of(block_owner, span):
+            if owner not in known:
+                known.append(owner)
     finding.requirement_ids = sorted(dict.fromkeys(known))
     for item in finding.evidence:
         if item.reason:
@@ -120,7 +142,7 @@ def _finalise(document: Document, finding: Finding, requirements: dict[str, Requ
         finding.verification = Verification.REJECTED
         notes.append("Требование, к которому относится замечание, не найдено — кандидат не опубликован.")
         return finding
-    if finding.type in PAIR_TYPES and _distinct_places(finding) < 2:
+    if finding.type in PAIR_TYPES and finding.origin is not Origin.RULE and _distinct_places(finding) < 2:
         finding.verification = Verification.REJECTED
         notes.append("Противоречие должно подтверждаться двумя разными местами документа; подтверждено меньше — кандидат не опубликован.")
         return finding
@@ -137,7 +159,7 @@ def _finalise(document: Document, finding: Finding, requirements: dict[str, Requ
 
 
 def verify_requirement_finding(document: Document, wire: WireFinding, requirements: dict[str, Requirement],
-                               block_owner: dict[str, str]) -> Finding:
+                               block_owner: BlockOwners) -> Finding:
     finding = Finding(
         scope=Scope.REQUIREMENT, criterion=wire.criterion.value, type=wire.type, severity=wire.severity,
         title=" ".join(wire.title.split()), explanation=wire.explanation.strip(), impact=wire.impact.strip() or None,
@@ -172,7 +194,7 @@ def out_of_scope_candidate(wire: WireFinding, reason: str) -> Finding:
 
 
 def verify_set_finding(document: Document, wire: WireSetFinding, requirements: dict[str, Requirement],
-                       block_owner: dict[str, str]) -> Finding:
+                       block_owner: BlockOwners) -> Finding:
     finding = Finding(
         scope=Scope.SET, criterion=wire.criterion.value, type=wire.type, severity=wire.severity,
         title=" ".join(wire.title.split()), explanation=wire.explanation.strip(), impact=wire.impact.strip() or None,
@@ -184,25 +206,89 @@ def verify_set_finding(document: Document, wire: WireSetFinding, requirements: d
     return _finalise(document, finding, requirements, block_owner)
 
 
+def rule_finding(document: Document, candidate, requirements: dict[str, Requirement], block_owner: BlockOwners) -> Finding:
+    """A rule candidate passes the same anchor verification as a model candidate (its quotes are source substrings)."""
+    finding = Finding(
+        scope=candidate.scope, criterion=candidate.criterion, type=candidate.type, severity=Severity.MINOR,
+        title=candidate.title, explanation=candidate.explanation, impact=candidate.impact_text,
+        suggestion=candidate.suggestion, requirement_ids=list(candidate.requirement_ids),
+        evidence=[verify_evidence(document, WireEvidence(block_id=block_id, quote=quote)) for block_id, quote in candidate.evidence],
+        origin=Origin.RULE, rule_id=candidate.rule_id, category=candidate.category, impact_flags=candidate.impact,
+    )
+    if candidate.reference:
+        finding.verification_notes.append(f"Источник правила: {candidate.reference}.")
+    return _finalise(document, finding, requirements, block_owner)
+
+
+FAMILY = {
+    FindingType.CONTRADICTION: "conflict", FindingType.INCONSISTENCY: "conflict",
+    FindingType.OMISSION: "missing", FindingType.INCOMPLETE: "missing", FindingType.TRACEABILITY_GAP: "missing",
+    FindingType.AMBIGUITY: "vague", FindingType.UNVERIFIABLE: "vague",
+    FindingType.NOT_SINGULAR: "structure", FindingType.NONCONFORMING: "structure", FindingType.REDUNDANCY: "structure",
+    FindingType.TERMINOLOGY: "structure",
+    FindingType.DESIGN_CONSTRAINT: "design", FindingType.INFEASIBLE: "design", FindingType.INCORRECT: "design",
+    FindingType.UNNECESSARY: "design", FindingType.OTHER: "other",
+}
+_CATEGORY_RANK = {"defect": 0, "question": 1, "recommendation": 2}
+
+
+_TITLE_WORD = re.compile(r"\w{3,}", re.UNICODE)
+TITLE_OVERLAP = 0.5
+
+
+def _title_words(title: str) -> frozenset[str]:
+    return frozenset(word.casefold().replace("ё", "е") for word in _TITLE_WORD.findall(title))
+
+
+def _loose_match(first: tuple, second: tuple) -> bool:
+    """Same criterion, same type and the same set of verified blocks; one block is enough only if the titles also overlap.
+
+    Two different problems that cite one and the same block («no timeout» and «no retry» on one rule) are not merged.
+    """
+    (criterion_a, type_a, blocks_a, words_a), (criterion_b, type_b, blocks_b, words_b) = first, second
+    if (criterion_a, type_a, blocks_a) != (criterion_b, type_b, blocks_b):
+        return False
+    if len(blocks_a) >= 2:
+        return True
+    union = words_a | words_b
+    return bool(union) and len(words_a & words_b) / len(union) >= TITLE_OVERLAP
+
+
 def deduplicate(findings: list[Finding]) -> tuple[list[Finding], list[Finding]]:
-    """Merge candidates that make the same claim about the same places. Returns (kept, dropped duplicates)."""
+    """Merge candidates that make the same claim about the same places. Returns (kept, dropped duplicates).
+
+    Same claim = (1) same criterion and defect type about the same quoted places, or (2) for set-level items,
+    the same criterion and type about the same set of blocks (at least two blocks, or one block and similar titles).
+    The pipeline and the single-pass baseline use this one rule, so their counts are comparable.
+    """
     rank = {Severity.CRITICAL: 0, Severity.MAJOR: 1, Severity.MINOR: 2, Severity.INFO: 3}
-    kept: dict[tuple, Finding] = {}
+    kept: list[Finding] = []
+    keys: list[tuple[tuple, tuple | None]] = []
     dropped: list[Finding] = []
     for finding in findings:
-        # Same claim = same criterion and defect type about the same quoted places.
-        key = (finding.scope, finding.criterion, finding.type,
-               tuple(sorted({(span.block_id, normalize(span.quote)) for span in finding.verified_spans})),
-               tuple(finding.requirement_ids) if finding.scope is Scope.REQUIREMENT else ())
-        current = kept.get(key)
-        if current is None:
-            kept[key] = finding
+        exact = (finding.scope, finding.criterion, finding.type,
+                 tuple(sorted({(span.block_id, normalize(span.quote)) for span in finding.verified_spans})),
+                 tuple(finding.requirement_ids) if finding.scope is Scope.REQUIREMENT else ())
+        blocks = tuple(sorted({span.block_id for span in finding.verified_spans}))
+        loose = (finding.criterion, finding.type, blocks, _title_words(finding.title)) \
+            if finding.scope is Scope.SET and len(blocks) >= 1 else None
+        match = next((index for index, (other_exact, other_loose) in enumerate(keys)
+                      if other_exact == exact or (loose is not None and other_loose is not None and _loose_match(loose, other_loose))),
+                     None)
+        if match is None:
+            kept.append(finding)
+            keys.append((exact, loose))
             continue
-        better, worse = (finding, current) if rank[finding.severity] < rank[current.severity] else (current, finding)
+        current = kept[match]
+
+        def order(item: Finding):
+            return (_CATEGORY_RANK[item.category.value], rank[item.severity], item.origin is not Origin.RULE)
+
+        better, worse = (finding, current) if order(finding) < order(current) else (current, finding)
         better.requirement_ids = sorted(dict.fromkeys([*better.requirement_ids, *worse.requirement_ids]))
         worse.verification = Verification.REJECTED
         worse.duplicate = True
         worse.verification_notes.append(f"Дубликат: то же замечание по тем же местам документа уже учтено («{better.title}»).")
-        kept[key] = better
+        kept[match] = better
         dropped.append(worse)
-    return list(kept.values()), dropped
+    return kept, dropped

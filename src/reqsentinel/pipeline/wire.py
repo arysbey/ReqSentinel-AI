@@ -40,6 +40,7 @@ class WireRequirement(BaseModel):
     original_id: Label | None = None
     kind: RequirementKind
     statement: Note = Field(min_length=3)
+    fragment: Note | None = None
 
 
 class WireOtherBlock(BaseModel):
@@ -123,6 +124,157 @@ class WireSetFinding(BaseModel):
 class WireSetReview(BaseModel):
     assessments: list[WireSetAssessment]
     findings: list[WireSetFinding] = Field(default_factory=list)
+
+
+# --------------------------------------------------------------------------- focused set passes
+
+
+class Follows(str, Enum):
+    YES = "yes"
+    NO = "no"
+    UNCLEAR = "unclear"
+
+
+class WireAcceptanceCheck(BaseModel):
+    acceptance_id: Label
+    rule_ids: Annotated[list[Label], _clip(8)] = Field(default_factory=list)
+    follows: Follows
+    reasoning: Note = ""
+
+
+class WireAcceptanceReview(BaseModel):
+    checks: list[WireAcceptanceCheck] = Field(default_factory=list)
+    findings: list[WireSetFinding] = Field(default_factory=list)
+
+
+class PairRelation(str, Enum):
+    CONSISTENT = "consistent"
+    CONFLICT = "conflict"
+    UNCLEAR = "unclear"
+    UNRELATED = "unrelated"
+
+
+class WirePairCheck(BaseModel):
+    first: Label
+    second: Label
+    relation: PairRelation
+    reasoning: Note = ""
+
+
+class Dimension(str, Enum):
+    RULES = "rules"
+    NUMBERS_UNITS = "numbers_units"
+    TIME = "time"
+    TERMINOLOGY = "terminology"
+    STATES = "states"
+
+
+class WireDimension(BaseModel):
+    dimension: Dimension
+    checked: bool
+    note: Note = ""
+
+
+class WireLogicReview(BaseModel):
+    pairs: list[WirePairCheck] = Field(default_factory=list)
+    dimensions: list[WireDimension] = Field(default_factory=list)
+    findings: list[WireSetFinding] = Field(default_factory=list)
+
+
+class Aspect(str, Enum):
+    METHOD_SEMANTICS = "method_semantics"
+    PARAMETERS = "parameters"
+    RESPONSE_FIELDS = "response_fields"
+    STATUS_CODES = "status_codes"
+    ERRORS = "errors"
+    EXAMPLES = "examples"
+    INTEGRATION_FIT = "integration_fit"
+
+
+class AspectStatus(str, Enum):
+    OK = "ok"
+    PROBLEM = "problem"
+    NOT_APPLICABLE = "not_applicable"
+
+
+class WireAspect(BaseModel):
+    aspect: Aspect
+    status: AspectStatus
+    note: Note = ""
+
+
+class WireInterfaceReview(BaseModel):
+    aspects: list[WireAspect] = Field(default_factory=list)
+    findings: list[WireSetFinding] = Field(default_factory=list)
+
+
+# --------------------------------------------------------------------------- semantic critic
+
+
+class CriticVerdict(str, Enum):
+    SUPPORTED = "SUPPORTED"
+    CONTRADICTED_BY_SOURCE = "CONTRADICTED_BY_SOURCE"
+    INSUFFICIENT_EVIDENCE = "INSUFFICIENT_EVIDENCE"
+    REQUIRES_CLARIFICATION = "REQUIRES_CLARIFICATION"
+    DUPLICATE = "DUPLICATE"
+
+
+class CriticCategory(str, Enum):
+    DEFECT = "defect"
+    QUESTION = "question"
+    RECOMMENDATION = "recommendation"
+
+
+class WireImpact(BaseModel):
+    conflicting_obligations: bool = False
+    blocks_implementation: bool = False
+    blocks_testing: bool = False
+    customer_or_money_impact: bool = False
+    local_wording_only: bool = False
+
+
+class WireVerdict(BaseModel):
+    candidate_id: Label
+    verdict: CriticVerdict
+    category: CriticCategory
+    reasoning: LongText = Field(min_length=5)
+    counter_evidence: Annotated[list[WireEvidence], _clip(4)] = Field(default_factory=list)
+    duplicate_of: Label | None = None
+    impact: WireImpact | None = None  # None = the critic did not assess impact; code never fills in "all False"
+    owner_question: WireOwnerQuestion | None = None
+
+
+class WireCritique(BaseModel):
+    verdicts: list[WireVerdict]
+
+
+# --------------------------------------------------------------------------- single-pass baseline
+
+AnyCriterion = Enum("AnyCriterion", {name: name for name in (*INDIVIDUAL_IDS, *SET_IDS)}, type=str)
+
+
+class BaselineScope(str, Enum):
+    REQUIREMENT = "requirement"
+    SET = "set"
+
+
+class WireBaselineFinding(BaseModel):
+    scope: BaselineScope
+    criterion: AnyCriterion
+    type: FindingType
+    severity: Severity
+    title: Title = Field(min_length=3)
+    explanation: LongText = Field(min_length=10)
+    requirement_text: Note = ""
+    evidence: Annotated[list[WireEvidence], _clip(8)] = Field(min_length=1)
+    impact: Note = ""
+    suggestion: Note = ""
+    confidence: float = Field(ge=0, le=1)
+
+
+class WireBaseline(BaseModel):
+    requirements_found: int = Field(ge=0)
+    findings: list[WireBaselineFinding] = Field(default_factory=list)
 
 
 assert tuple(WireStatuses.model_fields) == INDIVIDUAL_IDS, "WireStatuses must mirror the individual rubric"

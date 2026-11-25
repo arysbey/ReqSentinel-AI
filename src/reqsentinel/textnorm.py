@@ -71,6 +71,12 @@ def locate(haystack: str, needle: str) -> tuple[int, int] | None:
         end = position + len(norm_needle)
         left_ok = position == 0 or not (norm_hay[position - 1].isalnum() and norm_needle[0].isalnum())
         right_ok = end == len(norm_hay) or not (norm_hay[end].isalnum() and norm_needle[-1].isalnum())
+        if left_ok and norm_needle[0].isdigit() and position >= 2 and norm_hay[position - 2].isdigit() \
+                and norm_hay[position - 1] in ".,":
+            left_ok = False  # «5 %» must not anchor inside «0,5 %»: the number continues to the left
+        if right_ok and norm_needle[-1].isdigit() and end + 1 < len(norm_hay) and norm_hay[end] in ".," \
+                and norm_hay[end + 1].isdigit():
+            right_ok = False  # «5» must not anchor inside «5,5»
         if left_ok and right_ok:
             last = index_map[end - 1]
             stop = last + 1

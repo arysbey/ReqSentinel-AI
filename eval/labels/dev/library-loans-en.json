@@ -1,0 +1,81 @@
+{
+  "document": "dev/library-loans-en.md",
+  "clean": true,
+  "defects": [],
+  "traps": [
+    {
+      "id": "T1",
+      "locations": [
+        {
+          "quote": "latest possible due date is 63 days after issue (21 + 2 × 21)"
+        }
+      ],
+      "summary": "Worked example of maximum loan duration.",
+      "why_not_a_defect": "21 + 2 x 21 = 63 is consistent with LN-2 and LN-3."
+    },
+    {
+      "id": "T2",
+      "locations": [
+        {
+          "quote": "Reference item: an item flagged in the catalogue as"
+        }
+      ],
+      "summary": "Term used in LN-4 is defined in the glossary.",
+      "why_not_a_defect": "Definition lives in another section on purpose."
+    },
+    {
+      "id": "T3",
+      "locations": [
+        {
+          "quote": "Digital lending and inter-library transfers are out of scope on purpose"
+        }
+      ],
+      "summary": "Explicit scope exclusion.",
+      "why_not_a_defect": "Exclusion is stated as deliberate."
+    },
+    {
+      "id": "T4",
+      "locations": [
+        {
+          "quote": "5 × 0.20 = 1.00 EUR"
+        }
+      ],
+      "summary": "Fine example.",
+      "why_not_a_defect": "Arithmetic agrees with LN-5."
+    }
+  ],
+  "requirements": [
+    {
+      "quote": "LN-1.**",
+      "original_id": "LN-1"
+    },
+    {
+      "quote": "LN-2.**",
+      "original_id": "LN-2"
+    },
+    {
+      "quote": "LN-3.**",
+      "original_id": "LN-3"
+    },
+    {
+      "quote": "LN-4.**",
+      "original_id": "LN-4"
+    },
+    {
+      "quote": "LN-5.**",
+      "original_id": "LN-5"
+    },
+    {
+      "quote": "LN-6.**",
+      "original_id": "LN-6"
+    },
+    {
+      "quote": "LN-7.**",
+      "original_id": "LN-7"
+    },
+    {
+      "quote": "LN-8.**",
+      "original_id": "LN-8"
+    }
+  ]
+}

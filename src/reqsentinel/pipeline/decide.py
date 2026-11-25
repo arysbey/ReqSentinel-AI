@@ -1,12 +1,13 @@
 """Counts and the readiness gate. Everything here is computed from validated results — nothing is model-authored.
 
 Readiness methodology (documented in docs/ARCHITECTURE.md and printed in the report):
-- INCOMPLETE_ANALYSIS — part of the input or of the analysis is missing (unreadable pages, a stage that
-  did not finish, requirements without a model assessment). No readiness claim is made.
-- NOT_READY — at least one verified critical finding.
-- READY_WITH_CONDITIONS — no critical findings, at least one verified major finding.
-- READY — only minor/info findings or none, and nothing left unproven. If the model flagged problems that
-  could not be verified (UNCERTAIN statuses, rejected candidates) the verdict is READY_WITH_CONDITIONS instead.
+- INCOMPLETE_ANALYSIS — part of the input or of the analysis is missing (unreadable pages, a stage or pass that
+  did not run, requirements without an assessment, semantic check missing for many candidates). No claim is made.
+- NOT_READY — at least one verified CRITICAL defect (severity computed by code from impact facts).
+- READY_WITH_CONDITIONS — no critical defects, but at least one of: a major defect; an open question for the owner;
+  a published item that was not semantically checked; a model doubt that could not be checked at all (a candidate
+  whose citation was not found, or a FAIL/UNCERTAIN status without a finding).
+- READY — only minor defects and recommendations, or nothing; candidates refuted by the semantic check do not block.
 """
 from __future__ import annotations
 
@@ -15,16 +16,20 @@ from collections import Counter
 from ..models import (
     AnalysisRun,
     BlockRole,
+    Category,
     Finding,
+    PassStatus,
     Readiness,
     ReadinessDecision,
     Scope,
+    SemanticVerdict,
     Severity,
     Status,
     Summary,
 )
 
 SEVERITY_ORDER = {Severity.CRITICAL: 0, Severity.MAJOR: 1, Severity.MINOR: 2, Severity.INFO: 3}
+CATEGORY_ORDER = {Category.DEFECT: 0, Category.QUESTION: 1, Category.RECOMMENDATION: 2}
 FIX_FIRST_LIMIT = 10
 
 
@@ -33,7 +38,8 @@ def order_and_number(document, findings: list[Finding]) -> list[Finding]:
 
     def key(finding: Finding):
         first = min((position.get(span.block_id, len(position)) for span in finding.verified_spans), default=len(position))
-        return (SEVERITY_ORDER[finding.severity], 0 if finding.scope is Scope.SET else 1, first, finding.title)
+        return (CATEGORY_ORDER[finding.category], SEVERITY_ORDER[finding.severity], 0 if finding.scope is Scope.SET else 1,
+                first, finding.title)
 
     ordered = sorted(findings, key=key)
     for number, finding in enumerate(ordered, start=1):
@@ -41,20 +47,26 @@ def order_and_number(document, findings: list[Finding]) -> list[Finding]:
     return ordered
 
 
+def defects(run: AnalysisRun) -> list[Finding]:
+    return [finding for finding in run.findings if finding.category is Category.DEFECT]
+
+
 def summarise(run: AnalysisRun) -> Summary:
-    findings = run.findings
-    candidates = [*findings, *run.rejected_findings]
-    with_violations = {req_id for finding in findings for req_id in finding.requirement_ids}
-    tokens = [record.total_tokens for record in run.llm_calls]
+    found = defects(run)
+    candidates = [*run.findings, *run.rejected_findings]
+    with_violations = {req_id for finding in found for req_id in finding.requirement_ids}
+    tokens = [record.total_tokens for record in run.llm_calls if not record.failed]
     return Summary(
         requirements_total=len(run.requirements),
         requirements_with_violations=len(with_violations & {requirement.id for requirement in run.requirements}),
-        findings_total=len(findings),
-        findings_by_severity=dict(Counter(finding.severity.value for finding in findings)),
-        findings_by_type=dict(Counter(finding.type.value for finding in findings)),
-        findings_requirement_scope=sum(finding.scope is Scope.REQUIREMENT for finding in findings),
-        findings_set_scope=sum(finding.scope is Scope.SET for finding in findings),
-        critical_finding_ids=[finding.id for finding in findings if finding.severity is Severity.CRITICAL],
+        findings_total=len(found),
+        questions_total=sum(finding.category is Category.QUESTION for finding in run.findings),
+        recommendations_total=sum(finding.category is Category.RECOMMENDATION for finding in run.findings),
+        findings_by_severity=dict(Counter(finding.severity.value for finding in found)),
+        findings_by_type=dict(Counter(finding.type.value for finding in found)),
+        findings_requirement_scope=sum(finding.scope is Scope.REQUIREMENT for finding in found),
+        findings_set_scope=sum(finding.scope is Scope.SET for finding in found),
+        critical_finding_ids=[finding.id for finding in found if finding.severity is Severity.CRITICAL],
         candidates_total=len(candidates),
         candidates_rejected=len(run.rejected_findings),
         evidence_total=sum(len(finding.evidence) for finding in candidates),
@@ -67,11 +79,26 @@ def summarise(run: AnalysisRun) -> Summary:
     )
 
 
+def coverage_gaps(run: AnalysisRun) -> list[str]:
+    """Reasons why a clean result is still conditional: set passes with unconfirmed units, obligations outside requirements."""
+    gaps = [f"Модель подтвердила проверку {record.units_checked} из {record.units_total} {record.unit_name or 'единиц'} "
+            f"на этапе «{record.title}»: остальное не подтверждено, их должен просмотреть человек."
+            for record in run.passes
+            if record.id.startswith("set_") and record.status is PassStatus.DONE and record.units_total
+            and record.units_checked is not None and record.units_checked < record.units_total]
+    if run.uncovered_normative:
+        gaps.append(f"{len(run.uncovered_normative)} нормативных фрагментов не выделены как требования и не проверялись "
+                    "по критериям качества (раздел «Покрытие анализа»).")
+    return gaps
+
+
 def decide(run: AnalysisRun) -> ReadinessDecision:
-    findings = run.findings
-    critical = [finding for finding in findings if finding.severity is Severity.CRITICAL]
-    major = [finding for finding in findings if finding.severity is Severity.MAJOR]
-    fix_first = [finding.id for finding in [*critical, *major]][:FIX_FIRST_LIMIT]
+    found = defects(run)
+    critical = [finding for finding in found if finding.severity is Severity.CRITICAL]
+    major = [finding for finding in found if finding.severity is Severity.MAJOR]
+    questions = [finding for finding in run.findings if finding.category is Category.QUESTION]
+    urgent = [finding for finding in questions if finding.severity in (Severity.CRITICAL, Severity.MAJOR)]
+    fix_first = [finding.id for finding in [*critical, *major, *urgent]][:FIX_FIRST_LIMIT]
     if run.passport.incomplete_reasons:
         return ReadinessDecision(
             verdict=Readiness.INCOMPLETE,
@@ -87,24 +114,31 @@ def decide(run: AnalysisRun) -> ReadinessDecision:
             reasons=[f"Подтверждено критичных дефектов: {len(critical)}. Пока они не устранены, разработка и "
                      "тестирование по документу приведут к неверной или непроверяемой реализации."],
         )
+    reasons: list[str] = []
     if major:
-        return ReadinessDecision(
-            verdict=Readiness.READY_WITH_CONDITIONS, fix_first=fix_first,
-            reasons=[f"Критичных дефектов нет, но подтверждено существенных: {len(major)}. Начинать можно при условии, "
-                     "что они будут устранены или по ним будет принято решение до реализации затронутых требований."],
-        )
-    unproven = sum(assessment.status is Status.UNCERTAIN for review in run.reviews for assessment in review.assessments)
-    unproven += sum(assessment.status is Status.UNCERTAIN for assessment in run.set_assessments)
-    rejected = sum(not finding.duplicate for finding in run.rejected_findings)
-    if unproven or rejected:
-        return ReadinessDecision(
-            verdict=Readiness.READY_WITH_CONDITIONS, fix_first=[],
-            reasons=[f"Критичных и существенных дефектов не подтверждено, но остались замечания без подтверждения: статусов "
-                     f"«требует уточнения» — {unproven}, отклонённых проверкой кандидатов — {rejected}. Перед стартом их должен "
-                     "просмотреть человек (раздел 4, раздел 5 и приложение В)."],
-        )
+        reasons.append(f"Критичных дефектов нет, но подтверждено существенных: {len(major)}. Начинать можно при условии, "
+                       "что они будут устранены или по ним будет принято решение до реализации затронутых требований.")
+    if questions:
+        reasons.append(f"Открытых вопросов к владельцу документа: {len(questions)} (из них важных: {len(urgent)}); "
+                       "ответы нужны до реализации затронутых требований (Приложение Б).")
+    not_checked = [finding for finding in run.findings if finding.semantic and finding.semantic.verdict is SemanticVerdict.NOT_CHECKED]
+    if not_checked:
+        reasons.append(f"Опубликованных замечаний без семантической проверки: {len(not_checked)} — их должен просмотреть человек.")
+    unproven = sum(assessment.status is Status.UNCERTAIN and not assessment.finding_ids
+                   for review in run.reviews for assessment in review.assessments)
+    unproven += sum(assessment.status is Status.UNCERTAIN and not assessment.finding_ids for assessment in run.set_assessments)
+    unchecked = sum(not finding.duplicate and finding.semantic is None for finding in run.rejected_findings)
+    if unproven or unchecked:
+        reasons.append(f"Остались сомнения модели без подтверждения: статусов «требует уточнения» без замечания — {unproven}, "
+                       f"кандидатов с ненайденной цитатой — {unchecked}. Перед стартом их должен просмотреть человек "
+                       "(разделы 4–5 и Приложение Г).")
+    if reasons:
+        return ReadinessDecision(verdict=Readiness.READY_WITH_CONDITIONS, fix_first=fix_first, reasons=reasons)
+    gaps = coverage_gaps(run)
+    if gaps:  # nothing was found, but the model did not confirm that it looked everywhere: "READY" would overstate it
+        return ReadinessDecision(verdict=Readiness.READY_WITH_CONDITIONS, fix_first=[], reasons=gaps)
     return ReadinessDecision(
         verdict=Readiness.READY, fix_first=[],
-        reasons=["Критичных и существенных дефектов не подтверждено. Вывод относится только к качеству формулировок "
-                 "и основан на автоматической проверке; решение о старте принимает владелец документа."],
+        reasons=["Критичных и существенных дефектов и открытых вопросов не подтверждено. Вывод относится только к качеству "
+                 "формулировок и основан на автоматической проверке; решение о старте принимает владелец документа."],
     )

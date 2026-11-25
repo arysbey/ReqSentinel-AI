@@ -1,0 +1,204 @@
+{
+  "document": "dev/fx-conversion.md",
+  "clean": false,
+  "defects": [
+    {
+      "id": "D1",
+      "family": "conflict",
+      "types": [
+        "contradiction",
+        "inconsistency",
+        "incorrect"
+      ],
+      "category": "defect",
+      "severity_at_least": "major",
+      "min_locations": 2,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "Сумма списания в минорных единицах"
+        },
+        {
+          "quote": "150050.5"
+        },
+        {
+          "quote": "Сумма в API передаётся в минорных единицах валюты"
+        }
+      ],
+      "summary": "Поле amount объявлено целым числом в минорных единицах, а пример содержит дробное значение 150050.5."
+    },
+    {
+      "id": "D2",
+      "family": "conflict",
+      "types": [
+        "contradiction",
+        "inconsistency"
+      ],
+      "category": "defect",
+      "severity_at_least": "major",
+      "min_locations": 2,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "составляет 10 USD или эквивалент в другой валюте"
+        },
+        {
+          "quote": "Минимальная сумма обмена"
+        }
+      ],
+      "summary": "Минимальная сумма обмена: 10 USD в FX-2 и 5 USD в таблице параметров."
+    },
+    {
+      "id": "D3",
+      "family": "conflict",
+      "types": [
+        "contradiction",
+        "inconsistency"
+      ],
+      "category": "defect",
+      "severity_at_least": "major",
+      "min_locations": 2,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "каждые 3 секунды"
+        },
+        {
+          "quote": "не более 10 запросов котировки в минуту от одного клиента"
+        },
+        {
+          "quote": "Лимит запросов котировки | 10 в минуту на клиента"
+        }
+      ],
+      "summary": "Автообновление каждые 3 секунды даёт 20 запросов в минуту, а лимит бэкенда 10 в минуту."
+    },
+    {
+      "id": "D4",
+      "family": "missing",
+      "types": [
+        "traceability_gap",
+        "omission",
+        "incomplete"
+      ],
+      "category": "defect",
+      "severity_at_least": "major",
+      "min_locations": 1,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "Размер комиссии за конвертацию приведён в приложении В"
+        }
+      ],
+      "summary": "Ссылка на приложение В, которого в документе нет."
+    },
+    {
+      "id": "D5",
+      "family": "vague",
+      "types": [
+        "ambiguity",
+        "unverifiable"
+      ],
+      "category": "defect",
+      "severity_at_least": "minor",
+      "min_locations": 1,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "показывать клиенту актуальный курс"
+        }
+      ],
+      "summary": "Понятие «актуальный курс» не определено (допустимая задержка не задана)."
+    },
+    {
+      "id": "D6",
+      "family": "missing",
+      "types": [
+        "omission",
+        "incomplete"
+      ],
+      "category": "question",
+      "severity_at_least": "minor",
+      "min_locations": 1,
+      "optional": true,
+      "locations": [
+        {
+          "quote": "Курс продажи рассчитывается как курс источника, увеличенный на спред 0,4 %"
+        },
+        {
+          "quote": "Спред для пары KZT/USD | 0,4 %"
+        }
+      ],
+      "summary": "Спред задан в таблице только для пары KZT/USD, а FX-7 применяет его к любому обмену (KZT, USD, EUR)."
+    }
+  ],
+  "traps": [
+    {
+      "id": "T1",
+      "locations": [
+        {
+          "quote": "500,00 × 1,004 = 502,00"
+        }
+      ],
+      "summary": "Пример расчёта курса продажи.",
+      "why_not_a_defect": "Спред 0,4 % и результат 502,00 согласованы с FX-7."
+    },
+    {
+      "id": "T2",
+      "locations": [
+        {
+          "quote": "Выбор правила намеренный"
+        }
+      ],
+      "summary": "Округление half up.",
+      "why_not_a_defect": "Решение названо намеренным и обосновано."
+    },
+    {
+      "id": "T3",
+      "locations": [
+        {
+          "quote": "покупка 1 000 USD стоит 502 000,00 KZT"
+        }
+      ],
+      "summary": "Стоимость покупки 1 000 USD.",
+      "why_not_a_defect": "1 000 × 502,00 = 502 000,00."
+    }
+  ],
+  "requirements": [
+    {
+      "quote": "FX-1.**",
+      "original_id": "FX-1"
+    },
+    {
+      "quote": "FX-2.**",
+      "original_id": "FX-2"
+    },
+    {
+      "quote": "FX-3.**",
+      "original_id": "FX-3"
+    },
+    {
+      "quote": "FX-4.**",
+      "original_id": "FX-4"
+    },
+    {
+      "quote": "FX-5.**",
+      "original_id": "FX-5"
+    },
+    {
+      "quote": "FX-6.**",
+      "original_id": "FX-6"
+    },
+    {
+      "quote": "FX-7.**",
+      "original_id": "FX-7"
+    },
+    {
+      "quote": "FX-8.**",
+      "original_id": "FX-8"
+    },
+    {
+      "quote": "FX-9.**",
+      "original_id": "FX-9"
+    }
+  ]
+}

@@ -1,0 +1,188 @@
+{
+  "document": "heldout/warehouse-shipments.md",
+  "clean": false,
+  "defects": [
+    {
+      "id": "D1",
+      "family": "conflict",
+      "types": [
+        "contradiction",
+        "inconsistency"
+      ],
+      "category": "defect",
+      "severity_at_least": "major",
+      "min_locations": 2,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "диапазон хранения от 2 до 8 °C"
+        },
+        {
+          "quote": "Температура хранения охлаждаемых грузов"
+        },
+        {
+          "quote": "Температура груза 9 °C"
+        }
+      ],
+      "summary": "Диапазон температур: 2–8 °C в ОТ-2 и 2–10 °C в таблице параметров."
+    },
+    {
+      "id": "D2",
+      "family": "conflict",
+      "types": [
+        "contradiction",
+        "inconsistency",
+        "incorrect"
+      ],
+      "category": "defect",
+      "severity_at_least": "major",
+      "min_locations": 2,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "Масса места в граммах"
+        },
+        {
+          "quote": "\"weight\": 12.5"
+        }
+      ],
+      "summary": "Поле weight описано в граммах, а в примере значение 12.5 соответствует килограммам."
+    },
+    {
+      "id": "D3",
+      "family": "design",
+      "types": [
+        "infeasible",
+        "contradiction"
+      ],
+      "category": "defect",
+      "severity_at_least": "major",
+      "min_locations": 2,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "показывать диспетчеру положение курьера на карте в реальном времени"
+        },
+        {
+          "quote": "данных о положении курьера API перевозчика не содержит"
+        }
+      ],
+      "summary": "ОТ-4 невыполнимо: API перевозчика не предоставляет положение курьера."
+    },
+    {
+      "id": "D4",
+      "family": "missing",
+      "types": [
+        "incomplete",
+        "omission",
+        "unverifiable"
+      ],
+      "category": "defect",
+      "severity_at_least": "major",
+      "min_locations": 1,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "Правила приоритизации срочных отгрузок будут определены позже"
+        }
+      ],
+      "summary": "ОТ-6 не завершено: правила приоритизации не заданы."
+    },
+    {
+      "id": "D5",
+      "family": "vague",
+      "types": [
+        "ambiguity",
+        "unverifiable"
+      ],
+      "category": "defect",
+      "severity_at_least": "minor",
+      "min_locations": 1,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "выделено достаточное количество сборщиков"
+        }
+      ],
+      "summary": "«Достаточное количество» сборщиков не определено."
+    },
+    {
+      "id": "D6",
+      "family": "design",
+      "types": [
+        "infeasible",
+        "omission"
+      ],
+      "category": "question",
+      "severity_at_least": "minor",
+      "min_locations": 1,
+      "optional": true,
+      "locations": [
+        {
+          "quote": "не может быть удалена, только отменена"
+        }
+      ],
+      "summary": "Отмена отгрузки требуется, но среди методов API перевозчика операции отмены нет; статус «Передана перевозчику» не определён среди статусов перевозчика."
+    }
+  ],
+  "traps": [
+    {
+      "id": "T1",
+      "locations": [
+        {
+          "quote": "Место массой 29,8 кг соответствует 29 800 г и допустимо"
+        }
+      ],
+      "summary": "Пример массы места в кг и г.",
+      "why_not_a_defect": "30 кг = 30 000 г, перевод единиц верен."
+    },
+    {
+      "id": "T2",
+      "locations": [
+        {
+          "quote": "возвращается 200 с исходным результатом, а не 409. Так сделано намеренно"
+        }
+      ],
+      "summary": "Идемпотентная повторная отправка возвращает 200.",
+      "why_not_a_defect": "Решение названо намеренным и обосновано."
+    }
+  ],
+  "requirements": [
+    {
+      "quote": "ОТ-1.**",
+      "original_id": "ОТ-1"
+    },
+    {
+      "quote": "ОТ-2.**",
+      "original_id": "ОТ-2"
+    },
+    {
+      "quote": "ОТ-3.**",
+      "original_id": "ОТ-3"
+    },
+    {
+      "quote": "ОТ-4.**",
+      "original_id": "ОТ-4"
+    },
+    {
+      "quote": "ОТ-5.**",
+      "original_id": "ОТ-5"
+    },
+    {
+      "quote": "ОТ-6.**",
+      "original_id": "ОТ-6"
+    },
+    {
+      "quote": "ОТ-7.**",
+      "original_id": "ОТ-7"
+    },
+    {
+      "quote": "ОТ-8.**",
+      "original_id": "ОТ-8"
+    },
+    {
+      "quote": "ОТ-9.**",
+      "original_id": "ОТ-9"
+    }
+  ]
+}

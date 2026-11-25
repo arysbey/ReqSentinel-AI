@@ -204,3 +204,38 @@ def test_password_protected_pdf(tmp_path):
 def test_pdf_content_with_wrong_extension_is_detected(tmp_path):
     document = load_document(write(tmp_path, "really-a-pdf.md", make_pdf([[("The system shall log every payment.", 11)]])))
     assert document.format == "pdf" and any("PDF" in warning for warning in document.warnings)
+
+
+# ----------------------------------------------------------------------------- PDF page breaks (Milestone 2)
+
+
+def _pdf_document(tmp_path, pages):
+    path = tmp_path / "split.pdf"
+    path.write_bytes(make_pdf(pages))
+    return load_document(path)
+
+
+def test_paragraph_cut_by_a_page_break_is_one_block_with_a_page_range(tmp_path):
+    """Old behaviour: the two halves became two blocks, so a quote spanning the break could not be verified."""
+    document = _pdf_document(tmp_path, [
+        [("Card limits", 18), ("The daily withdrawal limit shall be reset at midnight", 11), ("Contoso Bank - page 1", 9)],
+        [("Contoso Bank - page 2", 9), ("local time of the card holder.", 11), ("- CL-2. A blocked card has no limit.", 11)],
+    ])
+    texts = [block.text for block in document.blocks]
+    assert "The daily withdrawal limit shall be reset at midnight local time of the card holder." in texts
+    merged = next(block for block in document.blocks if block.text.startswith("The daily"))
+    assert (merged.page, merged.page_end) == (1, 2) and merged.location() == "стр. 1, строка 2 — стр. 2, строка 2"
+    assert not any("Contoso Bank" in text for text in texts)  # the running footer/header is not analysed
+    assert any("склеенных" in warning for warning in document.warnings)
+    assert any("Колонтитулы" in warning for warning in document.warnings)
+
+
+def test_page_break_after_a_finished_sentence_or_before_a_heading_is_not_merged(tmp_path):
+    document = _pdf_document(tmp_path, [
+        [("Card limits", 18), ("The limit is stored per card.", 11), ("Total for March: 1 000", 11)],
+        [("Interfaces", 18), ("requests are signed.", 11), ("Total for April: 2 000", 11)],
+    ])
+    texts = [block.text for block in document.blocks]
+    assert "The limit is stored per card. Total for March: 1 000" not in texts
+    assert "Total for March: 1 000" in " ".join(texts) and "Total for April: 2 000" in " ".join(texts)  # not furniture
+    assert all(block.page_end is None for block in document.blocks)

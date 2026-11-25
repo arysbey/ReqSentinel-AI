@@ -20,6 +20,7 @@ from ..config import Settings
 from ..errors import ConfigError, LLMError, LLMOutputError, LLMQuotaError, LLMUnavailable, ReqSentinelError
 from ..models import RunMode
 from .base import RawResponse
+from .budget import AttemptLog, Budget, estimate_tokens
 
 API_ROOT = "https://generativelanguage.googleapis.com/v1beta"
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
@@ -39,6 +40,7 @@ class GeminiProvider:
         self._settings = settings
         self._sleep = sleep
         self._notify = notify
+        self.fallback_events: list[dict] = []
         self._client = httpx.Client(
             timeout=httpx.Timeout(settings.timeout_s, connect=20.0),
             headers={"x-goog-api-key": settings.api_key, "Content-Type": "application/json"},
@@ -63,46 +65,72 @@ class GeminiProvider:
             "generationConfig": generation,
         }
 
-    def generate(self, *, stage: str, system: str, prompt: str, schema: dict) -> RawResponse:
+    def generate(self, *, stage: str, system: str, prompt: str, schema: dict, budget: Budget | None = None) -> RawResponse:
+        budget = budget if budget is not None else Budget(0, 0)
         body = self._body(system, prompt, schema)
-        attempts = 0
+        estimate = estimate_tokens(system, prompt)
+        attempts = failed = 0
         failure: LLMError | None = None
         while self._active < len(self.models):
             model = self.models[self._active]
             try:
-                response = self._generate_with(model, body, stage)
+                response = self._generate_with(model, body, stage, budget, estimate)
             except (LLMUnavailable, LLMQuotaError) as exc:
                 attempts += getattr(exc, "attempts", 1)
+                failed += getattr(exc, "attempts", 1)
                 failure = exc
                 if self._active + 1 < len(self.models):
+                    reason = f"{exc.code} после {getattr(exc, 'attempts', 1)} попыт."
+                    self.fallback_events.append({"stage": stage, "from": model, "to": self.models[self._active + 1],
+                                                 "reason": reason})
                     self._notify(f"Модель {model} недоступна ({exc.code}); переключение на резервную "
                                  f"{self.models[self._active + 1]}.")
                 self._active += 1  # sticky: the rest of the run stays on the model that works
                 continue
             response.attempts += attempts
+            response.failed_attempts += failed
             return response
         self._active = len(self.models) - 1
         assert failure is not None
         tried = ", ".join(self.models)
-        raise type(failure)(f"{failure.message} Перебраны модели: {tried}.", failure.hint)
+        error = type(failure)(f"{failure.message} Перебраны модели: {tried}.", failure.hint)
+        error.attempts = attempts  # type: ignore[attr-defined]
+        raise error
 
-    def _generate_with(self, model: str, body: dict, stage: str) -> RawResponse:
+    def _generate_with(self, model: str, body: dict, stage: str, budget: Budget, estimate: int) -> RawResponse:
         url = f"{API_ROOT}/models/{model}:generateContent"
         attempts = 0
         last_problem = ""
         quota = False
         while True:
+            budget.reserve(stage, estimate)  # hard cap: checked before every single HTTP attempt
             attempts += 1
             retry_after: float | None = None
+            started = time.monotonic()
             try:
                 response = self._client.post(url, json=body)
             except httpx.TimeoutException:
+                budget.record(AttemptLog(stage, model, "timeout", round(time.monotonic() - started, 2)))
                 last_problem, quota = f"таймаут {self._settings.timeout_s:.0f} с", False
-            except httpx.TransportError as exc:
+            except httpx.RequestError as exc:  # TransportError and the other request-level failures: charged and retried
+                budget.record(AttemptLog(stage, model, "network", round(time.monotonic() - started, 2)))
                 last_problem, quota = f"сетевая ошибка ({type(exc).__name__})", False
             else:
+                elapsed = round(time.monotonic() - started, 2)
                 if response.status_code == 200:
-                    return self._parse(response, attempts, stage, model)
+                    try:
+                        parsed = self._parse(response, attempts, stage, model)
+                    except LLMError as exc:
+                        usage = _usage_of(response)  # a rejected answer was still generated and billed
+                        budget.record(AttemptLog(stage, model, f"invalid_answer:{exc.code}", elapsed, usage.get("promptTokenCount"),
+                                                 usage.get("candidatesTokenCount"), usage.get("thoughtsTokenCount"),
+                                                 usage.get("totalTokenCount"), usage.get("cachedContentTokenCount")), estimate)
+                        raise
+                    budget.record(AttemptLog(stage, model, "ok", elapsed, parsed.prompt_tokens, parsed.output_tokens,
+                                             parsed.thinking_tokens, parsed.total_tokens, parsed.cached_tokens), estimate)
+                    parsed.failed_attempts = attempts - 1
+                    return parsed
+                budget.record(AttemptLog(stage, model, f"http_{response.status_code}", elapsed))
                 problem = self._error(response, model)
                 if response.status_code not in RETRYABLE_STATUS:
                     raise problem
@@ -115,7 +143,7 @@ class GeminiProvider:
                 error = (LLMQuotaError if quota else LLMUnavailable)(
                     f"Модель {model} не ответила после {attempts} попыток на этапе «{stage}»: {last_problem}.",
                     "Повторите запуск позже (с --resume уже полученные ответы не запрашиваются заново) или укажите "
-                    "другую модель в GEMINI_MODEL / GEMINI_FALLBACK_MODELS. Отчёт не сформирован.",
+                    "другую модель в GEMINI_MODEL / GEMINI_FALLBACK_MODELS.",
                 )
                 error.attempts = attempts  # type: ignore[attr-defined]
                 raise error
@@ -158,6 +186,7 @@ class GeminiProvider:
             output_tokens=usage.get("candidatesTokenCount"),
             thinking_tokens=usage.get("thoughtsTokenCount"),
             total_tokens=usage.get("totalTokenCount"),
+            cached_tokens=usage.get("cachedContentTokenCount"),
             attempts=attempts,
         )
 
@@ -177,8 +206,8 @@ class GeminiProvider:
                 f"Сервис Gemini отклонил ключ (HTTP {status}): {message}",
                 "Проверьте GEMINI_API_KEY в .env: ключ должен быть действующим ключом Google AI Studio.",
             )
-        if status == 404:
-            return ConfigError(
+        if status == 404:  # not a configuration stop: the fallback chain (or the stop logic) decides what happens next
+            return LLMUnavailable(
                 f"Модель «{model}» не найдена или недоступна для этого ключа (HTTP 404).",
                 "Укажите в GEMINI_MODEL доступную модель; список — в Google AI Studio.",
             )
@@ -200,6 +229,15 @@ class GeminiProvider:
             f"Сервис Gemini отклонил запрос (HTTP {status}): {message}",
             "Проверьте имя модели и параметры; при ошибке схемы сообщите разработчикам агента.",
         )
+
+
+def _usage_of(response: httpx.Response) -> dict:
+    try:
+        data = response.json()
+    except ValueError:
+        return {}
+    usage = data.get("usageMetadata") if isinstance(data, dict) else None
+    return usage if isinstance(usage, dict) else {}
 
 
 def _retry_delay(details: list) -> float | None:

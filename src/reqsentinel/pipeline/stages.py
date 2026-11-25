@@ -1,24 +1,73 @@
-"""Semantic review stages: each requirement individually, then the requirement set as a whole."""
+"""Review stages: each requirement individually, then focused passes over the requirement set.
+
+Set-level analysis is an explicit, bounded workflow instead of one request:
+- set_acceptance — every acceptance criterion against the rules that determine its result;
+- set_logic — conflicts between rules; numbers, units, time semantics, states and terminology;
+- set_interface — the interface contract and its fit with the rest of the document (only if one exists);
+- set_review — omissions, traceability and the set criteria assessments.
+Deterministic candidate generation (relationship model, facts, rule observations) tells each pass what to
+examine first; every pass records its coverage, so a dimension is never skipped silently.
+"""
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+
+from ..analysis.facts import DocumentFacts
+from ..analysis.graph import RelationshipModel
+from ..analysis.rules import Relation, _fmt
+from ..errors import BudgetExceeded, LLMError, LLMOutputError, LLMQuotaError, LLMUnavailable, ReqSentinelError
 from ..llm.base import StructuredClient
 from ..models import (
+    AnalysisPass,
     Block,
+    Category,
     CriterionAssessment,
     Document,
     Finding,
+    PassStatus,
     Requirement,
+    RequirementKind,
     RequirementReview,
+    SourceSpan,
     Status,
 )
 from ..rubric import INDIVIDUAL_IDS, SET_IDS
-from .prompts import SYSTEM, review_prompt, set_review_prompt
-from .verify import LOW_CONFIDENCE, out_of_scope_candidate, verify_requirement_finding, verify_set_finding
-from .wire import WireReview, WireSetReview
+from ..textnorm import shorten
+from .prompts import (
+    SYSTEM,
+    acceptance_prompt,
+    inert_line,
+    interface_prompt,
+    logic_prompt,
+    review_prompt,
+    set_review_prompt,
+)
+from .severity import LOW_CONFIDENCE
+from .verify import BlockOwners, out_of_scope_candidate, verify_requirement_finding, verify_set_finding
+from .wire import (
+    Aspect,
+    Dimension,
+    WireAcceptanceReview,
+    WireInterfaceReview,
+    WireLogicReview,
+    WireReview,
+    WireSetReview,
+)
 
 FULL_CONTEXT_CHAR_LIMIT = 120_000  # documents up to this size are always shown to the model in full
 NO_PROOF_NOTE = "(Замечание модели без подтверждённой цитаты: нарушением не считается, требует взгляда человека.)"
 NOT_REVIEWED_NOTE = "Модель не вернула оценку по этому требованию — проверка не выполнена."
+STOP_ERRORS = (LLMQuotaError, LLMUnavailable, BudgetExceeded)
+MAX_PAIRS = 25
+MAX_FACT_LINES = 60
+
+
+@dataclass
+class PassResult:
+    record: AnalysisPass
+    candidates: list[Finding] = field(default_factory=list)
+    assessments: list[CriterionAssessment] = field(default_factory=list)
+    error: ReqSentinelError | None = None
 
 
 def _context_blocks(document: Document, batch: list[Requirement]) -> list[Block] | None:
@@ -30,17 +79,25 @@ def _context_blocks(document: Document, batch: list[Requirement]) -> list[Block]
     return [block for block in document.blocks if block.section_id in sections or block.section_id is None]
 
 
-def review_requirements(client: StructuredClient, document: Document, requirements: list[Requirement],
-                        batch_size: int) -> tuple[list[RequirementReview], list[Finding], list[str]]:
+def review_requirements(client: StructuredClient, document: Document, requirements: list[Requirement], batch_size: int,
+                        owners: BlockOwners | None = None) -> tuple[list[RequirementReview], list[Finding], list[str], ReqSentinelError | None]:
     by_id = {requirement.id: requirement for requirement in requirements}
     model_status: dict[tuple[str, str], Status] = {}
     candidates: list[Finding] = []
     problems: list[str] = []
+    stopped: ReqSentinelError | None = None
     for start in range(0, len(requirements), batch_size):
         batch = requirements[start:start + batch_size]
         stage = f"review_{start // batch_size + 1:02d}"
-        wire = client.call(stage, SYSTEM, review_prompt(document, _context_blocks(document, batch), batch, requirements),
-                           WireReview)
+        try:
+            wire = client.call(stage, SYSTEM, review_prompt(document, _context_blocks(document, batch), batch, requirements),
+                               WireReview)
+        except STOP_ERRORS as exc:
+            stopped = exc
+            break
+        except LLMError as exc:  # blocked prompt, SAFETY/RECITATION, HTTP 400/413, schema failure: this batch only
+            problems.append(f"Этап {stage} не выполнен: {exc.message}")
+            continue
         batch_ids = {requirement.id for requirement in batch}
         for entry in wire.reviews:
             requirement_id = entry.requirement_id.strip()
@@ -53,12 +110,14 @@ def review_requirements(client: StructuredClient, document: Document, requiremen
                     item, f"Модель дала замечание по требованию «{item.requirement_id.strip()[:40]}», которого не было в "
                           f"запрошенной группе ({stage}) — кандидат не рассматривался."))
                 continue
-            candidates.append(verify_requirement_finding(document, item, by_id, {}))
+            finding = verify_requirement_finding(document, item, by_id, owners or {})
+            finding.found_by = "review_each"
+            candidates.append(finding)
 
     reviews: list[RequirementReview] = []
     for requirement in requirements:
         reviewed = (requirement.id, INDIVIDUAL_IDS[0]) in model_status
-        if not reviewed:
+        if not reviewed and stopped is None:
             problems.append(f"Требование {requirement.id} не получило оценки модели.")
         assessments = [
             CriterionAssessment(criterion=criterion, status=Status.UNCERTAIN,
@@ -67,34 +126,232 @@ def review_requirements(client: StructuredClient, document: Document, requiremen
             for criterion in INDIVIDUAL_IDS
         ]
         reviews.append(RequirementReview(requirement_id=requirement.id, assessments=assessments, reviewed=reviewed))
-    return reviews, candidates, problems
+    if stopped is not None:
+        missing = sum(not review.reviewed for review in reviews)
+        problems.append(f"Проверка отдельных требований остановлена ({stopped.code}): без оценки осталось {missing} требований.")
+    return reviews, candidates, problems, stopped
 
 
-def review_set(client: StructuredClient, document: Document,
-               requirements: list[Requirement]) -> tuple[list[CriterionAssessment], list[Finding], list[str]]:
+# --------------------------------------------------------------------------- context for the passes
+
+
+def _label(requirement: Requirement) -> str:
+    return f"{requirement.id} ({inert_line(requirement.original_id)})" if requirement.original_id else requirement.id
+
+
+def fact_lines(document: Document, facts: DocumentFacts, relations: list[Relation], block_ids: set[str] | None = None) -> list[str]:
+    lines: list[str] = []
+    for block in document.blocks:
+        if block_ids is not None and block.id not in block_ids:
+            continue
+        local = facts.by_block(block.id)
+        parts: list[str] = []
+        money = [q for q in local["quantities"] if q.kind != "plain"]
+        if money:
+            parts.append("величины: " + ", ".join(block.text[q.start:q.end] for q in money[:8]))
+        if local["ranges"]:
+            parts.append("диапазоны: " + ", ".join(f"{_fmt(r.low)}–{_fmt(r.high)}" for r in local["ranges"][:4]))
+        for fact in local["text"][:4]:
+            parts.append(("время" if fact.kind == "temporal" else "частота") + f": «{fact.text}»")
+        for fact in local["transitions"][:4]:
+            parts.append(f"статусы: {fact.source}" + (f" → {fact.target}" if fact.target else "") + f" ({fact.polarity})")
+        if parts:
+            lines.append(f"[{block.id}] " + "; ".join(parts))
+    for relation in relations:
+        if block_ids is None or set(relation.block_ids) & block_ids:
+            lines.append(f"[{', '.join(relation.block_ids)}] проверено кодом: {relation.text}")
+    return lines[:MAX_FACT_LINES]
+
+
+def _record(pass_id: str, title: str, method: str, status: PassStatus, **extra) -> AnalysisPass:
+    return AnalysisPass(id=pass_id, title=title, method=method, status=status, **extra)
+
+
+def _run(client: StructuredClient, stage: str, prompt: str, wire_type, record: AnalysisPass):
+    try:
+        return client.call(stage, SYSTEM, prompt, wire_type), None
+    except STOP_ERRORS as exc:
+        record.status = PassStatus.FAILED
+        record.reason = f"Обращение к модели не выполнено ({exc.code}): {exc.message}"
+        return None, exc
+    except LLMError as exc:  # only this pass fails; the run continues
+        record.status = PassStatus.FAILED
+        record.reason = (f"Ответ модели не прошёл проверку схемы: {exc.message}" if isinstance(exc, LLMOutputError)
+                         else f"Модель не вернула ответ на этом этапе ({exc.code}): {exc.message}")
+        return None, None
+
+
+def _coverage_note(record: AnalysisPass) -> None:
+    """A pass that ran but did not confirm every unit it was given says so — partial coverage is never silent."""
+    if record.units_total and record.units_checked is not None and record.units_checked < record.units_total:
+        record.notes.insert(0, f"Модель подтвердила проверку {record.units_checked} из {record.units_total} "
+                               f"{record.unit_name}; остальные не подтверждены.")
+
+
+def _set_candidates(document, wire_findings, requirements, owners, pass_id) -> list[Finding]:
     by_id = {requirement.id: requirement for requirement in requirements}
-    block_owner = {block_id: requirement.id for requirement in requirements for block_id in requirement.block_ids}
-    wire = client.call("set_review", SYSTEM, set_review_prompt(document, requirements), WireSetReview)
-    candidates = [verify_set_finding(document, item, by_id, block_owner) for item in wire.findings]
+    found = []
+    for item in wire_findings:
+        finding = verify_set_finding(document, item, by_id, owners)
+        finding.found_by = pass_id
+        found.append(finding)
+    return found
+
+
+def acceptance_pass(client, document, requirements, model: RelationshipModel, facts, relations, owners) -> PassResult:
+    title = "Критерии приёмки против правил"
+    criteria = [requirement for requirement in requirements if requirement.kind is RequirementKind.ACCEPTANCE]
+    if not criteria:
+        return PassResult(_record("set_acceptance", title, "llm", PassStatus.NOT_APPLICABLE,
+                                  reason="В документе нет выделенных критериев приёмки.", unit_name="критериев приёмки",
+                                  units_total=0, units_checked=0))
+    rules = {RequirementKind.FUNCTIONAL, RequirementKind.NON_FUNCTIONAL, RequirementKind.DATA, RequirementKind.CONSTRAINT,
+             RequirementKind.INTEGRATION, RequirementKind.INTERFACE, RequirementKind.UI, RequirementKind.BUSINESS_GOAL}
+    hints = []
+    for criterion in criteria:
+        related = model.related(criterion.id, limit=4, kinds=rules)
+        others = [f"{_label(model.nodes[edge.b if edge.a == criterion.id else edge.a].requirement)} "
+                  f"({'; '.join(edge.reasons) or 'слабая связь'})" for edge in related]
+        hints.append(f"{_label(criterion)} [{', '.join(criterion.block_ids)}]: {shorten(criterion.statement, 140)} | "
+                     f"связанные требования: {', '.join(others) or 'не найдены по тексту — ищите по всему документу'}")
+    blocks = {block_id for requirement in requirements for block_id in requirement.block_ids}
+    record = _record("set_acceptance", title, "llm", PassStatus.DONE, stage="set_acceptance", unit_name="критериев приёмки",
+                     units_total=len(criteria))
+    wire, error = _run(client, "set_acceptance", acceptance_prompt(document, requirements, hints,
+                                                                   fact_lines(document, facts, relations, blocks)),
+                       WireAcceptanceReview, record)
+    if wire is None:
+        return PassResult(record, error=error)
+    known = {criterion.id for criterion in criteria} | {criterion.original_id for criterion in criteria if criterion.original_id}
+    record.units_checked = min(len(criteria), len({check.acceptance_id.strip() for check in wire.checks} & known))
+    unclear = sum(check.follows.value != "yes" for check in wire.checks)
+    if unclear:
+        record.notes.append(f"Критериев, результат которых не выводится из правил или противоречит им: {unclear}.")
+    _coverage_note(record)
+    candidates = _set_candidates(document, wire.findings, requirements, owners, "set_acceptance")
+    record.candidates = len(candidates)
+    return PassResult(record, candidates)
+
+
+def logic_pass(client, document, requirements, model: RelationshipModel, facts, relations, owners) -> PassResult:
+    title = "Согласованность правил, чисел, единиц, времени, статусов и терминов"
+    rules = [requirement for requirement in requirements
+             if requirement.kind not in (RequirementKind.ACCEPTANCE, RequirementKind.BUSINESS_GOAL)]
+    if len(rules) < 2:
+        return PassResult(_record("set_logic", title, "llm+rules", PassStatus.NOT_APPLICABLE,
+                                  reason="Меньше двух требований — сравнивать нечего.", unit_name="пар требований",
+                                  units_total=0, units_checked=0))
+    ids = {requirement.id for requirement in rules}
+    edges = [edge for edge in model.edges if edge.a in ids and edge.b in ids][:MAX_PAIRS]
+    pairs = [f"{_label(model.nodes[edge.a].requirement)} ↔ {_label(model.nodes[edge.b].requirement)}: "
+             f"{'; '.join(edge.reasons) or 'связь по тексту'}" for edge in edges]
+    blocks = {block_id for requirement in requirements for block_id in requirement.block_ids}
+    record = _record("set_logic", title, "llm+rules", PassStatus.DONE, stage="set_logic", unit_name="пар требований",
+                     units_total=len(edges))
+    wire, error = _run(client, "set_logic", logic_prompt(document, requirements, pairs,
+                                                         fact_lines(document, facts, relations, blocks)),
+                       WireLogicReview, record)
+    if wire is None:
+        return PassResult(record, error=error)
+    given = {frozenset((edge.a, edge.b)) for edge in edges}
+    answered = {frozenset((check.first.strip(), check.second.strip())) for check in wire.pairs}
+    record.units_checked = len(given & answered)
+    checked = {entry.dimension for entry in wire.dimensions if entry.checked}
+    missing = [dimension.value for dimension in Dimension if dimension not in checked]
+    if missing:
+        record.notes.append("Модель не отметила проверку измерений: " + ", ".join(missing) + ".")
+    conflicts = sum(check.relation.value in ("conflict", "unclear") for check in wire.pairs)
+    if conflicts:
+        record.notes.append(f"Пар с конфликтом или неясным взаимодействием: {conflicts}.")
+    _coverage_note(record)
+    candidates = _set_candidates(document, wire.findings, requirements, owners, "set_logic")
+    record.candidates = len(candidates)
+    return PassResult(record, candidates)
+
+
+def interface_pass(client, document, requirements, facts: DocumentFacts, owners) -> PassResult:
+    title = "Контракт интерфейса (API) и его соответствие остальному документу"
+    interface_kinds = (RequirementKind.INTERFACE, RequirementKind.INTEGRATION)
+    if not facts.has_api and not any(requirement.kind is RequirementKind.INTERFACE for requirement in requirements):
+        return PassResult(_record("set_interface", title, "llm+rules", PassStatus.NOT_APPLICABLE,
+                                  reason="В документе нет описания интерфейса (методов, параметров, кодов ответа).",
+                                  unit_name="аспектов контракта", units_total=0, units_checked=0))
+    lines = [f"[{fact.block_id}] метод {fact.method}" + (f" {fact.path}" if fact.path else "") + f" (источник: {fact.source})"
+             for fact in facts.methods]
+    lines += [f"[{fact.block_id}] поле {fact.name}: тип {fact.type_name or '—'}; ограничение: {fact.constraint or '—'}; "
+              f"раздел: {fact.section or '—'}" for fact in facts.fields]
+    codes: dict[str, list[int]] = {}
+    for block_id, code, _, _ in facts.status_codes:
+        codes.setdefault(block_id, []).append(code)
+    lines += [f"[{block_id}] коды ответа: {', '.join(str(code) for code in dict.fromkeys(values))}" for block_id, values in codes.items()]
+    users = [requirement for requirement in requirements if requirement.kind in interface_kinds]
+    lines += [f"{_label(requirement)} опирается на интерфейс: {shorten(requirement.statement, 140)}" for requirement in users]
+    record = _record("set_interface", title, "llm+rules", PassStatus.DONE, stage="set_interface",
+                     unit_name="аспектов контракта", units_total=len(Aspect))
+    wire, error = _run(client, "set_interface", interface_prompt(document, requirements, lines[:MAX_FACT_LINES]),
+                       WireInterfaceReview, record)
+    if wire is None:
+        return PassResult(record, error=error)
+    record.units_checked = len({entry.aspect for entry in wire.aspects})
+    problems = [entry.aspect.value for entry in wire.aspects if entry.status.value == "problem"]
+    if problems:
+        record.notes.append("Аспекты с замечаниями: " + ", ".join(problems) + ".")
+    _coverage_note(record)
+    candidates = _set_candidates(document, wire.findings, requirements, owners, "set_interface")
+    record.candidates = len(candidates)
+    return PassResult(record, candidates)
+
+
+def coverage_pass(client, document, requirements, model: RelationshipModel, uncovered: list[SourceSpan],
+                  observations: list[str], owners) -> PassResult:
+    title = "Полнота, прослеживаемость и критерии набора"
+    criteria = [requirement for requirement in requirements if requirement.kind is RequirementKind.ACCEPTANCE]
+    hints = list(observations)
+    if criteria:
+        checked = {RequirementKind.FUNCTIONAL, RequirementKind.DATA, RequirementKind.INTEGRATION, RequirementKind.INTERFACE}
+        for requirement in requirements:
+            if requirement.kind in checked and not model.related(requirement.id, limit=1, kinds={RequirementKind.ACCEPTANCE}):
+                hints.append(f"{_label(requirement)}: по общим терминам не связано ни с одним критерием приёмки.")
+    hints += [f"[{span.block_id}] текст с обязательством, не выделенный как требование: «{shorten(span.quote, 120)}»"
+              for span in uncovered[:10]]
+    record = _record("set_review", title, "llm", PassStatus.DONE, stage="set_review", unit_name="критериев набора",
+                     units_total=len(SET_IDS))
+    wire, error = _run(client, "set_review", set_review_prompt(document, requirements, hints), WireSetReview, record)
+    if wire is None:
+        assessments = [CriterionAssessment(criterion=criterion, status=Status.UNCERTAIN, note=NOT_REVIEWED_NOTE)
+                       for criterion in SET_IDS]
+        return PassResult(record, assessments=assessments, error=error)
     proposed = {entry.criterion.value: entry for entry in wire.assessments}
-    problems = [f"Критерий набора «{criterion}» не получил оценки модели." for criterion in SET_IDS if criterion not in proposed]
+    record.units_checked = len(proposed)
+    missing = [criterion for criterion in SET_IDS if criterion not in proposed]
+    if missing:
+        record.notes.append("Критерии набора без оценки модели: " + ", ".join(missing) + ".")
     assessments = [
         CriterionAssessment(criterion=criterion, status=Status.UNCERTAIN,
                             model_status=proposed[criterion].status if criterion in proposed else None,
                             note=(proposed[criterion].note.strip() or None) if criterion in proposed else NOT_REVIEWED_NOTE)
         for criterion in SET_IDS
     ]
-    return assessments, candidates, problems
+    _coverage_note(record)
+    candidates = _set_candidates(document, wire.findings, requirements, owners, "set_review")
+    record.candidates = len(candidates)
+    return PassResult(record, candidates, assessments)
 
 
 def settle_statuses(reviews: list[RequirementReview], set_assessments: list[CriterionAssessment],
                     published: list[Finding]) -> None:
-    """Final statuses come from VERIFIED findings; the model's own status is only a starting point."""
+    """Final statuses come from PUBLISHED findings; the model's own status is only a starting point.
+
+    A defect makes the criterion FAIL (UNCERTAIN if the model itself reported low confidence); a question makes
+    it UNCERTAIN; a recommendation does not change the status.
+    """
 
     def settle(assessment: CriterionAssessment, findings: list[Finding], reviewed: bool) -> None:
         assessment.finding_ids = [finding.id for finding in findings]
-        if findings:
-            confident = any((finding.confidence or 0) >= LOW_CONFIDENCE for finding in findings)
+        relevant = [finding for finding in findings if finding.category is not Category.RECOMMENDATION]
+        if relevant:
+            confident = any(finding.category is Category.DEFECT
+                            and (finding.confidence is None or finding.confidence >= LOW_CONFIDENCE) for finding in relevant)
             assessment.status = Status.FAIL if confident else Status.UNCERTAIN
         elif not reviewed or assessment.model_status is None:
             assessment.status = Status.UNCERTAIN

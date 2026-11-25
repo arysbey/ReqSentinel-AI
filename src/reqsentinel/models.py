@@ -32,6 +32,7 @@ class Block(BaseModel):
     line_start: int | None = None
     line_end: int | None = None
     page: int | None = None
+    page_end: int | None = Field(default=None, description="Last page of a paragraph continued across a page break.")
     section_id: str | None = None
     section_path: list[str] = Field(default_factory=list)
     level: int | None = Field(default=None, description="Heading level or list nesting depth.")
@@ -48,6 +49,8 @@ class Block(BaseModel):
 
     def location(self) -> str:
         """Human-readable Russian reference to the place in the source."""
+        if self.page is not None and self.page_end not in (None, self.page):
+            return f"стр. {self.page}, строка {self.line_start} — стр. {self.page_end}, строка {self.line_end}"
         if self.page is not None:
             where = f"стр. {self.page}"
             if self.line_start is not None:
@@ -182,6 +185,35 @@ class Origin(StrEnum):
     RULE = "rule"
 
 
+class Category(StrEnum):
+    """What a published item is: a defect, a question only the owner can settle, or an optional improvement."""
+
+    DEFECT = "defect"
+    QUESTION = "question"
+    RECOMMENDATION = "recommendation"
+
+
+class SemanticVerdict(StrEnum):
+    """Outcome of the semantic check of a candidate whose citations were found in the source."""
+
+    SUPPORTED = "SUPPORTED"
+    CONTRADICTED_BY_SOURCE = "CONTRADICTED_BY_SOURCE"
+    INSUFFICIENT_EVIDENCE = "INSUFFICIENT_EVIDENCE"
+    REQUIRES_CLARIFICATION = "REQUIRES_CLARIFICATION"
+    DUPLICATE = "DUPLICATE"
+    NOT_CHECKED = "NOT_CHECKED"
+
+
+class Impact(BaseModel):
+    """Impact facts from which the code derives severity (see pipeline/severity.py)."""
+
+    conflicting_obligations: bool = False
+    blocks_implementation: bool = False
+    blocks_testing: bool = False
+    customer_or_money_impact: bool = False
+    local_wording_only: bool = False
+
+
 class Evidence(BaseModel):
     block_id: str
     claimed_quote: str = Field(description="Fragment proposed by the model or rule; kept for the audit trail only.")
@@ -197,8 +229,17 @@ class OwnerQuestion(BaseModel):
     acceptance_scenario: str | None = None
 
 
+class SemanticCheck(BaseModel):
+    verdict: SemanticVerdict
+    method: str = Field(description="llm_critic | rule | arithmetic | not_run")
+    reasoning: str | None = None
+    counter_evidence: list[Evidence] = Field(default_factory=list)
+    duplicate_of: str | None = None
+
+
 class Finding(BaseModel):
     id: str = ""
+    candidate_id: str = ""
     scope: Scope
     criterion: str
     type: FindingType
@@ -216,14 +257,26 @@ class Finding(BaseModel):
     verification: Verification = Verification.REJECTED
     verification_notes: list[str] = Field(default_factory=list)
     duplicate: bool = Field(default=False, description="Rejected only because the same claim is already published.")
+    category: Category = Category.DEFECT
+    semantic: SemanticCheck | None = None
+    impact_flags: Impact | None = None
+    model_severity: Severity | None = Field(default=None, description="Severity proposed by the model or rule; advisory only.")
+    severity_basis: str | None = Field(default=None, description="Why the code assigned this severity (Russian).")
+    rule_id: str | None = None
+    found_by: str | None = None
 
     @property
     def verified_spans(self) -> list[SourceSpan]:
         return [item.span for item in self.evidence if item.verified and item.span]
 
     @property
-    def published(self) -> bool:
+    def anchored(self) -> bool:
+        """All published citations exist in the source (anchor verification passed)."""
         return self.verification in (Verification.VERIFIED, Verification.PARTIAL)
+
+    @property
+    def published(self) -> bool:  # kept for callers that predate the semantic check
+        return self.anchored
 
 
 class CriterionAssessment(BaseModel):
@@ -262,14 +315,76 @@ class RunMode(StrEnum):
 class LLMCallRecord(BaseModel):
     stage: str
     model: str
-    attempts: int
+    attempts: int = Field(description="Requests sent to the service for this call, failed ones included.")
     duration_s: float
+    source: str = Field(default="live", description="live | mock | replay | resumed")
+    failed_attempts: int = 0
     prompt_tokens: int | None = None
     output_tokens: int | None = None
     thinking_tokens: int | None = None
     total_tokens: int | None = None
+    cached_tokens: int | None = None
     repaired: bool = False
     resumed: bool = False
+    failed: bool = False
+    error: str | None = None
+
+
+class StageUsage(BaseModel):
+    stage_group: str
+    calls: int = 0
+    attempts: int = 0
+    failed_attempts: int = 0
+    duration_s: float = 0.0
+    total_tokens: int | None = 0
+
+
+class UsageSummary(BaseModel):
+    """API usage of one run. Observed numbers come from the service; nothing here is estimated unless named so."""
+
+    fresh_attempts: int = 0
+    fresh_failed_attempts: int = 0
+    fresh_successful_calls: int = 0
+    fresh_prompt_tokens: int = 0
+    fresh_output_tokens: int = 0
+    fresh_thinking_tokens: int = 0
+    fresh_total_tokens: int = 0
+    fresh_cached_tokens: int = 0
+    fresh_usage_complete: bool = True
+    estimated_tokens_without_usage: int = 0
+    resumed_calls: int = 0
+    resumed_total_tokens: int = 0
+    replayed_calls: int = 0
+    replayed_total_tokens: int = 0
+    mock_calls: int = 0
+    max_requests: int = 0
+    max_total_tokens: int = 0
+    budget_exhausted: bool = False
+    fallback_events: list[str] = Field(default_factory=list)
+    by_stage: list[StageUsage] = Field(default_factory=list)
+
+
+class PassStatus(StrEnum):
+    DONE = "done"
+    NOT_APPLICABLE = "not_applicable"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+
+
+class AnalysisPass(BaseModel):
+    """Coverage record of one analysis dimension; a dimension is never silently skipped."""
+
+    id: str
+    title: str
+    method: str = Field(description="llm | rules | llm+rules")
+    status: PassStatus
+    reason: str | None = None
+    stage: str | None = None
+    unit_name: str | None = None
+    units_total: int | None = None
+    units_checked: int | None = None
+    candidates: int = 0
+    notes: list[str] = Field(default_factory=list)
 
 
 class RunPassport(BaseModel):
@@ -293,6 +408,7 @@ class RunPassport(BaseModel):
     status: str = "COMPLETED"
     incomplete_reasons: list[str] = Field(default_factory=list)
     resumed_calls: int = 0
+    usage: UsageSummary | None = None
 
 
 class Summary(BaseModel):
@@ -300,7 +416,9 @@ class Summary(BaseModel):
 
     requirements_total: int = 0
     requirements_with_violations: int = 0
-    findings_total: int = 0
+    findings_total: int = Field(default=0, description="Published verified DEFECTS (questions and recommendations excluded).")
+    questions_total: int = 0
+    recommendations_total: int = 0
     findings_by_severity: dict[str, int] = Field(default_factory=dict)
     findings_by_type: dict[str, int] = Field(default_factory=dict)
     findings_requirement_scope: int = 0
@@ -320,15 +438,18 @@ class Summary(BaseModel):
 class AnalysisRun(BaseModel):
     model_config = ConfigDict(use_enum_values=False)
 
-    schema_version: str = "1.0"
+    schema_version: str = "2.0"
     passport: RunPassport
     document: Document
     block_roles: dict[str, BlockRole] = Field(default_factory=dict)
     requirements: list[Requirement] = Field(default_factory=list)
     reviews: list[RequirementReview] = Field(default_factory=list)
     set_assessments: list[CriterionAssessment] = Field(default_factory=list)
-    findings: list[Finding] = Field(default_factory=list, description="Published, evidence-verified findings.")
+    findings: list[Finding] = Field(default_factory=list, description="Published items of every category, verified.")
     rejected_findings: list[Finding] = Field(default_factory=list)
+    passes: list[AnalysisPass] = Field(default_factory=list)
+    uncovered_normative: list[SourceSpan] = Field(default_factory=list,
+                                                  description="Normative-looking text that no extracted requirement covers.")
     summary: Summary = Field(default_factory=Summary)
     readiness: ReadinessDecision | None = None
     llm_calls: list[LLMCallRecord] = Field(default_factory=list)

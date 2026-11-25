@@ -1,0 +1,199 @@
+{
+  "document": "heldout/card-lifecycle.md",
+  "clean": false,
+  "defects": [
+    {
+      "id": "D1",
+      "family": "conflict",
+      "types": [
+        "contradiction",
+        "inconsistency"
+      ],
+      "category": "defect",
+      "severity_at_least": "major",
+      "min_locations": 2,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "Статус «Закрыта» является конечным: карта в этом статусе не может быть разблокирована или возвращена в работу"
+        },
+        {
+          "quote": "может вернуть закрытую карту в статус «Активна» в течение 30 дней после закрытия"
+        },
+        {
+          "quote": "Допустимые переходы: «Активна» → «Заблокирована»"
+        }
+      ],
+      "summary": "БЛ-5 объявляет «Закрыта» конечным статусом, БЛ-6 возвращает закрытую карту в «Активна», а перечень переходов раздела 1 такого перехода не содержит."
+    },
+    {
+      "id": "D2",
+      "family": "conflict",
+      "types": [
+        "contradiction",
+        "inconsistency"
+      ],
+      "category": "defect",
+      "severity_at_least": "major",
+      "min_locations": 2,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "не более 3 раз в сутки"
+        },
+        {
+          "quote": "Максимум самостоятельных разблокировок в сутки"
+        },
+        {
+          "quote": "Четвёртая разблокировка за сутки"
+        }
+      ],
+      "summary": "Лимит самостоятельных разблокировок: 3 в сутки в БЛ-4 и 5 в таблице параметров."
+    },
+    {
+      "id": "D3",
+      "family": "missing",
+      "types": [
+        "incomplete",
+        "omission",
+        "unverifiable"
+      ],
+      "category": "defect",
+      "severity_at_least": "major",
+      "min_locations": 1,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "условия срабатывания будут уточнены"
+        }
+      ],
+      "summary": "БЛ-7 не задаёт условий блокировки по подозрению в мошенничестве."
+    },
+    {
+      "id": "D4",
+      "family": "structure",
+      "types": [
+        "not_singular"
+      ],
+      "category": "defect",
+      "severity_at_least": "minor",
+      "min_locations": 1,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "блокирует карту, отправляет клиенту SMS, записывает событие в журнал аудита и уведомляет оператора контакт-центра"
+        }
+      ],
+      "summary": "БЛ-2 объединяет четыре независимых действия."
+    },
+    {
+      "id": "D5",
+      "family": "vague",
+      "types": [
+        "unverifiable",
+        "ambiguity"
+      ],
+      "category": "defect",
+      "severity_at_least": "minor",
+      "min_locations": 1,
+      "optional": true,
+      "locations": [
+        {
+          "quote": "блокировка вступает в силу мгновенно"
+        }
+      ],
+      "summary": "Слово «мгновенно» не имеет измеримой границы (в ПР-1 указано «сразу»)."
+    },
+    {
+      "id": "D6",
+      "family": "missing",
+      "types": [
+        "omission",
+        "incomplete"
+      ],
+      "category": "question",
+      "severity_at_least": "minor",
+      "min_locations": 1,
+      "optional": true,
+      "locations": [
+        {
+          "quote": "заблокированную им самостоятельно"
+        },
+        {
+          "quote": "После трёх неверных вводов PIN подряд карта автоматически блокируется"
+        }
+      ],
+      "summary": "Не указано, кто и как снимает автоматическую блокировку после неверных вводов PIN."
+    }
+  ],
+  "traps": [
+    {
+      "id": "T1",
+      "locations": [
+        {
+          "quote": "блокирует карту 10 марта в 10:00 на 24 часа. Карта автоматически возвращается в статус «Активна» 11 марта в 10:00"
+        }
+      ],
+      "summary": "Пример временной блокировки.",
+      "why_not_a_defect": "24 часа с 10:00 10 марта заканчиваются в 10:00 11 марта."
+    },
+    {
+      "id": "T2",
+      "locations": [
+        {
+          "quote": "параметры сброса счётчика описаны в разделе 4"
+        }
+      ],
+      "summary": "Параметры счётчика PIN вынесены в раздел 4.",
+      "why_not_a_defect": "Информация определена в другом разделе со ссылкой."
+    },
+    {
+      "id": "T3",
+      "locations": [
+        {
+          "quote": "Это решение принято намеренно: в IVR невозможно надёжно подтвердить личность клиента"
+        }
+      ],
+      "summary": "Блокировка через IVR недоступна.",
+      "why_not_a_defect": "Решение названо намеренным и обосновано."
+    }
+  ],
+  "requirements": [
+    {
+      "quote": "БЛ-1.**",
+      "original_id": "БЛ-1"
+    },
+    {
+      "quote": "БЛ-2.**",
+      "original_id": "БЛ-2"
+    },
+    {
+      "quote": "БЛ-3.**",
+      "original_id": "БЛ-3"
+    },
+    {
+      "quote": "БЛ-4.**",
+      "original_id": "БЛ-4"
+    },
+    {
+      "quote": "БЛ-5.**",
+      "original_id": "БЛ-5"
+    },
+    {
+      "quote": "БЛ-6.**",
+      "original_id": "БЛ-6"
+    },
+    {
+      "quote": "БЛ-7.**",
+      "original_id": "БЛ-7"
+    },
+    {
+      "quote": "БЛ-8.**",
+      "original_id": "БЛ-8"
+    },
+    {
+      "quote": "БЛ-9.**",
+      "original_id": "БЛ-9"
+    }
+  ]
+}
