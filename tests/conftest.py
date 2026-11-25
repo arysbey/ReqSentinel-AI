@@ -1,0 +1,153 @@
+"""Shared test helpers. Unit tests never call a real model: they use `MockProvider` with scripted answers."""
+from __future__ import annotations
+
+import io
+from pathlib import Path
+
+import pytest
+
+from reqsentinel.config import Settings
+from reqsentinel.llm.mock import MockProvider
+
+FIXTURES = Path(__file__).parent / "fixtures"
+PASS_ALL = {name: "PASS" for name in ("necessary", "appropriate", "unambiguous", "complete", "singular", "feasible",
+                                      "verifiable", "correct", "conforming")}
+
+
+def pytest_addoption(parser):
+    parser.addoption("--run-live", action="store_true", default=False, help="выполнить тесты с реальными вызовами LLM")
+
+
+def pytest_collection_modifyitems(config, items):
+    if config.getoption("--run-live"):
+        return
+    skip = pytest.mark.skip(reason="живые тесты запускаются только с --run-live")
+    for item in items:
+        if "live" in item.keywords:
+            item.add_marker(skip)
+
+
+@pytest.fixture
+def settings() -> Settings:
+    return Settings(api_key="test-key-not-real", min_interval_s=0, max_retries=2, review_batch_size=4)
+
+
+def cashback_answers(stage: str, system: str, prompt: str) -> dict:
+    """Scripted model answers for tests/fixtures/loyalty_cashback.md, including deliberately bad candidates."""
+    if stage == "extract":
+        return {
+            "requirements": [
+                {"block_ids": ["B004"], "original_id": None, "kind": "business_goal", "statement": "Начислять кэшбэк за покупки по карте."},
+                {"block_ids": ["B006"], "original_id": "FR-1", "kind": "functional", "statement": "Кэшбэк 1 % от суммы покупки."},
+                {"block_ids": ["B007"], "original_id": "FR-2", "kind": "functional", "statement": "Кэшбэк начисляется быстро."},
+                {"block_ids": ["B008"], "original_id": "FR-3", "kind": "functional", "statement": "Лимит кэшбэка 5 000 ₸ в месяц."},
+                {"block_ids": ["B009"], "original_id": "FR-9", "kind": "functional", "statement": "Кэшбэк за месяц не ограничен."},
+                {"block_ids": ["B011"], "original_id": None, "kind": "non_functional", "statement": "Сервис должен быть удобным."},
+                {"block_ids": ["B014"], "original_id": None, "kind": "acceptance_criterion", "statement": "Покупка 10 000 ₸ даёт 100 ₸ кэшбэка."},
+                {"block_ids": ["B999"], "original_id": None, "kind": "functional", "statement": "Выдуманное требование."},
+            ],
+            "other_blocks": [{"block_id": "B002", "role": "context"}],
+        }
+    if stage.startswith("review_"):
+        asked = [line.split('"')[1] for line in prompt.splitlines() if line.startswith("<requirement id=")]
+        batch = prompt.split("individually: ", 1)[1].split(".", 1)[0].split(", ")
+        assert set(batch) <= set(asked)
+        reviews, findings = [], []
+        for requirement_id in batch:
+            statuses = dict(PASS_ALL)
+            if requirement_id == "REQ-003":  # FR-2 "быстро": a properly evidenced finding
+                statuses["verifiable"] = "FAIL"
+                findings.append({
+                    "requirement_id": "REQ-003", "criterion": "verifiable", "type": "unverifiable", "severity": "major",
+                    "title": "Срок начисления не измерим", "explanation": "Слово «быстро» не задаёт проверяемого срока.",
+                    "evidence": [{"block_id": "B007", "quote": "начисляется  быстро после покупки"}],
+                    "impact": "Тестировщик не может определить критерий прохождения.", "suggestion": "Указать срок в секундах.",
+                    "owner_question": {"question": "За какое время должен начисляться кэшбэк?", "options": ["5 секунд", "1 минута"],
+                                       "acceptance_scenario": "Провести покупку и замерить время до начисления."},
+                    "confidence": 0.9,
+                })
+            if requirement_id == "REQ-002":  # fabricated quotation: must be rejected
+                statuses["correct"] = "FAIL"
+                findings.append({
+                    "requirement_id": "REQ-002", "criterion": "correct", "type": "incorrect", "severity": "critical",
+                    "title": "Выдуманная цитата", "explanation": "Этого текста нет в документе.",
+                    "evidence": [{"block_id": "B006", "quote": "кэшбэк составляет 15 % от суммы"}],
+                    "impact": "—", "suggestion": "—", "owner_question": None, "confidence": 0.9,
+                })
+            if requirement_id == "REQ-006":  # right quote, wrong block id: must be re-anchored
+                statuses["verifiable"] = "FAIL"
+                findings.append({
+                    "requirement_id": "REQ-006", "criterion": "verifiable", "type": "unverifiable", "severity": "minor",
+                    "title": "«Удобный» не проверяется", "explanation": "Субъективная характеристика без метрики.",
+                    "evidence": [{"block_id": "B002", "quote": "Сервис кэшбэка должен быть удобным"}],
+                    "impact": "Нет критерия приёмки.", "suggestion": "Задать метрику.", "owner_question": None, "confidence": 0.4,
+                })
+            reviews.append({"requirement_id": requirement_id, "statuses": statuses})
+        return {"reviews": reviews, "findings": findings}
+    if stage == "set_review":
+        return {
+            "assessments": [
+                {"criterion": "set_consistent", "status": "FAIL", "note": "Есть противоречие по лимиту."},
+                {"criterion": "set_complete", "status": "FAIL", "note": "Не описаны возвраты."},
+                {"criterion": "set_feasible", "status": "PASS", "note": "Осуществимо."},
+                {"criterion": "set_comprehensible", "status": "PASS", "note": "Понятно."},
+                {"criterion": "set_validatable", "status": "PASS", "note": "Есть критерий приёмки."},
+                {"criterion": "set_traceable", "status": "PASS", "note": "Идентификаторы есть."},
+                {"criterion": "set_ranked", "status": "NOT_APPLICABLE", "note": "Приоритеты не требуются."},
+                {"criterion": "set_modifiable", "status": "PASS", "note": "Дублирования нет."},
+            ],
+            "findings": [
+                {"criterion": "set_consistent", "type": "contradiction", "severity": "critical",
+                 "title": "Лимит кэшбэка задан и отменён", "explanation": "FR-3 вводит месячный лимит, FR-4 его отрицает.",
+                 "requirement_ids": ["REQ-004", "REQ-404"],
+                 "evidence": [{"block_id": "B008", "quote": "Максимальный кэшбэк за календарный месяц составляет 5 000 ₸"},
+                              {"block_id": "B009", "quote": "Кэшбэк за месяц не ограничен"}],
+                 "inspected_scope": None, "impact": "Невозможно реализовать оба правила.", "suggestion": "Оставить одно правило.",
+                 "owner_question": {"question": "Действует ли месячный лимит кэшбэка?", "options": ["Да, 5 000 ₸", "Нет"],
+                                    "acceptance_scenario": "Набрать покупок на 600 000 ₸ и проверить начисление."},
+                 "confidence": 0.95},
+                {"criterion": "set_consistent", "type": "contradiction", "severity": "critical",
+                 "title": "Противоречие с одной цитатой", "explanation": "Заявлено противоречие, но место указано одно.",
+                 "requirement_ids": ["REQ-002"], "evidence": [{"block_id": "B006", "quote": "1 % от суммы каждой покупки"}],
+                 "inspected_scope": None, "impact": "—", "suggestion": "—", "owner_question": None, "confidence": 0.8},
+                {"criterion": "set_complete", "type": "omission", "severity": "major",
+                 "title": "Не описан возврат покупки", "explanation": "Нет правила для кэшбэка при возврате покупки.",
+                 "requirement_ids": ["REQ-002"], "evidence": [{"block_id": "B006", "quote": "от суммы каждой покупки"}],
+                 "inspected_scope": None, "impact": "Кэшбэк может остаться после возврата.", "suggestion": "Добавить правило возврата.",
+                 "owner_question": None, "confidence": 0.7},
+            ],
+        }
+    raise AssertionError(f"unexpected stage {stage}")
+
+
+@pytest.fixture
+def cashback_provider() -> MockProvider:
+    return MockProvider(cashback_answers)
+
+
+def make_pdf(pages: list[list[tuple[str, int]]], password: str | None = None) -> bytes:
+    """Build a small text PDF with pypdf: each page is a list of (line, font size). Latin text only (Helvetica)."""
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+    writer = PdfWriter()
+    font = DictionaryObject({NameObject("/Type"): NameObject("/Font"), NameObject("/Subtype"): NameObject("/Type1"),
+                             NameObject("/BaseFont"): NameObject("/Helvetica"), NameObject("/Encoding"): NameObject("/WinAnsiEncoding")})
+    font_ref = writer._add_object(font)
+    for lines in pages:
+        page = writer.add_blank_page(width=595, height=842)
+        commands = []
+        y = 800
+        for text, size in lines:
+            escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+            commands.append(f"BT /F1 {size} Tf 1 0 0 1 50 {y} Tm ({escaped}) Tj ET")
+            y -= size + 8
+        stream = DecodedStreamObject()
+        stream.set_data("\n".join(commands).encode("latin-1"))
+        page[NameObject("/Contents")] = writer._add_object(stream)
+        page[NameObject("/Resources")] = DictionaryObject({NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref})})
+    if password:
+        writer.encrypt(password)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()

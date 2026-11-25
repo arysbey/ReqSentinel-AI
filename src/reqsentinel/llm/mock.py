@@ -1,0 +1,67 @@
+"""Non-live providers. They are for tests and replays only and are always labelled as such in the report."""
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from pathlib import Path
+
+from ..errors import LLMError
+from ..models import RunMode
+from .base import RawResponse, request_hash
+
+Handler = Callable[[str, str, str], "str | dict"]
+
+
+class MockProvider:
+    """Answers come from a Python callable `(stage, system, prompt) -> dict | str`. Never used for real reports."""
+
+    name = "mock (тестовая заглушка, не LLM)"
+    mode = RunMode.MOCK
+
+    def __init__(self, handler: Handler, model: str = "mock-model"):
+        self.model = model
+        self._handler = handler
+        self.calls: list[tuple[str, str, str]] = []
+
+    def generate(self, *, stage: str, system: str, prompt: str, schema: dict) -> RawResponse:
+        self.calls.append((stage, system, prompt))
+        answer = self._handler(stage, system, prompt)
+        text = answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)
+        return RawResponse(text=text, model_version=self.model, prompt_tokens=0, output_tokens=0, total_tokens=0)
+
+
+class ReplayProvider:
+    """Replays the raw answers recorded in a trace directory of an earlier LIVE run.
+
+    A recorded answer is used only when the request (model, system prompt, user prompt) is byte-identical
+    to the recorded one; anything else is an error, never a silent substitution.
+    """
+
+    mode = RunMode.REPLAY
+
+    def __init__(self, trace_dir: Path):
+        self._answers: dict[str, dict] = {}
+        self.model = "unknown"
+        files = sorted(trace_dir.glob("*.json")) if trace_dir.is_dir() else []
+        if not files:
+            raise LLMError(f"В каталоге трассировки нет записей: {trace_dir}", "Укажите каталог трассировки живого прогона.")
+        for file in files:
+            record = json.loads(file.read_text(encoding="utf-8"))
+            if record.get("mode") != str(RunMode.LIVE) or record.get("validation_error"):
+                continue
+            self._answers[record["request_sha256"]] = record
+            self.model = record.get("model", self.model)
+        self.name = f"replay записи живого прогона ({trace_dir.name})"
+
+    def generate(self, *, stage: str, system: str, prompt: str, schema: dict) -> RawResponse:
+        record = self._answers.get(request_hash(self.model, system, prompt))
+        if record is None:
+            raise LLMError(
+                f"В записи нет ответа для этапа «{stage}»: запрос отличается от записанного.",
+                "Replay возможен только для того же документа, той же версии агента и тех же параметров "
+                "(например, REQSENTINEL_REVIEW_BATCH). Выполните живой прогон.",
+            )
+        usage = record.get("usage") or {}
+        return RawResponse(text=record["response_text"], model_version=record.get("model_version"),
+                           prompt_tokens=usage.get("prompt"), output_tokens=usage.get("output"),
+                           thinking_tokens=usage.get("thinking"), total_tokens=usage.get("total"))

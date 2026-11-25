@@ -1,0 +1,47 @@
+[project]
+name = "reqsentinel"
+version = "0.1.0"
+description = "ReqSentinel AI — проверка качества требований до начала разработки (BCC-HUB × MNU FinTech Hackathon 2026)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pydantic>=2.9,<3",
+    "httpx>=0.27,<1",
+    "markdown-it-py>=3.0,<5",
+    "pypdf>=5.0,<7",
+]
+
+[project.scripts]
+reqsentinel = "reqsentinel.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/reqsentinel"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --basetemp=.cache/pytest-tmp"
+markers = [
+    "live: реальные обращения к LLM (расходуют квоту; запускаются только с --run-live)",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S105", "S106"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S105", "S106"]  # test-only dummy credentials

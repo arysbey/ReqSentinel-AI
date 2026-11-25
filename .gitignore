@@ -1,0 +1,29 @@
+# --- секреты и локальное состояние (никогда не коммитить) ---
+.env
+.env.*
+!.env.example
+/.claude-profile/
+/.claude/settings.local.json
+
+# --- материалы организаторов и черновики сдачи хранятся локально ---
+/inputs/
+/submission/
+/artifacts/
+/review-bundle/
+
+# --- окружение и кэши ---
+/.venv/
+/.cache/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+/dist/
+/build/
+
+# --- редакторы и ОС ---
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
