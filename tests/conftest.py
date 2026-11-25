@@ -14,6 +14,11 @@ PASS_ALL = {name: "PASS" for name in ("necessary", "appropriate", "unambiguous",
                                       "verifiable", "correct", "conforming")}
 
 
+def pytest_configure(config):
+    """`--basetemp=.cache/pytest-tmp` needs its parent to exist; a fresh clone has no .cache directory yet."""
+    (Path(config.rootpath) / ".cache").mkdir(exist_ok=True)
+
+
 def pytest_addoption(parser):
     parser.addoption("--run-live", action="store_true", default=False, help="выполнить тесты с реальными вызовами LLM")
 

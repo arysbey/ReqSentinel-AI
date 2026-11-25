@@ -29,7 +29,7 @@ from .extract import span_for
 from .wire import WireEvidence, WireFinding, WireOwnerQuestion, WireSetFinding
 
 PAIR_TYPES = {FindingType.CONTRADICTION, FindingType.INCONSISTENCY}
-MIN_QUOTE = 8  # normalised characters; shorter quotes are accepted only as a whole block or table cell
+MIN_QUOTE = 6  # normalised characters; shorter quotes are accepted only as a whole block or table cell
 MIN_FALLBACK_QUOTE = 12  # normalised characters needed before a quote may be re-attached to another block
 LOW_CONFIDENCE = 0.5
 

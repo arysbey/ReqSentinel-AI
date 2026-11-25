@@ -73,7 +73,7 @@ def test_evidence_must_exist_in_the_cited_block():
     # the published quote is the whole source sentence around the match, never the model's wording
     assert good.verified and good.span.quote == "**FR-2.** Кэшбэк начисляется быстро после покупки." and good.span.location == "строка 12"
 
-    too_short = verify_evidence(document, WireEvidence(block_id="B007", quote="быстро"))
+    too_short = verify_evidence(document, WireEvidence(block_id="B007", quote="после"))
     assert not too_short.verified and "слишком короткая" in too_short.reason
 
     fabricated = verify_evidence(document, WireEvidence(block_id="B007", quote="начисляется за 5 секунд"))

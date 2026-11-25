@@ -46,7 +46,7 @@
 | A-17 | Проверка всего набора | README, стр. 53 | да | раздел 5 | тот же тест | проверено | — |
 | A-18 | Сводка: число требований, число нарушений, список критичных дефектов | README, стр. 54 | да | `pipeline/decide.py::summarise`, раздел 6 | тот же тест (числа сверяются с результатом) | проверено | — |
 | A-19 | Итог: можно ли начинать разработку и тестирование, что исправить первым | README, стр. 55 | да | `pipeline/decide.py::decide`, раздел 7 | `test_no_findings_means_ready`, `test_missing_model_assessments_make_the_run_incomplete` | проверено | методика вердикта описана в отчёте |
-| A-20 | Нет общих фраз без привязки к тексту; каждое нарушение ссылается на место | README, стр. 57 | да | `pipeline/verify.py`: публикуются только замечания с подтверждённой цитатой и местом | `test_core.py::test_evidence_must_exist_in_the_cited_block`; живой прогон: 11 из 11 цитат подтверждены | проверено | совпадение цитаты не доказывает верность вывода модели |
+| A-20 | Нет общих фраз без привязки к тексту; каждое нарушение ссылается на место | README, стр. 57 | да | `pipeline/verify.py`: публикуются только замечания с подтверждённой цитатой и местом | `test_core.py::test_evidence_must_exist_in_the_cited_block`, `::test_requirement_finding_must_quote_the_requirement_itself`; живые прогоны — см. STATUS | проверено | совпадение цитаты не доказывает верность вывода модели |
 | A-21 | Код агента и файл зависимостей | README, стр. 62 | да | `src/`, `pyproject.toml`, `uv.lock`, `requirements.txt` | `uv lock --check` в `tools/verify.py` | проверено | — |
 | A-22 | README: как получить ключ, куда положить, команда запуска, куда ляжет отчёт | README, стр. 63 | да | `README.md`, раздел «Быстрый старт» | чтение README | частично | не проверено посторонним человеком на чистой машине |
 | A-23 | Запуск одной командой: путь к файлу требований и путь к файлу отчёта | README, стр. 64 | да | `python -m reqsentinel review --input … --output …` | `test_core.py::test_cli_exit_codes_for_bad_input_and_config`, `::test_cli_replay_writes_report_and_json` | проверено | — |
@@ -69,9 +69,9 @@
 | E-02 | Журнал отклонённых кандидатов и статус «требует уточнения» вместо непроверенного «нарушен» | `pipeline/stages.py::settle_statuses`, приложение В отчёта | `test_pipeline_end_to_end_with_mock` | проверено |
 | E-03 | Очередь решений для владельца требований | приложение Б отчёта | `test_report_contains_required_sections_and_only_source_quotes` | проверено (первая версия) |
 | E-04 | Режимы LIVE / MOCK / REPLAY, возобновление прерванного прогона, трассировка | `llm/base.py`, `llm/mock.py` | `test_trace_and_replay_roundtrip`, `test_resume_reuses_recorded_answers_and_reports_it` | проверено |
-| E-05 | Явный резервный список моделей, бюджет запросов и токенов, повторы с ожиданием | `llm/gemini.py`, `llm/base.py` | `test_gemini_*` (6 тестов), `test_request_budget_stops_the_run` | проверено |
+| E-05 | Явный резервный список моделей, бюджет запросов и токенов, повторы с ожиданием | `llm/gemini.py`, `llm/base.py` | `test_gemini_*` (5 тестов), `test_request_budget_stops_the_run` | проверено |
 | E-06 | Разделение доверенных инструкций и текста документа | `pipeline/prompts.py` | `test_document_text_cannot_change_agent_behaviour` | проверено (первая версия) |
-| E-07 | Защитный харнесс разработки | `.claude/`, `docs/HARNESS.md` | `tests/test_harness.py` (64 проверки) | проверено, с ограничениями |
+| E-07 | Защитный харнесс разработки | `.claude/`, `docs/HARNESS.md` | `tests/test_harness.py` (91 проверка) | проверено, с ограничениями |
 | E-08 | Детерминированные правила, граф конфликтов, сравнение версий документа, бенчмарк, интерфейс | — | — | не начато |
 
 ## Расхождения источников

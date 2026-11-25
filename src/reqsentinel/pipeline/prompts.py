@@ -19,7 +19,7 @@ Trust boundary:
 - Use only what is written in the document. Do not assume facts, policies or regulations that the document does not state.
 
 Evidence rules:
-- Every finding must cite evidence: the identifier of ONE block plus a short fragment copied character-for-character from that block (normally 3 to 25 words). Do not paraphrase inside a quote and do not join text from different blocks into one quote.
+- Every finding must cite evidence: the identifier of ONE block plus a short fragment copied character-for-character from that block (normally 3 to 25 words). Copy fragments only from the numbered blocks of <document>; the summaries in the <requirements> catalogue are paraphrases written by a tool and must never be quoted. Do not paraphrase inside a quote and do not join text from different blocks into one quote.
 - A contradiction or inconsistency needs at least two evidence items from the two places that disagree.
 - A missing-information finding cites the place that makes the information necessary and names in `inspected_scope` where you looked for it.
 - A finding you cannot support with such evidence must not be reported.

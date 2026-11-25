@@ -1,0 +1,74 @@
+"""Build a review bundle:  python tools/make_review_bundle.py [--report DIR ...]
+
+The bundle is a ZIP with (1) the tracked files of the current commit, (2) the output of tools/verify.py and
+(3) generated reports from the given directories (report.md / report.json only). It never contains the
+environment file, the local Claude profile, organizer inputs, traces, caches or dependency directories, and it
+is scanned for credential-shaped strings before it is kept.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import io
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT_DIR = ROOT / "review-bundle"
+FORBIDDEN_PARTS = (".claude-profile", "inputs", ".venv", ".cache", "node_modules", "__pycache__")
+
+
+def load_guard():
+    spec = importlib.util.spec_from_file_location("project_guard", ROOT / ".claude" / "hooks" / "guard.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--report", type=Path, action="append", default=[], help="directory with a generated report.md / report.json")
+    args = parser.parse_args()
+
+    commit = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    dirty = subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain"], capture_output=True, text=True, check=True).stdout.strip()
+    if dirty:
+        print("Working tree has uncommitted changes; the bundle contains the committed state only.", file=sys.stderr)
+    archive = subprocess.run(["git", "-C", str(ROOT), "archive", "--format=zip", "--prefix=repository/", "HEAD"],
+                             capture_output=True, check=True).stdout
+    python = ROOT / ".venv" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    verify = subprocess.run([str(python if python.exists() else sys.executable), str(ROOT / "tools" / "verify.py")],
+                            cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace")
+
+    OUT_DIR.mkdir(exist_ok=True)
+    target = OUT_DIR / f"reqsentinel-review-{commit}.zip"
+    guard = load_guard()
+    buffer = io.BytesIO(archive)
+    with zipfile.ZipFile(buffer, "a", zipfile.ZIP_DEFLATED) as bundle:
+        bundle.writestr("test-results/verify-output.txt",
+                        f"commit: {commit}\nexit code: {verify.returncode}\n\n{verify.stdout}\n{verify.stderr}")
+        for directory in args.report:
+            directory = directory.resolve()
+            if ROOT not in directory.parents:
+                raise SystemExit(f"report directory must be inside the project: {directory}")
+            for name in ("report.md", "report.json"):
+                source = directory / name
+                if source.is_file():
+                    bundle.write(source, f"generated-reports/{directory.name}/{name}")
+        names = bundle.namelist()
+        for name in names:
+            parts = Path(name).parts
+            if any(part in FORBIDDEN_PARTS for part in parts[1:2]) or Path(name).name == ".env":
+                raise SystemExit(f"refusing to bundle a private path: {name}")
+            data = bundle.read(name)
+            if len(data) < 2_000_000 and guard.find_secret(data.decode("utf-8", "ignore")):
+                raise SystemExit(f"refusing to bundle {name}: it contains a credential-shaped string")
+    target.write_bytes(buffer.getvalue())
+    print(f"bundle: {target}\nfiles: {len(names)}\nverify exit code: {verify.returncode}")
+    return 0 if verify.returncode == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
