@@ -45,28 +45,30 @@ def main() -> int:
     OUT_DIR.mkdir(exist_ok=True)
     target = OUT_DIR / f"reqsentinel-review-{commit}.zip"
     guard = load_guard()
-    buffer = io.BytesIO(archive)
-    with zipfile.ZipFile(buffer, "a", zipfile.ZIP_DEFLATED) as bundle:
-        bundle.writestr("test-results/verify-output.txt",
-                        f"commit: {commit}\nexit code: {verify.returncode}\n\n{verify.stdout}\n{verify.stderr}")
-        for directory in args.report:
-            directory = directory.resolve()
-            if ROOT not in directory.parents:
-                raise SystemExit(f"report directory must be inside the project: {directory}")
-            for name in ("report.md", "report.json"):
-                source = directory / name
-                if source.is_file():
-                    bundle.write(source, f"generated-reports/{directory.name}/{name}")
-        names = bundle.namelist()
-        for name in names:
-            parts = Path(name).parts
-            if any(part in FORBIDDEN_PARTS for part in parts[1:2]) or Path(name).name == ".env":
-                raise SystemExit(f"refusing to bundle a private path: {name}")
-            data = bundle.read(name)
-            if len(data) < 2_000_000 and guard.find_secret(data.decode("utf-8", "ignore")):
-                raise SystemExit(f"refusing to bundle {name}: it contains a credential-shaped string")
-    target.write_bytes(buffer.getvalue())
-    print(f"bundle: {target}\nfiles: {len(names)}\nverify exit code: {verify.returncode}")
+    entries: list[tuple[str, bytes]] = []
+    with zipfile.ZipFile(io.BytesIO(archive)) as tracked:
+        entries += [(info.filename, tracked.read(info)) for info in tracked.infolist() if not info.is_dir()]
+    entries.append(("test-results/verify-output.txt",
+                    f"commit: {commit}\nexit code: {verify.returncode}\n\n{verify.stdout}\n{verify.stderr}".encode()))
+    for directory in args.report:
+        directory = directory.resolve()
+        if ROOT not in directory.parents:
+            raise SystemExit(f"report directory must be inside the project: {directory}")
+        for name in ("report.md", "report.json"):
+            source = directory / name
+            if source.is_file():
+                entries.append((f"generated-reports/{directory.name}/{name}", source.read_bytes()))
+
+    for name, data in entries:  # nothing private and nothing credential-shaped may leave the project
+        parts = name.split("/")
+        if any(part in FORBIDDEN_PARTS for part in parts[1:2]) or parts[-1] == ".env":
+            raise SystemExit(f"refusing to bundle a private path: {name}")
+        if len(data) < 2_000_000 and guard.find_secret(data.decode("utf-8", "ignore")):
+            raise SystemExit(f"refusing to bundle {name}: it contains a credential-shaped string")
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as bundle:
+        for name, data in entries:
+            bundle.writestr(name, data)
+    print(f"bundle: {target}\nfiles: {len(entries)}\nverify exit code: {verify.returncode}")
     return 0 if verify.returncode == 0 else 1
 
 
