@@ -27,11 +27,20 @@ from reqsentinel.models import (
     Severity,
     Verification,
 )
+from reqsentinel.pipeline.decide import coverage_gaps
 from reqsentinel.pipeline.run import analyse
 from reqsentinel.report.markdown import render_markdown
 from reqsentinel.rubric import SET_IDS
 
-from .conftest import FIXTURES, PASS_ALL, cashback_answers, critic_candidates, supporting_critic
+from .conftest import (
+    ALL_ASPECTS,
+    ALL_DIMENSIONS,
+    FIXTURES,
+    PASS_ALL,
+    cashback_answers,
+    critic_candidates,
+    supporting_critic,
+)
 
 CASHBACK = FIXTURES / "loyalty_cashback.md"
 FULL = {"conflicting_obligations": True, "blocks_implementation": True, "blocks_testing": True, "customer_or_money_impact": True}
@@ -59,8 +68,8 @@ def scripted(document, kinds: dict[str, str] | None = None, set_answers: dict | 
             return critic(prompt) if critic else supporting_critic(prompt)
         answers = {
             "set_acceptance": {"checks": [], "findings": []},
-            "set_logic": {"pairs": [], "dimensions": [], "findings": []},
-            "set_interface": {"aspects": [], "findings": []},
+            "set_logic": {"pairs": [], "dimensions": [dict(item) for item in ALL_DIMENSIONS], "findings": []},
+            "set_interface": {"aspects": [dict(item) for item in ALL_ASPECTS], "findings": []},
             "set_review": {"assessments": [{"criterion": name, "status": "PASS", "note": "—"} for name in SET_IDS],
                            "findings": []},
         }
@@ -279,8 +288,10 @@ def test_recommendation_is_not_a_defect_and_does_not_block():
                                                             "«Удобный» не проверяется")}))
     assert run.summary.findings_total == 0 and run.summary.recommendations_total == 4
     assert {finding.severity for finding in run.findings} == {Severity.INFO}
-    # recommendations add no condition; the only remaining reason is the fixture's anchor-rejected model claims
-    assert run.readiness.verdict is Readiness.READY_WITH_CONDITIONS and len(run.readiness.reasons) == 1
+    # recommendations add no condition; the only remaining reason is the fixture's anchor-rejected model claims, followed
+    # by the coverage gaps of the scripted set passes, which are always disclosed
+    gaps = coverage_gaps(run)
+    assert run.readiness.verdict is Readiness.READY_WITH_CONDITIONS and run.readiness.reasons[1:] == gaps
     assert "без подтверждения" in run.readiness.reasons[0] and run.readiness.fix_first == []
     assert "## Приложение В. Рекомендации" in render_markdown(run)
 

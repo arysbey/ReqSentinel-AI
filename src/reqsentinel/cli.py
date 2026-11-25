@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import __version__
 from .config import load_settings
-from .errors import EXIT_INCOMPLETE, EXIT_OK, EXIT_USAGE, ConfigError, OutputError, ReqSentinelError
+from .errors import EXIT_INCOMPLETE, EXIT_OK, EXIT_USAGE, ConfigError, InputError, OutputError, ReqSentinelError
 from .models import AnalysisRun
 
 
@@ -71,15 +71,67 @@ def save_extra(run: AnalysisRun, html_output: Path | None, pdf_output: Path | No
         write_bytes_atomic(pdf_output, render_pdf(run, note=note))
 
 
+def remove_stale(paths: list[Path | None]) -> list[Path]:
+    """Delete files a failed run would have overwritten, so an old report never sits next to a new result."""
+    removed = []
+    for path in paths:
+        if path is not None and path.is_file():
+            try:
+                path.unlink()
+            except OSError:
+                continue
+            removed.append(path)
+    return removed
+
+
 def save_reports(run: AnalysisRun, output: Path, json_output: Path | None, html_output: Path | None = None,
                  pdf_output: Path | None = None) -> None:
+    """The result (JSON) is saved first, so answers already paid for survive a failing renderer; the views are built
+    in memory and written afterwards, the Markdown report last: its presence means the whole result was saved."""
+    from .report.html import render_html
     from .report.markdown import render_markdown
 
-    report = render_markdown(run)
-    if json_output is not None:  # the report is written last: its presence means the whole result was saved
+    saved = json_output
+    if json_output is not None:
         write_atomic(json_output, run.model_dump_json(indent=2))
-    save_extra(run, html_output, pdf_output)
+    try:
+        report = render_markdown(run)
+        html = render_html(run) if html_output is not None else None
+        pdf = None
+        if pdf_output is not None:
+            from .report.pdf import render_pdf
+
+            pdf = render_pdf(run)
+    except Exception as exc:  # noqa: BLE001 - any renderer failure must keep the result and say how to recover
+        if saved is None:
+            saved = output.with_name(output.stem + ".rescue.json")
+            write_atomic(saved, run.model_dump_json(indent=2))
+        stale = remove_stale([output, html_output, pdf_output])
+        detail = exc.message if isinstance(exc, ReqSentinelError) else f"{type(exc).__name__}: {str(exc)[:200]}"
+        raise OutputError(
+            f"Не удалось построить отчёт: {detail}. Результат анализа сохранён в {saved}"
+            + (f"; удалены файлы прежнего прогона: {', '.join(str(path) for path in stale)}" if stale else "") + ".",
+            f"Постройте отчёт из сохранённого результата без новых запросов к модели: "
+            f"python -m reqsentinel render --from {saved} --output {output}",
+        ) from exc
+    if html is not None:
+        write_atomic(html_output, html)
+    if pdf is not None:
+        write_bytes_atomic(pdf_output, pdf)
     write_atomic(output, report)
+
+
+def save_input_failure(error: ReqSentinelError, input_path: Path, output: Path, extras: list[Path | None]) -> list[Path]:
+    """A document that cannot be read still gets a report at --output: the diagnosis, no verdict, no model requests."""
+    from datetime import datetime
+
+    from .report.markdown import render_input_failure
+
+    removed = remove_stale(extras)
+    write_atomic(output, render_input_failure(
+        input_path.name, error.code, error.message, error.hint, datetime.now().astimezone().isoformat(timespec="seconds"),
+        __version__, [path.name for path in removed]))
+    return removed
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -184,22 +236,33 @@ def _review(args: argparse.Namespace) -> int:
         if not args.quiet:
             print(message, file=sys.stderr, flush=True)
 
+    if args.resume and args.trace_dir is None:
+        raise ConfigError("Параметр --resume работает только вместе с --trace-dir.", "Добавьте --trace-dir <каталог>.")
+    if args.pdf_output is not None:  # a missing Cyrillic font must stop the run before any quota is spent
+        from .report.pdf import load_fonts
+
+        load_fonts()
+    # The document is read before the key is checked: an unreadable file gets its diagnostic report even without a key,
+    # and a readable one is never sent to the model only to fail later. analyse() reads it again (cheap, deterministic).
+    from .ingest import load_document
+
+    try:
+        load_document(args.input)
+    except InputError as exc:
+        removed = save_input_failure(exc, Path(args.input), output, [json_output, args.html_output, args.pdf_output])
+        progress(f"Документ не прочитан; диагностический отчёт записан: {output}"
+                 + (f"\nУдалены файлы прежнего прогона: {', '.join(str(path) for path in removed)}" if removed else ""))
+        raise
     if args.replay is not None:
         from .llm.mock import ReplayProvider
 
         provider = ReplayProvider(args.replay)
         settings.min_interval_s = 0
     else:
-        if not Path(args.input).exists():  # report a wrong path before complaining about the key
-            from .ingest import load_document
-
-            load_document(args.input)
         from .llm.gemini import GeminiProvider
 
         provider = GeminiProvider(settings, notify=progress)
     progress(f"Режим: {provider.mode}. Модель: {provider.model}.")
-    if args.resume and args.trace_dir is None:
-        raise ConfigError("Параметр --resume работает только вместе с --trace-dir.", "Добавьте --trace-dir <каталог>.")
     run = analyse(args.input, settings, provider, trace_dir=args.trace_dir, resume=args.resume, progress=progress)
     save_reports(run, output, json_output, args.html_output, args.pdf_output)
     progress(f"Отчёт записан: {output}" + (f"\nJSON-копия: {json_output}" if json_output else "")
@@ -233,7 +296,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ОШИБКА {exc.render()}", file=sys.stderr)
         return exc.exit_code
     except KeyboardInterrupt:
-        print("Прервано пользователем. Отчёт не записан.", file=sys.stderr)
+        traces = getattr(args, "trace_dir", None)
+        print("Прервано пользователем. Отчёт не записан."
+              + (f" Полученные ответы модели сохранены в {traces}: продолжить без повторных запросов можно, добавив "
+                 "--resume; для итогового отчёта нужен новый чистый прогон без --resume." if traces else ""), file=sys.stderr)
         return 130
     return EXIT_USAGE
 

@@ -17,7 +17,15 @@ from collections.abc import Callable
 import httpx
 
 from ..config import Settings
-from ..errors import ConfigError, LLMError, LLMOutputError, LLMQuotaError, LLMUnavailable, ReqSentinelError
+from ..errors import (
+    ConfigError,
+    LLMAccessLost,
+    LLMError,
+    LLMOutputError,
+    LLMQuotaError,
+    LLMUnavailable,
+    ReqSentinelError,
+)
 from ..models import RunMode
 from .base import RawResponse
 from .budget import AttemptLog, Budget, estimate_tokens
@@ -37,6 +45,7 @@ class GeminiProvider:
         self.model = settings.model
         self.models = [settings.model, *[name for name in settings.fallback_models if name != settings.model]]
         self._active = 0
+        self.answered = 0  # successful answers in this run: after the first one, a rejected key is a stop, not a config error
         self._settings = settings
         self._sleep = sleep
         self._notify = notify
@@ -76,6 +85,8 @@ class GeminiProvider:
             try:
                 response = self._generate_with(model, body, stage, budget, estimate)
             except (LLMUnavailable, LLMQuotaError) as exc:
+                if isinstance(exc, LLMAccessLost):
+                    raise  # the same key would be rejected by every fallback model
                 attempts += getattr(exc, "attempts", 1)
                 failed += getattr(exc, "attempts", 1)
                 failure = exc
@@ -130,6 +141,7 @@ class GeminiProvider:
                     budget.record(AttemptLog(stage, model, "ok", elapsed, parsed.prompt_tokens, parsed.output_tokens,
                                              parsed.thinking_tokens, parsed.total_tokens, parsed.cached_tokens), estimate)
                     parsed.failed_attempts = attempts - 1
+                    self.answered += 1
                     return parsed
                 budget.record(AttemptLog(stage, model, f"http_{response.status_code}", elapsed))
                 problem = self._error(response, model)
@@ -143,8 +155,9 @@ class GeminiProvider:
             if attempts > self._settings.max_retries:
                 error = (LLMQuotaError if quota else LLMUnavailable)(
                     f"Модель {model} не ответила после {attempts} попыток на этапе «{stage}»: {last_problem}.",
-                    "Повторите запуск позже (с --resume уже полученные ответы не запрашиваются заново) или укажите "
-                    "другую модель в GEMINI_MODEL / GEMINI_FALLBACK_MODELS.",
+                    "Повторите запуск позже (с --resume уже полученные ответы не запрашиваются заново, но для итогового "
+                    "отчёта нужен новый чистый прогон без --resume) или укажите другую модель в GEMINI_MODEL / "
+                    "GEMINI_FALLBACK_MODELS.",
                 )
                 error.attempts = attempts  # type: ignore[attr-defined]
                 raise error
@@ -202,6 +215,12 @@ class GeminiProvider:
         except (ValueError, AttributeError):
             message = response.text[:200]
         message = " ".join(message.replace(self._settings.api_key, "<скрыто>").split())[:300]
+        if (status in (401, 403) or (status == 400 and "API key" in message)) and self.answered:
+            return LLMAccessLost(
+                f"Сервис Gemini перестал принимать ключ посреди прогона (HTTP {status}): {message}",
+                "Полученные ответы сохранены в отчёте со статусом «анализ не завершён». Проверьте ключ в Google AI Studio "
+                "и запустите новый чистый прогон: для итогового отчёта ответы прерванного прогона не используются.",
+            )
         if status in (401, 403) or (status == 400 and "API key" in message):
             return ConfigError(
                 f"Сервис Gemini отклонил ключ (HTTP {status}): {message}",

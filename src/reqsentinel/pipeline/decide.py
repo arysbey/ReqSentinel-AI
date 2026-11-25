@@ -6,7 +6,8 @@ Readiness methodology (documented in docs/ARCHITECTURE.md and printed in the rep
 - NOT_READY — at least one verified CRITICAL defect (severity computed by code from impact facts).
 - READY_WITH_CONDITIONS — no critical defects, but at least one of: a major defect; an open question for the owner;
   a published item that was not semantically checked; a model doubt that could not be checked at all (a candidate
-  whose citation was not found, or a FAIL/UNCERTAIN status without a finding).
+  whose citation was not found, or a FAIL/UNCERTAIN status without a finding); a coverage gap (`coverage_gaps`:
+  required units of a set pass not confirmed, content blocks left unclassified, obligations outside requirements).
 - READY — only minor defects and recommendations, or nothing; candidates refuted by the semantic check do not block.
 """
 from __future__ import annotations
@@ -17,6 +18,7 @@ from ..models import (
     CONFIRMED,
     AnalysisRun,
     Assurance,
+    BlockKind,
     BlockRole,
     Category,
     Finding,
@@ -83,13 +85,37 @@ def summarise(run: AnalysisRun) -> Summary:
     )
 
 
+GAP_ITEMS_SHOWN = 8
+
+
 def coverage_gaps(run: AnalysisRun) -> list[str]:
-    """Reasons why a clean result is still conditional: set passes with unconfirmed units, obligations outside requirements."""
-    gaps = [f"Модель подтвердила проверку {record.units_checked} из {record.units_total} {record.unit_name or 'единиц'} "
-            f"на этапе «{record.title}»: остальное не подтверждено, их должен просмотреть человек."
-            for record in run.passes
-            if record.id.startswith("set_") and record.status is PassStatus.DONE and record.units_total
-            and record.units_checked is not None and record.units_checked < record.units_total]
+    """Analysis gaps that forbid an unconditional READY even when nothing was found.
+
+    - set passes whose answer did not confirm every required unit (pairs, logic dimensions, interface aspects, set or
+      acceptance criteria) — a schema-valid but incomplete answer;
+    - content blocks the model classified as neither requirement nor supporting text (below the INCOMPLETE threshold
+      of the pipeline, but still unexamined text);
+    - sentences with obligation wording that no extracted requirement covers.
+    """
+    gaps: list[str] = []
+    for record in run.passes:
+        if not record.id.startswith("set_") or record.status is not PassStatus.DONE:
+            continue
+        partial = bool(record.units_total and record.units_checked is not None and record.units_checked < record.units_total)
+        if not partial and not record.unconfirmed:
+            continue
+        head = (f"Модель подтвердила проверку {record.units_checked} из {record.units_total} {record.unit_name or 'единиц'} "
+                f"на этапе «{record.title}»" if partial else
+                f"На этапе «{record.title}» модель не подтвердила часть обязательной проверки")
+        more = len(record.unconfirmed) - GAP_ITEMS_SHOWN
+        tail = (f"; не подтверждено: {', '.join(record.unconfirmed[:GAP_ITEMS_SHOWN])}{f' и ещё {more}' if more > 0 else ''}"
+                if record.unconfirmed else "")
+        gaps.append(f"{head}{tail}. Эти места должен просмотреть человек.")
+    unclassified = sum(role is BlockRole.UNCLASSIFIED for role in run.block_roles.values())
+    if unclassified:
+        content = sum(block.kind is not BlockKind.HEADING and not block.is_blank for block in run.document.blocks)
+        gaps.append(f"Модель не отнесла {unclassified} из {content} содержательных блоков ни к требованиям, ни к "
+                    "вспомогательному тексту: эти блоки не проверялись по критериям качества (раздел «Покрытие анализа»).")
     if run.uncovered_normative:
         gaps.append(f"{len(run.uncovered_normative)} нормативных фрагментов не выделены как требования и не проверялись "
                     "по критериям качества (раздел «Покрытие анализа»).")
@@ -121,7 +147,8 @@ def decide(run: AnalysisRun) -> ReadinessDecision:
         if critical_confirmed < len(critical):
             blocking.append(f"Критичных замечаний без семантической проверки: {len(critical) - critical_confirmed}. Это "
                             "кандидаты, а не подтверждённые дефекты, но до их просмотра человеком документ считается неготовым.")
-        return ReadinessDecision(verdict=Readiness.NOT_READY, fix_first=fix_first, reasons=blocking)
+        # the gaps are listed here too: once the critical defects are fixed, nobody should assume the rest was checked
+        return ReadinessDecision(verdict=Readiness.NOT_READY, fix_first=fix_first, reasons=blocking + coverage_gaps(run))
     reasons: list[str] = []
     major_confirmed = [finding for finding in major if finding.assurance in CONFIRMED]
     if major_confirmed:
@@ -142,11 +169,11 @@ def decide(run: AnalysisRun) -> ReadinessDecision:
         reasons.append(f"Остались сомнения модели без подтверждения: статусов «требует уточнения» без замечания — {unproven}, "
                        f"кандидатов с ненайденной цитатой — {unchecked}. Перед стартом их должен просмотреть человек "
                        "(разделы 4–5 и Приложение Г).")
+    # Coverage gaps are always disclosed among the reasons; with nothing else found they alone make the result
+    # conditional, because the model did not confirm that it looked everywhere and "READY" would overstate it.
+    reasons += coverage_gaps(run)
     if reasons:
         return ReadinessDecision(verdict=Readiness.READY_WITH_CONDITIONS, fix_first=fix_first, reasons=reasons)
-    gaps = coverage_gaps(run)
-    if gaps:  # nothing was found, but the model did not confirm that it looked everywhere: "READY" would overstate it
-        return ReadinessDecision(verdict=Readiness.READY_WITH_CONDITIONS, fix_first=[], reasons=gaps)
     return ReadinessDecision(
         verdict=Readiness.READY, fix_first=[],
         reasons=["Критичных и существенных дефектов и открытых вопросов не подтверждено. Вывод относится только к качеству "

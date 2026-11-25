@@ -17,6 +17,7 @@ from reqsentinel.llm.gemini import GeminiProvider
 from reqsentinel.llm.mock import MockProvider, ReplayProvider
 from reqsentinel.llm.schema import response_schema
 from reqsentinel.models import Readiness, RunMode, Severity, Status, Verification
+from reqsentinel.pipeline.decide import coverage_gaps
 from reqsentinel.pipeline.run import analyse
 from reqsentinel.pipeline.verify import verify_evidence
 from reqsentinel.pipeline.wire import WireEvidence, WireReview
@@ -237,7 +238,8 @@ def test_different_defects_on_the_same_place_are_not_merged(settings):
     assert {finding.severity for finding in run.findings} == {Severity.MAJOR}
     assert [finding.duplicate for finding in run.rejected_findings] == [True]
     assert run.readiness.verdict is Readiness.READY_WITH_CONDITIONS  # major findings
-    assert len(run.readiness.reasons) == 1  # the duplicate does not add a reason
+    # the duplicate does not add a reason: only the major-defect reason and the always-disclosed coverage gaps remain
+    assert run.readiness.reasons[1:] == coverage_gaps(run) and "существенных" in run.readiness.reasons[0]
 
 
 def test_no_requirements_extracted_is_an_incomplete_analysis(settings):
@@ -500,15 +502,22 @@ def _cli(monkeypatch, tmp_path, *arguments: str, key: str | None = None) -> int:
 
 
 def test_cli_exit_codes_for_bad_input_and_config(monkeypatch, tmp_path, capsys):
+    """Unreadable input: exit 3 AND a diagnostic report at --output (organizers, kick-off 12:07: «понятная диагностика в
+    отчёт, а не аварийно»). Configuration and usage errors: no report is written and an earlier one is not touched."""
     report = tmp_path / "report.md"
     assert _cli(monkeypatch, tmp_path, "review", "--input", "missing.md", "--output", str(report)) == errors.EXIT_INPUT
     assert "INPUT_NOT_FOUND" in capsys.readouterr().err
+    diagnostic = report.read_text(encoding="utf-8")
+    assert "ПРОВЕРКА НЕ ВЫПОЛНЯЛАСЬ" in diagnostic and "INPUT_NOT_FOUND" in diagnostic and "ГОТОВ" not in diagnostic
     assert _cli(monkeypatch, tmp_path, "review", "--input", str(CASHBACK), "--output", str(report)) == errors.EXIT_CONFIG
     assert "GEMINI_API_KEY" in capsys.readouterr().err
+    assert report.read_text(encoding="utf-8") == diagnostic  # a configuration error writes nothing
     (tmp_path / "scan.docx").write_bytes(b"PK")
     assert _cli(monkeypatch, tmp_path, "review", "--input", "scan.docx", "--output", str(report), key="k" * 30) == errors.EXIT_INPUT
+    assert "INPUT_UNSUPPORTED_FORMAT" in report.read_text(encoding="utf-8")
+    other = tmp_path / "other.md"
     assert _cli(monkeypatch, tmp_path, "review", "--input", str(CASHBACK)) == errors.EXIT_USAGE
-    assert not report.exists()  # no report is ever written for a failed run
+    assert not other.exists()
 
 
 def test_cli_never_overwrites_the_input(monkeypatch, tmp_path, capsys):

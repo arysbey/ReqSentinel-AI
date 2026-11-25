@@ -362,6 +362,12 @@ class LLMCallRecord(BaseModel):
     resumed: bool = False
     failed: bool = False
     error: str | None = None
+    response_sha256: str | None = Field(default=None, description=(
+        "SHA-256 of the answer text; the same value is written to the trace file of this call, which lets the release "
+        "check tie the result to the recorded answers."))
+    ended_at_s: float | None = Field(default=None, description=(
+        "Seconds from the start of the run (document parsing included) to the end of this call: the timeline of a "
+        "live run — time to the requirement list, to the first assessments, stage latencies. Measured, not estimated."))
 
 
 class StageUsage(BaseModel):
@@ -423,6 +429,9 @@ class AnalysisPass(BaseModel):
     units_checked: int | None = None
     candidates: int = 0
     notes: list[str] = Field(default_factory=list)
+    unconfirmed: list[str] = Field(default_factory=list, description=(
+        "Required coverage items of this pass that the model's answer did not confirm (logic dimensions, interface "
+        "aspects, set criteria, acceptance criteria). A schema-valid answer that omits them is disclosed, never silent."))
 
 
 class RunPassport(BaseModel):

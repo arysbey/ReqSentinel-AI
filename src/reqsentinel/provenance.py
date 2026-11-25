@@ -8,8 +8,9 @@ documentation) still contains the exact engine that produced the report: the fin
 be identical, and Git must show no change to any engine path between the analysis commit and HEAD.
 
 Line endings are normalised (CRLF -> LF) before hashing so a checkout with other line-ending settings gives the same
-value; any other byte difference changes the fingerprint. A symbolic link is hashed as its link text (it is not
-followed), so a link pointing outside the tree cannot smuggle foreign content in or out of the fingerprint unnoticed.
+value; any other byte difference changes the fingerprint. A symbolic link or a Windows junction is hashed as its link
+text and never followed, so a link pointing outside the tree cannot smuggle foreign content in or out of the
+fingerprint unnoticed; the release check refuses an engine that contains one.
 
 A long-running process (the local web server) keeps the engine it imported at start. `loaded_engine_fingerprint()`
 is taken once, when the engine is first imported, and the pipeline compares it with the files on disk when an
@@ -52,22 +53,55 @@ def project_root() -> Path | None:
     return root if (root / "pyproject.toml").is_file() and (root / ENGINE_DIR).is_dir() else None
 
 
+def is_link(path: Path) -> bool:
+    """A symbolic link or a Windows directory junction: both can point outside the tree. A junction needs no
+    administrator rights to create and is not a symlink for `Path.is_symlink()`, so it is checked separately.
+    Other reparse points (cloud placeholders, deduplicated files) are ordinary files with local content and are not
+    treated as links."""
+    try:
+        return path.is_symlink() or path.is_junction()
+    except OSError:
+        return False
+
+
+def _walk(folder: Path):
+    """Every file and link under `folder`, without descending into links (a junction would otherwise pull the files of
+    an outside directory into the engine as if they were part of the tree)."""
+    try:
+        entries = sorted(os.scandir(folder), key=lambda entry: entry.name)
+    except OSError:
+        return
+    for entry in entries:
+        path = Path(entry.path)
+        if is_link(path):
+            yield path
+        elif entry.is_dir(follow_symlinks=False):
+            yield from _walk(path)
+        elif entry.is_file(follow_symlinks=False):
+            yield path
+
+
 def engine_files(root: Path) -> list[str]:
-    """Sorted repository-relative paths of the engine files present under `root`."""
-    found = [name for name in ENGINE_TOP_FILES if (root / name).is_file() or (root / name).is_symlink()]
+    """Sorted repository-relative paths of the engine files present under `root` (links are listed, not followed)."""
+    found = [name for name in ENGINE_TOP_FILES if (root / name).is_file() or is_link(root / name)]
     package = root / ENGINE_DIR
-    if package.is_dir():
-        for path in package.rglob("*"):
-            if path.is_symlink() or path.is_file():
-                relative = path.relative_to(root).as_posix()
-                if is_engine_path(relative):
-                    found.append(relative)
+    if package.is_dir() and not is_link(package):
+        for path in _walk(package):
+            relative = path.relative_to(root).as_posix()
+            if is_engine_path(relative):
+                found.append(relative)
+    elif is_link(package):
+        found.append(ENGINE_DIR.rstrip("/"))
     return sorted(found)
 
 
 def _content(path: Path) -> bytes:
-    if path.is_symlink():
-        return b"symlink:" + os.readlink(path).replace("\\", "/").encode("utf-8")
+    if is_link(path):
+        try:
+            target = os.readlink(path)
+        except OSError:
+            target = "<unreadable link>"
+        return b"symlink:" + target.replace("\\", "/").encode("utf-8")
     return path.read_bytes().replace(b"\r\n", b"\n")
 
 

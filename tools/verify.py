@@ -6,8 +6,15 @@ tracked files and the harness tests) and the dependency lock check. No model req
 --release additionally checks a generated result file for submission:
   * the run is LIVE and COMPLETED, used one model (no fallback switch) and reused no answers of an interrupted run;
   * the input is the byte-identical organizer document, and the saved document text equals a fresh parse of it;
-  * every quotation in the result is cut from that text, the counts match the findings, no pass failed;
-  * the Markdown and HTML next to the JSON are exactly what the report generator renders from it;
+  * every quotation in the result is cut from that text;
+  * evidence instead of self-description: every required pass is present with an allowed status; every model call is
+    a live, non-resumed answer whose SHA-256 is found in the LIVE trace files of the run (artifacts/runs/<run_id>) or,
+    when they are not present, in the provenance manifest written while they were; the usage summary matches the call
+    log; each requirement has exactly one model assessment; the summary counts and the readiness verdict are
+    recomputed by the code and must be equal to the saved ones. This is a consistency check against the recorded
+    traces, not a cryptographic proof: someone who rewrites the traces and the result together is not detected;
+  * the Markdown and HTML next to the JSON exist and are exactly what the report generator renders from it; a PDF, if
+    present, names this run and document in its text (its exact bytes are pinned by the manifest);
   * provenance: the run started from a clean working tree; either its analysis commit is HEAD, or it is an ancestor
     of HEAD, Git shows no change to any analysis-engine path since then (reqsentinel.provenance) and the engine
     fingerprint recorded in the passport equals the fingerprint of the current files. A later commit that only adds
@@ -34,6 +41,18 @@ PYTHON = ROOT / ".venv" / ("Scripts/python.exe" if sys.platform == "win32" else 
 OFFICIAL = "inputs/official/docs/requirements.md"
 MANIFEST_SUFFIX = ".provenance.json"
 REPORT_SUFFIXES = (".md", ".html", ".pdf")
+TRACE_ROOT = "artifacts/runs"  # where `review --trace-dir artifacts/runs` keeps every answer of a run
+# Every pass a submitted report must contain, with the statuses it may have. "not_applicable" needs a stated reason
+# (no acceptance criteria, fewer than two rules, no interface, no candidates for the critic).
+REQUIRED_PASSES = {
+    "extract": {"done"}, "review_each": {"done"}, "set_acceptance": {"done", "not_applicable"},
+    "set_logic": {"done", "not_applicable"}, "set_interface": {"done", "not_applicable"}, "set_review": {"done"},
+    "rules": {"done"}, "critic": {"done", "not_applicable"},
+}
+# A model pass marked "done" must have at least one recorded model call of its stage.
+PASS_STAGES = {"extract": ("extract",), "review_each": ("review_",), "set_acceptance": ("set_acceptance",),
+               "set_logic": ("set_logic",), "set_interface": ("set_interface",), "set_review": ("set_review",),
+               "critic": ("critic_",)}
 
 
 def clean_env() -> dict[str, str]:
@@ -87,7 +106,7 @@ def _status_paths(root: Path) -> set[str]:
 
 
 def _provenance(passport: dict, root: Path, notes: list[str]) -> list[str]:
-    from reqsentinel.provenance import engine_files, engine_fingerprint, is_engine_path
+    from reqsentinel.provenance import engine_files, engine_fingerprint, is_engine_path, is_link
 
     problems: list[str] = []
     head = _git(root, "rev-parse", "--short=12", "HEAD").stdout.strip()
@@ -99,9 +118,10 @@ def _provenance(passport: dict, root: Path, notes: list[str]) -> list[str]:
     uncommitted = sorted(path for path in _status_paths(root) if is_engine_path(path))
     if uncommitted:
         problems.append("analysis-engine files have uncommitted changes now: " + ", ".join(uncommitted))
-    links = [path for path in engine_files(root) if (root / path).is_symlink()]
+    links = [path for path in engine_files(root) if is_link(root / path)]
     if links:
-        problems.append("the analysis engine contains a symbolic link (its target is outside the fingerprint): " + ", ".join(links))
+        problems.append("the analysis engine contains a symbolic link or junction (its target is outside the "
+                        "fingerprint): " + ", ".join(links))
     if not commit:
         return problems + ["report records no analysis commit"]
     if commit == head:
@@ -130,6 +150,123 @@ def _provenance(passport: dict, root: Path, notes: list[str]) -> list[str]:
     return problems
 
 
+def _trace_answers(root: Path, run_id: str) -> tuple[set[str], list[str]] | None:
+    """SHA-256 of every answer in the LIVE trace files of a run, plus the files that could not be used; None if the
+    run has no trace folder here. Schema-rejected answers are traced too, so they are included."""
+    folder = root / TRACE_ROOT / run_id
+    if not run_id or not folder.is_dir():
+        return None
+    answers: set[str] = set()
+    unusable: list[str] = []
+    for file in sorted(folder.glob("*.json")):
+        try:
+            record = json.loads(file.read_text(encoding="utf-8"))
+            digest = hashlib.sha256(record["response_text"].encode("utf-8")).hexdigest()
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            unusable.append(file.name)
+            continue
+        if record.get("mode") != "LIVE" or record.get("resumed") or record.get("response_sha256") not in (None, digest):
+            unusable.append(file.name)
+            continue
+        answers.add(digest)
+    return answers, unusable
+
+
+def _analysis_evidence(run, root: Path, notes: list[str], manifest: dict | None) -> list[str]:
+    """What the result claims, checked against what it contains: required passes, live calls tied to trace files,
+    one assessment per requirement, and counts and verdict recomputed by the code instead of read from the file."""
+    from reqsentinel.pipeline.decide import decide, summarise
+
+    problems: list[str] = []
+    passport = run.passport
+    if (passport.status == "COMPLETED") == bool(passport.incomplete_reasons):
+        problems.append(f"passport status {passport.status} contradicts its incomplete reasons {passport.incomplete_reasons}")
+    passes = {record.id: record for record in run.passes}
+    for pass_id, allowed in REQUIRED_PASSES.items():
+        record = passes.get(pass_id)
+        if record is None:
+            problems.append(f"required analysis pass {pass_id} is missing from the result")
+        elif str(record.status) not in allowed:
+            problems.append(f"analysis pass {pass_id} is {record.status}; a submitted report needs {' or '.join(sorted(allowed))}")
+        elif str(record.status) == "not_applicable" and not record.reason:
+            problems.append(f"analysis pass {pass_id} is marked not applicable without a reason")
+
+    calls = run.llm_calls
+    if not calls:
+        problems.append("the result records no model calls: it was not produced by the model")
+    sources = sorted({call.source for call in calls if call.source != "live"})
+    if sources:
+        problems.append(f"model calls that are not live answers: {', '.join(sources)}")
+    if any(call.resumed for call in calls):
+        problems.append("the call log contains answers reused from an earlier run")
+    if any(call.failed for call in calls):
+        problems.append("the call log contains failed model calls, which a completed run cannot have")
+    usage = passport.usage
+    attempts = sum(call.attempts for call in calls)
+    if usage is None:
+        problems.append("the passport has no usage summary")
+    else:
+        if usage.mock_calls or usage.replayed_calls or usage.resumed_calls:
+            problems.append("the usage summary counts mock, replayed or resumed answers")
+        if usage.fresh_successful_calls != len(calls) or usage.fresh_attempts != attempts:
+            problems.append(f"usage summary ({usage.fresh_successful_calls} answers, {usage.fresh_attempts} attempts) does "
+                            f"not match the call log ({len(calls)} answers, {attempts} attempts)")
+    for pass_id, prefixes in PASS_STAGES.items():
+        record = passes.get(pass_id)
+        if record is not None and str(record.status) == "done" and not any(call.stage.startswith(prefixes) for call in calls):
+            problems.append(f"pass {pass_id} is marked done, but no model call of that stage is recorded")
+
+    hashes = [call.response_sha256 for call in calls]
+    if any(digest is None for digest in hashes):
+        problems.append("model calls without an answer hash: the result cannot be tied to its recorded answers "
+                        "(produced by an engine older than this check)")
+    elif calls:
+        traces = _trace_answers(root, passport.run_id)
+        if traces is not None:
+            answers, unusable = traces
+            missing = [call.stage for call in calls if call.response_sha256 not in answers]
+            if missing:
+                problems.append(f"{len(missing)} recorded answer(s) are not in the LIVE trace files under "
+                                f"{TRACE_ROOT}/{passport.run_id} (stages: {', '.join(missing[:6])})")
+            else:
+                notes.append(f"{len(calls)} model answer(s) match LIVE trace files in {TRACE_ROOT}/{passport.run_id}"
+                             + (f"; {len(unusable)} other trace file(s) not used" if unusable else ""))
+        elif manifest is not None and sorted(manifest.get("answers") or []) == sorted(hashes):
+            notes.append("trace files are not present here; the answer hashes equal those checked against the trace "
+                         "files when the provenance manifest was written")
+        else:
+            problems.append(f"trace files of the run are missing ({TRACE_ROOT}/{passport.run_id}): the live answers "
+                            "cannot be tied to the result")
+
+    requirement_ids = [requirement.id for requirement in run.requirements]
+    reviews = {review.requirement_id: review for review in run.reviews}
+    if sorted(reviews) != sorted(requirement_ids) or len(run.reviews) != len(requirement_ids):
+        problems.append("the requirement assessments do not correspond one-to-one to the extracted requirements")
+    unreviewed = [req_id for req_id in requirement_ids if not (reviews.get(req_id) and reviews[req_id].reviewed)]
+    if unreviewed:
+        problems.append(f"requirements without a model assessment: {', '.join(unreviewed[:10])}")
+    if run.summary != summarise(run):
+        problems.append("the summary counts differ from the counts recomputed from the findings")
+    if run.readiness != decide(run):
+        problems.append("the readiness verdict differs from the verdict recomputed by the code")
+    return problems
+
+
+def _pdf_matches(pdf: Path, run) -> list[str]:
+    """A PDF cannot be re-rendered byte for byte on another machine (fonts differ), so its text must at least name this
+    run and its document; the manifest then pins its exact bytes."""
+    try:
+        from pypdf import PdfReader
+
+        text = " ".join((page.extract_text() or "") for page in PdfReader(str(pdf)).pages)
+    except Exception as exc:  # noqa: BLE001 - an unreadable PDF is a problem to report, not a crash
+        return [f"{pdf.name} cannot be read as PDF ({type(exc).__name__})"]
+    flat = "".join(text.split())
+    expected = {"run id": run.passport.run_id, "document SHA-256": run.passport.document_sha256}
+    missing = [name for name, value in expected.items() if value and "".join(str(value).split()) not in flat]
+    return [f"{pdf.name} does not belong to this result (its text lacks the {', '.join(missing)})"] if missing else []
+
+
 def _identity(result_file: Path, data: dict, root: Path, notes: list[str]) -> list[str]:
     """The files next to the JSON are what the generator renders from it, and match the provenance manifest."""
     from reqsentinel.models import AnalysisRun
@@ -143,23 +280,31 @@ def _identity(result_file: Path, data: dict, root: Path, notes: list[str]) -> li
     except ValueError as exc:
         return [f"result does not match the result schema: {str(exc)[:300]}"]
     problems += integrity_problems(run)
-    markdown, html = result_file.with_suffix(".md"), result_file.with_suffix(".html")
-    if markdown.is_file() and markdown.read_text(encoding="utf-8") != render_markdown(run):
-        problems.append(f"{markdown.name} is not the Markdown rendered from {result_file.name} (edited after generation?)")
-    if html.is_file() and html.read_text(encoding="utf-8") != render_html(run):
-        problems.append(f"{html.name} is not the HTML rendered from {result_file.name} (edited after generation?)")
+    manifest = manifest_path(result_file)
+    recorded: dict | None = None
+    if manifest.is_file():
+        try:
+            recorded = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return problems + [f"cannot read {manifest.name}: {exc}"]
+        if not isinstance(recorded, dict):
+            return problems + [f"{manifest.name} is not a provenance manifest"]
+    problems += _analysis_evidence(run, root, notes, recorded)
+    markdown, html, pdf = (result_file.with_suffix(suffix) for suffix in REPORT_SUFFIXES)
+    for path, render, kind in ((markdown, render_markdown, "Markdown"), (html, render_html, "HTML")):
+        if not path.is_file():
+            problems.append(f"{path.name} is missing: the {kind} report must be submitted next to {result_file.name}")
+        elif path.read_text(encoding="utf-8") != render(run):
+            problems.append(f"{path.name} is not the {kind} rendered from {result_file.name} (edited after generation?)")
+    if pdf.is_file():
+        problems += _pdf_matches(pdf, run)
 
     passport = data.get("passport", {})
-    manifest = manifest_path(result_file)
     head = _git(root, "rev-parse", "--short=12", "HEAD").stdout.strip()
-    if not manifest.is_file():
+    if recorded is None:
         if passport.get("git_commit") != head:
             problems.append(f"{manifest.name} is missing: write it with --write-manifest before committing the report")
         return problems
-    try:
-        recorded = json.loads(manifest.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        return problems + [f"cannot read {manifest.name}: {exc}"]
     for key, value in (("run_id", passport.get("run_id")), ("analysis_commit", passport.get("git_commit")),
                        ("engine_fingerprint", passport.get("engine_fingerprint")),
                        ("document_sha256", passport.get("document_sha256"))):
@@ -183,14 +328,24 @@ def _identity(result_file: Path, data: dict, root: Path, notes: list[str]) -> li
 
 
 def release_report(result_file: Path, root: Path = ROOT) -> tuple[list[str], list[str]]:
-    """(problems, notes) for a generated result; no problems means it may be submitted."""
-    problems: list[str] = []
+    """(problems, notes) for a generated result; no problems means it may be submitted. A malformed or internally
+    inconsistent file yields a problem, never a traceback: a self-declared COMPLETED status proves nothing."""
     notes: list[str] = []
     try:
         data = json.loads(result_file.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         return [f"cannot read {result_file}: {exc}"], notes
-    passport = data.get("passport", {})
+    if not isinstance(data, dict) or not isinstance(data.get("passport"), dict):
+        return ["the file is not an analysis result (no passport object)"], notes
+    try:
+        return _release_report(result_file, data, root, notes), notes
+    except Exception as exc:  # noqa: BLE001 - every malformed shape must end in a verdict
+        return [f"the result is malformed or internally inconsistent ({type(exc).__name__}: {str(exc)[:200]})"], notes
+
+
+def _release_report(result_file: Path, data: dict, root: Path, notes: list[str]) -> list[str]:
+    problems: list[str] = []
+    passport = data["passport"]
     if passport.get("mode") != "LIVE":
         problems.append(f"report mode is {passport.get('mode')}, a submitted report must be LIVE")
     if passport.get("status") != "COMPLETED":
@@ -207,6 +362,8 @@ def release_report(result_file: Path, root: Path = ROOT) -> tuple[list[str], lis
     if passport.get("document_sha256") != expected:
         problems.append("report input is not the byte-identical organizer document")
     local = root / OFFICIAL
+    if not local.exists():
+        problems.append(f"the organizer document {OFFICIAL} is missing: the saved text cannot be compared with a fresh parse")
     if local.exists() and _sha256(local) != expected:
         problems.append("local organizer document differs from the recorded hash")
     if local.exists() and passport.get("document_sha256") == expected:
@@ -226,7 +383,7 @@ def release_report(result_file: Path, root: Path = ROOT) -> tuple[list[str], lis
         problems.append(f"analysis passes not completed: {', '.join(not_done)}")
     problems += _provenance(passport, root, notes)
     problems += _identity(result_file, data, root, notes)
-    return problems, notes
+    return problems
 
 
 def release_checks(result_file: Path, root: Path = ROOT) -> list[str]:
@@ -251,6 +408,8 @@ def write_manifest(result_file: Path, root: Path = ROOT) -> Path:
         "verified_at_head": _git(root, "rev-parse", "--short=12", "HEAD").stdout.strip(),
         "verified_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "files": {path.name: _sha256(path) for path in _report_files(result_file)},
+        # answer hashes that matched the LIVE trace files when this manifest was written (traces stay outside Git)
+        "answers": sorted(call["response_sha256"] for call in data.get("llm_calls", []) if call.get("response_sha256")),
     }
     target.write_text(json.dumps(body, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
     return target

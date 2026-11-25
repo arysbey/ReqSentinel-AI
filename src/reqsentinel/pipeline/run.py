@@ -46,7 +46,7 @@ from ..provenance import engine_fingerprint, loaded_engine_fingerprint
 from ..rubric import RUBRIC_VERSION, SET_IDS
 from .critic import STOP_ERRORS, critique
 from .decide import decide, order_and_number, summarise
-from .extract import extract_requirements, uncovered_normative
+from .extract import NORMATIVE, extract_requirements, uncovered_normative
 from .severity import assign_severity
 from .stages import (
     NOT_REVIEWED_NOTE,
@@ -174,7 +174,7 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
     client = StructuredClient(
         provider=provider, budget=budget, min_interval_s=settings.min_interval_s,
         trace_dir=(trace_dir / run_id) if trace_dir else None, sleep=sleep,
-        resume=load_resume(trace_dir) if resume and trace_dir else {},
+        resume=load_resume(trace_dir) if resume and trace_dir else {}, run_started=clock,
     )
     incomplete: list[str] = []
     if not document.extraction_complete:
@@ -205,6 +205,10 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
         incomplete.append(f"Модель не отнесла ни к требованиям, ни к вспомогательному тексту {unclassified} из "
                           f"{len(content_blocks)} содержательных блоков: покрытие документа не подтверждено.")
     run.uncovered_normative = uncovered_normative(document, run.requirements, run.block_roles)
+    # Template and metadata text is excluded from the obligation check (checklists say «Да / Нет / Не требуется»), but the
+    # role comes from the model: blocks it put there despite obligation wording are listed for a human to confirm.
+    masked = [block.id for block in document.blocks
+              if run.block_roles.get(block.id) in (BlockRole.TEMPLATE, BlockRole.METADATA) and NORMATIVE.search(block.text)]
     owners = block_owners(run.requirements)
     by_id = {requirement.id: requirement for requirement in run.requirements}
     passes: list[AnalysisPass] = [AnalysisPass(
@@ -213,8 +217,11 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
         unit_name="содержательных блоков", units_total=len(content_blocks),
         units_checked=0 if extract_failure is not None else len(content_blocks) - unclassified,
         reason=f"{extract_failure.code}: {extract_failure.message}" if extract_failure is not None else None,
-        notes=[f"Текст с формулировкой обязательства вне выделенных требований: {len(run.uncovered_normative)}."]
-        if run.uncovered_normative else [])]
+        notes=([f"Текст с формулировкой обязательства вне выделенных требований: {len(run.uncovered_normative)}."]
+               if run.uncovered_normative else [])
+        + ([f"Блоков с формулировкой обязательства, которые модель отнесла к шаблону или служебным данным: {len(masked)} "
+            f"({', '.join(masked[:12])}{' и др.' if len(masked) > 12 else ''}). Как требования они не проверялись; "
+            "убедитесь, что это действительно служебный текст."] if masked else []))]
 
     stop = extract_failure if isinstance(extract_failure, STOP_ERRORS) else None
     candidates = []
@@ -333,7 +340,8 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
             incomplete.append(f"Семантическая проверка не выполнена: {record.reason or 'причина не указана'}")
     if stop is not None:
         incomplete.append(f"Обращения к модели остановлены: {stop.message} Полученные ответы сохранены в трассировке; "
-                          "продолжить без повторных запросов можно с --trace-dir и --resume.")
+                          "продолжить без повторных запросов можно с --trace-dir и --resume (итоговым такой отчёт не "
+                          "станет: для сдачи нужен новый чистый прогон).")
     run.passes = passes
     run.llm_calls = client.records
     passport.model_versions = client.model_versions
@@ -351,4 +359,7 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
              f"(подтверждено {confirmed}, не проверено {run.summary.defects_unverified}), "
              f"вопросов {run.summary.questions_total}, рекомендаций {run.summary.recommendations_total}, "
              f"отклонено кандидатов {run.summary.candidates_rejected}.")
+    if client.trace_problems:  # the analysis is complete; only its audit record is not, which a release check will refuse
+        progress(f"ВНИМАНИЕ: не записано файлов трассировки: {len(client.trace_problems)} ({'; '.join(client.trace_problems[:3])}). "
+                 "Анализ выполнен, но такой прогон нельзя проверить по трассам и сдать как итоговый.")
     return run

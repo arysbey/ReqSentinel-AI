@@ -30,6 +30,7 @@ from .markdown import (
     VERDICT_RU,
     VERIFICATION_RU,
     _usage_rows,
+    completion_text,
     defect_count_line,
     limitations,
 )
@@ -227,7 +228,7 @@ def build_view(run: AnalysisRun, note: str | None = None) -> ReportView:
         *([("Отпечаток движка анализа", p.engine_fingerprint)] if p.engine_fingerprint else []),
         ("Версия рубрики критериев", p.rubric_version),
         ("Идентификатор прогона", p.run_id),
-        ("Статус завершения", "прогон завершён полностью" if p.status == "COMPLETED" else "прогон завершён не полностью"),
+        ("Статус завершения", completion_text(run)),
         *[(name, plain(value)) for name, value in _usage_rows(run)],
     ]
     blocks: list = []

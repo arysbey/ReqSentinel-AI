@@ -84,19 +84,48 @@ def repo(tmp_path: Path) -> Path:
     return root
 
 
-def publish(repo: Path, run: AnalysisRun, **passport) -> Path:
-    """Write the report files as `review` does, with the passport of a clean live run at the current commit."""
+def publish(repo: Path, run: AnalysisRun, *, live_calls: bool = True, **passport) -> Path:
+    """Write the report files as `review` does, with the passport of a clean live run at the current commit.
+
+    With `live_calls` the scripted answers are also turned into what a live run records: each call is a live answer
+    whose SHA-256 is in a LIVE trace file under artifacts/runs/<run_id>, and the usage summary counts them. Without it
+    only the passport says LIVE, which is exactly the forgery the release check must refuse."""
     values = {"mode": "LIVE", "status": "COMPLETED", "git_commit": git(repo, "rev-parse", "--short=12", "HEAD"),
               "git_dirty": False, "engine_fingerprint": engine_fingerprint(repo), "resumed_calls": 0,
               "document_sha256": hashlib.sha256((repo / OFFICIAL).read_bytes()).hexdigest(), **passport}
     report = run.model_copy(deep=True)
     report.passport = RunPassport.model_validate(report.passport.model_dump() | values)
+    if live_calls:
+        traces = repo / "artifacts/runs" / report.passport.run_id
+        shutil.rmtree(traces, ignore_errors=True)
+        traces.mkdir(parents=True)
+        for number, call in enumerate(report.llm_calls, start=1):
+            text = json.dumps({"answer": number, "stage": call.stage})
+            call.source, call.response_sha256 = "live", hashlib.sha256(text.encode("utf-8")).hexdigest()
+            (traces / f"{number:02d}_{call.stage}.json").write_text(json.dumps({
+                "sequence": number, "stage": call.stage, "mode": "LIVE", "resumed": False, "response_text": text,
+                "response_sha256": call.response_sha256, "validation_error": None}), encoding="utf-8")
+        report.passport.usage = report.passport.usage.model_copy(update={
+            "mock_calls": 0, "fresh_successful_calls": len(report.llm_calls),
+            "fresh_attempts": sum(call.attempts for call in report.llm_calls)})
+    return write_report(repo, report)
+
+
+def write_report(repo: Path, report: AnalysisRun) -> Path:
     target = repo / "reports"
     target.mkdir(exist_ok=True)
     (target / "official-report.json").write_text(report.model_dump_json(indent=2), encoding="utf-8", newline="\n")
     (target / "official-report.md").write_text(render_markdown(report), encoding="utf-8", newline="\n")
     (target / "official-report.html").write_text(render_html(report), encoding="utf-8", newline="\n")
     return target / "official-report.json"
+
+
+def tamper(repo: Path, result: Path, change) -> Path:
+    """Edit the saved result as a person could, then regenerate MD and HTML from it, so that only the edited
+    claim is inconsistent (the renderers faithfully show whatever the JSON says)."""
+    data = json.loads(result.read_text(encoding="utf-8"))
+    change(data)
+    return write_report(repo, AnalysisRun.model_validate(data))
 
 
 def check(repo: Path, result: Path) -> tuple[list[str], list[str]]:
@@ -256,6 +285,29 @@ def test_a_symbolic_link_inside_the_engine_rejects_the_report(repo, base_run, tm
     assert any("symbolic link" in p and "src/reqsentinel/linked.py" in p for p in problems), problems
 
 
+def test_a_directory_junction_inside_the_engine_rejects_the_report(repo, base_run, tmp_path):
+    """Windows junctions need no administrator rights, so this link case runs for real; `Path.is_symlink()` is False for
+    them, which is why the old check (is_symlink only) let one through and the fingerprint followed it outside."""
+    winapi = pytest.importorskip("_winapi", reason="junctions exist only on Windows")
+    outside = tmp_path / "outside_rules"
+    outside.mkdir()
+    (outside / "rule.py").write_text("RULE = 1\n", encoding="utf-8")
+    link = repo / "src/reqsentinel/linked_rules"
+    try:
+        winapi.CreateJunction(str(outside), str(link))
+    except OSError as error:
+        pytest.skip(f"junction could not be created here: {error}")
+    assert link.is_junction() and not link.is_symlink()
+    assert "src/reqsentinel/linked_rules" in engine_files(repo)
+    assert "src/reqsentinel/linked_rules/rule.py" not in engine_files(repo)  # the junction is not followed
+    before = engine_fingerprint(repo)
+    (outside / "rule.py").write_text("RULE = 2\n", encoding="utf-8")
+    assert engine_fingerprint(repo) == before  # content outside the tree cannot move the fingerprint either way
+    result = publish(repo, base_run)
+    problems, _ = check(repo, result)
+    assert any("symbolic link or junction" in p and "src/reqsentinel/linked_rules" in p for p in problems), problems
+
+
 def test_a_forged_fingerprint_is_rejected_even_when_git_shows_no_engine_change(repo, base_run):
     result = publish(repo, base_run, engine_fingerprint="sha256:" + "0" * 64)
     verify.write_manifest(result, repo)
@@ -355,3 +407,161 @@ def test_the_official_report_must_come_from_one_model_without_fallback(repo, bas
     run.passport.usage = run.passport.usage.model_copy(update={"fallback_events": ["critic: a → b (quota)"]})
     result = publish(repo, run)
     assert any("switched to a fallback model" in p for p in check(repo, result)[0])
+
+
+# --- Milestone 4A: the release check verifies evidence, not the self-description of the result ---------------------
+
+
+def test_a_mock_run_relabelled_live_is_rejected(repo, base_run):
+    """Before 4A this passed: only the passport was checked, and the scripted answers became a "LIVE" report."""
+    problems, _ = check(repo, publish(repo, base_run, live_calls=False))
+    assert any("not live answers: mock" in p for p in problems), problems
+    assert any("counts mock, replayed or resumed" in p for p in problems), problems
+
+
+def test_the_plausible_live_result_is_tied_to_its_trace_files(repo, base_run):
+    problems, notes = check(repo, publish(repo, base_run))
+    assert problems == []
+    assert any(f"{len(base_run.llm_calls)} model answer(s) match LIVE trace files" in note for note in notes)
+
+
+def _trace_dir(repo: Path, base_run: AnalysisRun) -> Path:
+    return repo / "artifacts/runs" / base_run.passport.run_id
+
+
+def test_missing_or_mismatching_trace_files_reject_the_report(repo, base_run):
+    result = publish(repo, base_run)
+    shutil.rmtree(_trace_dir(repo, base_run))
+    assert any("trace files of the run are missing" in p for p in check(repo, result)[0])
+
+    result = publish(repo, base_run)
+    trace = sorted(_trace_dir(repo, base_run).glob("*_critic_*.json"))[0]
+    record = json.loads(trace.read_text(encoding="utf-8"))
+    record["response_text"] += " "  # the answer in the trace is not the one the result was built from
+    record["response_sha256"] = hashlib.sha256(record["response_text"].encode("utf-8")).hexdigest()
+    trace.write_text(json.dumps(record), encoding="utf-8")
+    problems, _ = check(repo, result)
+    assert any("not in the LIVE trace files" in p and "critic_01" in p for p in problems), problems
+
+    result = publish(repo, base_run)
+    trace = sorted(_trace_dir(repo, base_run).glob("*_extract.json"))[0]
+    trace.write_text(trace.read_text(encoding="utf-8").replace('"LIVE"', '"MOCK"'), encoding="utf-8")
+    assert any("not in the LIVE trace files" in p and "extract" in p for p in check(repo, result)[0])
+
+
+def test_the_manifest_carries_the_answer_hashes_when_the_traces_are_not_committed(repo, base_run):
+    result = publish(repo, base_run)
+    manifest = json.loads(verify.write_manifest(result, repo).read_text(encoding="utf-8"))
+    saved = AnalysisRun.model_validate_json(result.read_text(encoding="utf-8"))
+    assert manifest["answers"] == sorted(call.response_sha256 for call in saved.llm_calls)
+    shutil.rmtree(_trace_dir(repo, base_run))  # traces live in a git-ignored folder: a clean clone has none
+    problems, notes = check(repo, result)
+    assert problems == [] and any("trace files are not present here" in note for note in notes)
+
+    manifest["answers"] = manifest["answers"][1:]  # a manifest that does not list every answer proves nothing
+    verify.manifest_path(result).write_text(json.dumps(manifest), encoding="utf-8")
+    assert any("trace files of the run are missing" in p for p in check(repo, result)[0])
+
+
+def _pass(data: dict, pass_id: str) -> dict:
+    return next(record for record in data["passes"] if record["id"] == pass_id)
+
+
+@pytest.mark.parametrize("change, expected", [
+    (lambda d: d["summary"].update(findings_total=d["summary"]["findings_total"] + 1), "summary counts differ"),
+    (lambda d: d["summary"].update(critical_finding_ids=[]), "summary counts differ"),
+    (lambda d: d["readiness"].update(verdict="READY", reasons=["Готов."]), "readiness verdict differs"),
+    (lambda d: d.update(passes=[p for p in d["passes"] if p["id"] != "critic"]), "required analysis pass critic is missing"),
+    (lambda d: d.update(passes=[p for p in d["passes"] if p["id"] != "set_review"]), "required analysis pass set_review"),
+    (lambda d: _pass(d, "set_interface").update(reason=None), "without a reason"),
+    (lambda d: _pass(d, "review_each").update(status="not_applicable", reason="—"), "analysis pass review_each is"),
+    (lambda d: d.update(llm_calls=[c for c in d["llm_calls"] if not c["stage"].startswith("review_")]),
+     "pass review_each is marked done, but no model call"),
+    (lambda d: d["reviews"][0].update(reviewed=False), "requirements without a model assessment"),
+    (lambda d: d.update(reviews=d["reviews"][1:]), "do not correspond one-to-one"),
+    (lambda d: d["passport"].update(incomplete_reasons=["этап не выполнен"]), "contradicts its incomplete reasons"),
+    (lambda d: d["llm_calls"][0].update(resumed=True), "reused from an earlier run"),
+    (lambda d: d["llm_calls"][0].update(failed=True), "failed model calls"),
+    (lambda d: d["llm_calls"][0].update(response_sha256=None), "without an answer hash"),
+    (lambda d: d["passport"]["usage"].update(fresh_attempts=99), "does not match the call log"),
+    (lambda d: d.update(llm_calls=[]), "records no model calls"),
+])
+def test_internally_inconsistent_results_are_rejected(repo, base_run, change, expected):
+    result = tamper(repo, publish(repo, base_run), change)
+    problems, _ = check(repo, result)
+    assert any(expected in p for p in problems), problems
+
+
+def test_a_pass_not_applicable_with_a_reason_is_accepted(repo, base_run):
+    """Valid input stays valid: "not applicable" with a stated reason is a legitimate status of a set pass."""
+    from reqsentinel.pipeline.decide import decide, summarise
+
+    def no_logic(data):
+        _pass(data, "set_logic").update(status="not_applicable", reason="В документе меньше двух правил.")
+        data["llm_calls"] = [call for call in data["llm_calls"] if call["stage"] != "set_logic"]
+        data["passport"]["usage"].update(fresh_successful_calls=len(data["llm_calls"]),
+                                         fresh_attempts=sum(call["attempts"] for call in data["llm_calls"]))
+        run = AnalysisRun.model_validate(data)  # counts and verdict as the engine computes them for such a run
+        data["summary"] = summarise(run).model_dump(mode="json")
+        data["readiness"] = decide(run).model_dump(mode="json")
+    result = tamper(repo, publish(repo, base_run), no_logic)
+    assert check(repo, result)[0] == []
+
+
+@pytest.mark.parametrize("content", [
+    '{"passport": null}', "[1, 2, 3]", '{"passport": {"mode": "LIVE", "status": "COMPLETED"}}', '{"passport": [], "x": 1}',
+    "{не json", "",
+])
+def test_malformed_result_files_produce_a_verdict_not_a_traceback(repo, content):
+    result = repo / "reports" / "official-report.json"
+    result.parent.mkdir(exist_ok=True)
+    result.write_text(content, encoding="utf-8")
+    problems, _ = check(repo, result)
+    assert problems  # never empty, never an exception
+
+
+@pytest.mark.parametrize("change", [
+    lambda d: d.update(readiness=None),
+    lambda d: d.update(findings={"F-001": "a mapping instead of a list"}),
+    lambda d: d["passport"].update(usage=[1, 2]),
+    lambda d: d.update(llm_calls="none"),
+])
+def test_results_with_wrong_shapes_are_refused(repo, base_run, change):
+    result = publish(repo, base_run)
+    data = json.loads(result.read_text(encoding="utf-8"))
+    change(data)
+    result.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    problems, _ = check(repo, result)
+    assert problems and any("schema" in p or "malformed" in p for p in problems), problems
+
+
+def test_markdown_and_html_are_required(repo, base_run):
+    result = publish(repo, base_run)
+    result.with_suffix(".md").unlink()
+    assert any("official-report.md is missing" in p for p in check(repo, result)[0])
+    result = publish(repo, base_run)
+    result.with_suffix(".html").unlink()
+    assert any("official-report.html is missing" in p for p in check(repo, result)[0])
+
+
+def test_a_missing_organizer_document_is_a_problem_not_a_silent_skip(repo, base_run):
+    result = publish(repo, base_run)
+    (repo / OFFICIAL).unlink()
+    assert any("organizer document" in p and "is missing" in p for p in check(repo, result)[0])
+
+
+def test_a_pdf_must_belong_to_the_result(repo, base_run):
+    from reqsentinel.report.pdf import render_pdf
+
+    result = publish(repo, base_run)
+    run = AnalysisRun.model_validate_json(result.read_text(encoding="utf-8"))
+    result.with_suffix(".pdf").write_bytes(render_pdf(run))
+    assert check(repo, result)[0] == []
+
+    other = run.model_copy(deep=True)
+    other.passport.run_id = "20990101T000000-000000"
+    result.with_suffix(".pdf").write_bytes(render_pdf(other))
+    assert any("does not belong to this result" in p and "run id" in p for p in check(repo, result)[0])
+
+    result.with_suffix(".pdf").write_bytes(b"%PDF-1.4 not really a pdf")
+    assert any("cannot be read as PDF" in p for p in check(repo, result)[0])

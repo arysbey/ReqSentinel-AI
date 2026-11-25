@@ -10,10 +10,15 @@ import pytest
 
 from reqsentinel.config import Settings
 from reqsentinel.llm.mock import MockProvider
+from reqsentinel.pipeline.wire import Aspect, Dimension
 
 FIXTURES = Path(__file__).parent / "fixtures"
 PASS_ALL = {name: "PASS" for name in ("necessary", "appropriate", "unambiguous", "complete", "singular", "feasible",
                                       "verifiable", "correct", "conforming")}
+# A set pass that really examined everything says so: every logic dimension and every interface aspect is reported.
+# Fixtures that omit them describe an incomplete answer, which the readiness decision discloses as a coverage gap.
+ALL_DIMENSIONS = [{"dimension": dimension.value, "checked": True, "note": ""} for dimension in Dimension]
+ALL_ASPECTS = [{"aspect": aspect.value, "status": "ok", "note": ""} for aspect in Aspect]
 
 
 def pytest_configure(config):
@@ -127,7 +132,7 @@ def cashback_answers(stage: str, system: str, prompt: str) -> dict:
     if stage == "set_acceptance":
         return {"checks": [], "findings": []}
     if stage == "set_logic":
-        return {"pairs": [], "dimensions": [], "findings": []}
+        return {"pairs": [], "dimensions": [dict(item) for item in ALL_DIMENSIONS], "findings": []}
     if stage.startswith("critic_"):
         return supporting_critic(prompt)
     raise AssertionError(f"unexpected stage {stage}")

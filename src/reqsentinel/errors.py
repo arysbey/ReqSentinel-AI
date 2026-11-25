@@ -81,6 +81,14 @@ class LLMUnavailable(LLMError):
     code = "LLM_UNAVAILABLE"
 
 
+class LLMAccessLost(LLMUnavailable):
+    """The service rejected the key (HTTP 401/403) after it had already answered in this run. On the first request a
+    rejected key is a configuration error (exit 4, nothing to save); in the middle of a run it is a stop like quota
+    exhaustion, so the answers already paid for end up in an INCOMPLETE report instead of being lost."""
+
+    code = "LLM_ACCESS_LOST"
+
+
 class LLMOutputError(LLMError):
     code = "LLM_INVALID_OUTPUT"
 

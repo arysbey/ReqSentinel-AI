@@ -64,6 +64,8 @@ class StructuredClient:
     clock: Callable[[], float] = time.monotonic
     records: list[LLMCallRecord] = field(default_factory=list)
     model_versions: list[str] = field(default_factory=list)
+    trace_problems: list[str] = field(default_factory=list)  # a trace that could not be written never stops the analysis
+    run_started: float | None = None  # `clock` value at the start of the run: each call records when it ended
     _last_call: float | None = None
     _sequence: int = 0
 
@@ -87,7 +89,7 @@ class StructuredClient:
                     self.records.append(LLMCallRecord(
                         stage=stage, model=self.provider.model, source=self._source(), attempts=attempts,
                         failed_attempts=attempts, duration_s=round(self.clock() - started, 2), repaired=repair > 0,
-                        failed=True, error=f"{exc.code}: {exc.message}"[:300],
+                        failed=True, error=f"{exc.code}: {exc.message}"[:300], ended_at_s=self._offset(),
                     ))
                     raise
                 self._last_call = self.clock()
@@ -102,6 +104,7 @@ class StructuredClient:
                 duration_s=round(duration, 2), prompt_tokens=response.prompt_tokens, output_tokens=response.output_tokens,
                 thinking_tokens=response.thinking_tokens, total_tokens=response.total_tokens,
                 cached_tokens=response.cached_tokens, repaired=repair > 0,
+                response_sha256=hashlib.sha256(response.text.encode("utf-8")).hexdigest(), ended_at_s=self._offset(),
             ))
             try:
                 parsed = response_model.model_validate(_load_json(response.text))
@@ -121,6 +124,9 @@ class StructuredClient:
             f"Модель {self.max_repairs + 1} раз(а) вернула ответ, не прошедший проверку схемы, на этапе «{stage}»: {last_error}",
             "Повторите запуск; если ошибка повторяется, выберите другую модель в GEMINI_MODEL.",
         )
+
+    def _offset(self) -> float | None:
+        return None if self.run_started is None else round(self.clock() - self.run_started, 2)
 
     def _source(self) -> str:
         return {RunMode.LIVE: "live", RunMode.MOCK: "mock", RunMode.REPLAY: "replay"}[self.provider.mode]
@@ -148,7 +154,6 @@ class StructuredClient:
         if self.trace_dir is None:
             return
         self._sequence += 1
-        self.trace_dir.mkdir(parents=True, exist_ok=True)
         payload = {
             "sequence": self._sequence, "stage": stage, "mode": str(self.provider.mode), "provider": self.provider.name,
             "model": response.model or self.provider.model, "model_version": response.model_version,
@@ -161,7 +166,11 @@ class StructuredClient:
             "attempts": response.attempts, "failed_attempts": response.failed_attempts,
         }
         target = self.trace_dir / f"{self._sequence:02d}_{stage}.json"
-        target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            self.trace_dir.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError as exc:  # the answer was received and is used; only its record is missing, which is disclosed
+            self.trace_problems.append(f"{target.name}: {exc.strerror or exc}")
 
 
 def load_resume(trace_root: Path) -> dict[str, dict]:
@@ -177,12 +186,23 @@ def load_resume(trace_root: Path) -> dict[str, dict]:
     return answers
 
 
+USAGE_KEYS = ("prompt", "output", "thinking", "total", "cached")
+
+
 def usable_trace(record) -> bool:
-    """A recorded LIVE answer that passed validation and whose text still matches its recorded hash."""
+    """A recorded LIVE answer that passed validation, whose text still matches its recorded hash and whose metadata has
+    the shape the run writes (a damaged usage block is refused here instead of crashing the resumed run)."""
     if not isinstance(record, dict) or record.get("mode") != str(RunMode.LIVE) or record.get("validation_error"):
         return False
     text = record.get("response_text")
     if not isinstance(text, str) or not text or not isinstance(record.get("request_sha256"), str):
+        return False
+    usage = record.get("usage")
+    if usage is not None and (not isinstance(usage, dict) or any(
+            not (usage.get(key) is None or (isinstance(usage.get(key), int) and not isinstance(usage.get(key), bool)
+                                             and usage.get(key) >= 0)) for key in USAGE_KEYS)):
+        return False
+    if record.get("model_version") is not None and not isinstance(record.get("model_version"), str):
         return False
     recorded = record.get("response_sha256")
     return recorded is None or recorded == hashlib.sha256(text.encode("utf-8")).hexdigest()

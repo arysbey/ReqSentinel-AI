@@ -32,6 +32,7 @@ from ..models import (
     Status,
 )
 from ..rubric import INDIVIDUAL_IDS, SET_IDS
+from ..rubric import title as criterion_title
 from ..textnorm import shorten
 from .prompts import (
     SYSTEM,
@@ -60,6 +61,15 @@ NOT_REVIEWED_NOTE = "Модель не вернула оценку по этом
 STOP_ERRORS = (LLMQuotaError, LLMUnavailable, BudgetExceeded)
 MAX_PAIRS = 25
 MAX_FACT_LINES = 60
+DIMENSION_RU = {
+    Dimension.RULES: "правила", Dimension.NUMBERS_UNITS: "числа и единицы", Dimension.TIME: "время и сроки",
+    Dimension.TERMINOLOGY: "термины", Dimension.STATES: "статусы и состояния",
+}
+ASPECT_RU = {
+    Aspect.METHOD_SEMANTICS: "семантика метода", Aspect.PARAMETERS: "параметры", Aspect.RESPONSE_FIELDS: "поля ответа",
+    Aspect.STATUS_CODES: "коды ответа", Aspect.ERRORS: "ошибки", Aspect.EXAMPLES: "примеры",
+    Aspect.INTEGRATION_FIT: "согласование с документом",
+}
 
 
 @dataclass
@@ -222,8 +232,10 @@ def acceptance_pass(client, document, requirements, model: RelationshipModel, fa
                        WireAcceptanceReview, record)
     if wire is None:
         return PassResult(record, error=error)
-    known = {criterion.id for criterion in criteria} | {criterion.original_id for criterion in criteria if criterion.original_id}
-    record.units_checked = min(len(criteria), len({check.acceptance_id.strip() for check in wire.checks} & known))
+    answered = {check.acceptance_id.strip() for check in wire.checks}
+    record.unconfirmed = [f"критерий приёмки {_label(criterion)}" for criterion in criteria
+                          if criterion.id not in answered and not (criterion.original_id and criterion.original_id in answered)]
+    record.units_checked = len(criteria) - len(record.unconfirmed)
     unclear = sum(check.follows.value != "yes" for check in wire.checks)
     if unclear:
         record.notes.append(f"Критериев, результат которых не выводится из правил или противоречит им: {unclear}.")
@@ -242,7 +254,8 @@ def logic_pass(client, document, requirements, model: RelationshipModel, facts, 
                                   reason="Меньше двух требований — сравнивать нечего.", unit_name="пар требований",
                                   units_total=0, units_checked=0))
     ids = {requirement.id for requirement in rules}
-    edges = [edge for edge in model.edges if edge.a in ids and edge.b in ids][:MAX_PAIRS]
+    candidates_all = [edge for edge in model.edges if edge.a in ids and edge.b in ids]
+    edges = candidates_all[:MAX_PAIRS]  # the strongest pairs first (graph order); the rest is disclosed below
     pairs = [f"{_label(model.nodes[edge.a].requirement)} ↔ {_label(model.nodes[edge.b].requirement)}: "
              f"{'; '.join(edge.reasons) or 'связь по тексту'}" for edge in edges]
     blocks = {block_id for requirement in requirements for block_id in requirement.block_ids}
@@ -256,10 +269,18 @@ def logic_pass(client, document, requirements, model: RelationshipModel, facts, 
     given = {frozenset((edge.a, edge.b)) for edge in edges}
     answered = {frozenset((check.first.strip(), check.second.strip())) for check in wire.pairs}
     record.units_checked = len(given & answered)
+    record.unconfirmed = [f"пара {_label(model.nodes[edge.a].requirement)} ↔ {_label(model.nodes[edge.b].requirement)}"
+                          for edge in edges if frozenset((edge.a, edge.b)) not in answered]
+    if len(candidates_all) > len(edges):
+        hidden = len(candidates_all) - len(edges)
+        record.notes.append(f"Пар-кандидатов найдено {len(candidates_all)}; модели переданы {len(edges)} самых сильных, "
+                            f"остальные {hidden} не сопоставлялись попарно (их охватывает только общий анализ набора).")
+        record.unconfirmed.append(f"{hidden} пар-кандидатов сверх лимита {MAX_PAIRS} (попарно не сопоставлялись)")
     checked = {entry.dimension for entry in wire.dimensions if entry.checked}
-    missing = [dimension.value for dimension in Dimension if dimension not in checked]
+    missing = [DIMENSION_RU[dimension] for dimension in Dimension if dimension not in checked]
     if missing:
         record.notes.append("Модель не отметила проверку измерений: " + ", ".join(missing) + ".")
+        record.unconfirmed += [f"измерение «{name}»" for name in missing]
     conflicts = sum(check.relation.value in ("conflict", "unclear") for check in wire.pairs)
     if conflicts:
         record.notes.append(f"Пар с конфликтом или неясным взаимодействием: {conflicts}.")
@@ -292,8 +313,10 @@ def interface_pass(client, document, requirements, facts: DocumentFacts, owners)
                        WireInterfaceReview, record)
     if wire is None:
         return PassResult(record, error=error)
-    record.units_checked = len({entry.aspect for entry in wire.aspects})
-    problems = [entry.aspect.value for entry in wire.aspects if entry.status.value == "problem"]
+    reported = {entry.aspect for entry in wire.aspects}
+    record.units_checked = len(reported)
+    record.unconfirmed = [f"аспект «{ASPECT_RU[aspect]}»" for aspect in Aspect if aspect not in reported]
+    problems = [ASPECT_RU[entry.aspect] for entry in wire.aspects if entry.status.value == "problem"]
     if problems:
         record.notes.append("Аспекты с замечаниями: " + ", ".join(problems) + ".")
     _coverage_note(record)
@@ -326,6 +349,7 @@ def coverage_pass(client, document, requirements, model: RelationshipModel, unco
     missing = [criterion for criterion in SET_IDS if criterion not in proposed]
     if missing:
         record.notes.append("Критерии набора без оценки модели: " + ", ".join(missing) + ".")
+        record.unconfirmed = [f"критерий набора «{criterion_title(criterion)}»" for criterion in missing]
     assessments = [
         CriterionAssessment(criterion=criterion, status=Status.UNCERTAIN,
                             model_status=proposed[criterion].status if criterion in proposed else None,

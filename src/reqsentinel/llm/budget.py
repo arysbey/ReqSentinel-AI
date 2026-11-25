@@ -97,7 +97,8 @@ class Budget:
             raise BudgetExceeded(
                 f"Исчерпан бюджет попыток обращения к модели ({self.max_requests}) на этапе «{stage}». "
                 "Новые запросы не отправляются.",
-                "Увеличьте REQSENTINEL_MAX_REQUESTS или продолжите позже с --resume: полученные ответы сохранены.",
+                "Увеличьте REQSENTINEL_MAX_REQUESTS или продолжите позже с --resume: полученные ответы сохранены. Для "
+                "итогового отчёта нужен новый чистый прогон без --resume.",
             )
         planned = self.used_tokens + estimated_prompt_tokens + output_allowance
         if self.max_total_tokens and planned > self.max_total_tokens:

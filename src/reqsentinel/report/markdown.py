@@ -16,6 +16,7 @@ from ..models import (
     SourceSpan,
     Status,
 )
+from ..pipeline.decide import coverage_gaps
 from ..rubric import ALL, INDIVIDUAL, SET, title
 from ..textnorm import shorten
 
@@ -209,7 +210,7 @@ def _passport(run: AnalysisRun) -> list[str]:
         *([("Отпечаток движка анализа", f"`{p.engine_fingerprint}`")] if p.engine_fingerprint else []),
         ("Версия рубрики критериев", p.rubric_version),
         ("Идентификатор прогона", f"`{p.run_id}`"),
-        ("Статус завершения", "прогон завершён полностью" if p.status == "COMPLETED" else "**прогон завершён не полностью**"),
+        ("Статус завершения", f"**{completion_text(run)}**" if p.status != "COMPLETED" else completion_text(run)),
         *_usage_rows(run),
     ]
     lines = ["| Параметр | Значение |", "| :--- | :--- |"] + [f"| {name} | {_cell(value)} |" for name, value in rows]
@@ -219,6 +220,17 @@ def _passport(run: AnalysisRun) -> list[str]:
     for warning in document.warnings:
         lines += ["", f"> Предупреждение при чтении документа: {_text(warning)}"]
     return lines
+
+
+def completion_text(run: AnalysisRun) -> str:
+    """Run completion and coverage are different things: every stage may have run while part of the text or of a set
+    pass stayed unconfirmed. The passport says both, so "completed" never reads as "everything was checked"."""
+    if run.passport.status != "COMPLETED":
+        return "прогон завершён не полностью"
+    gaps = len(coverage_gaps(run))
+    if gaps:
+        return f"все этапы выполнены; покрытие проверки неполное (пробелов: {gaps}, перечислены в разделе «Итог»)"
+    return "прогон завершён полностью"
 
 
 def _semantic_line(finding: Finding) -> list[str]:
@@ -545,4 +557,33 @@ def render_markdown(run: AnalysisRun, note: str | None = None) -> str:
                 out.append(f"| {stage.stage_group} | {stage.calls} | {stage.attempts} ({stage.failed_attempts}) | {stage.duration_s} "
                            f"| {'—' if stage.total_tokens is None else stage.total_tokens} |")
             out.append("")
+    return "\n".join(out).rstrip() + "\n"
+
+
+def render_input_failure(document_name: str, code: str, message: str, hint: str | None, created_at: str,
+                         version: str, removed: list[str] | None = None) -> str:
+    """Diagnostic report for a document that could not be read (organizers, kick-off: a clear diagnosis in the
+    report, not a crash). Nothing was analysed and no model request was sent, so no verdict is given."""
+    out = [
+        "# Отчёт ReqSentinel AI: проверка не выполнялась", "",
+        "**Итог: ПРОВЕРКА НЕ ВЫПОЛНЯЛАСЬ — документ не удалось прочитать.** Требования не выделялись и не оценивались, "
+        "вывод о готовности документа не делается. Обращений к модели не было, квота не расходовалась.", "",
+        "## Диагностика", "",
+        "| Поле | Значение |", "| :--- | :--- |",
+        f"| Документ | {_cell(document_name)} |",
+        f"| Код ошибки | {_cell(code)} |",
+        f"| Что произошло | {_cell(message)} |",
+        f"| Что сделать | {_cell(hint)} |",
+        f"| Время | {_cell(created_at)} |",
+        f"| Агент | ReqSentinel AI {_cell(version)} |", "",
+        "## Что проверено", "",
+        "- Документ передан детерминированному модулю чтения; на этом шаге произошла ошибка, указанная выше.",
+        "- Ни одно требование не проверялось: отсутствие замечаний в этом отчёте ничего не говорит о качестве документа.",
+        "- Поддерживаемые форматы: PDF с текстовым слоем, Markdown, текст в UTF-8. Сканы без текстового слоя (нужен OCR) "
+        "не распознаются.", "",
+    ]
+    if removed:
+        out += ["## Файлы прежнего прогона", "",
+                "Файлы по путям этого запуска остались от прежнего прогона и удалены, чтобы не смешивать его результат "
+                "с этой диагностикой: " + ", ".join(_code(name) for name in removed) + ".", ""]
     return "\n".join(out).rstrip() + "\n"
