@@ -35,7 +35,7 @@ Language: write every free-text field (statement, title, explanation, impact, su
 
 
 # Every wrapper element the prompts (and the structured client's repair feedback) put around untrusted text.
-WRAPPER_TAGS = ("candidates?", "established", "acceptance_criteria", "pairs_to_examine", "facts_checked_by_code", "scope_items", "items",
+WRAPPER_TAGS = ("candidates?", "established", "acceptance_criteria", "pairs_to_examine", "facts_checked_by_code", "scope_items", "items", "places",
                 "observations_by_code", "document", "requirements?", "validation_feedback")
 _WRAPPER_TAG = re.compile(r"<(\s*/?)\s*(" + "|".join(WRAPPER_TAGS) + r")\b", re.IGNORECASE)
 
@@ -284,11 +284,12 @@ For each candidate:
    - blocks_testing: an acceptance test cannot be written, or passes or fails depending on which text is followed;
    - customer_or_money_impact: a realistic scenario leads to wrong amounts, wrong or missing customer notifications or decisions, or a security or compliance exposure;
    - local_wording_only: the meaning is recoverable from the context; only the wording is unclear;
-   - core_business_flow: the consequence occurs in the main scenario the specification exists for (its central calculation, decision, operation or customer notification) during ordinary use — not only in an error branch, a rare boundary case, an integrator's handling of a response, or the wording of a message;
-   - boundary_only: the consequence occurs only for inputs at a boundary (a period or day change, an exact limit value, a time-zone edge) or in a rare combination of conditions;
+   - core_business_flow: the consequence occurs in the main scenario the specification exists for (its central calculation, decision, operation or customer notification) during ordinary use — including a boundary that ordinary use crosses all the time (every period change, the threshold or limit the feature exists to apply) — not only in an error branch, a rare edge case, an integrator's handling of a response, or the wording of a message;
+   - boundary_only: the consequence occurs only for rare edge inputs that ordinary use seldom reaches (a value hit exactly to the unit, a time-zone or calendar edge) or in a rare combination of conditions. A boundary that every customer or object crosses in ordinary use (each period change, the threshold crossing the feature exists for) is not boundary_only: answer core_business_flow for it;
    - non_behavioural: the consequence concerns document metadata, layout, headings or naming, or an environment or configuration value (an address, a version, a missing link), and not what the system does.
 6. `reasoning`: 1–3 Russian sentences with the decisive point.
-7. Candidates that carry the same `group` attribute were put together by the program because they cite the same places or use similar words; they may or may not describe the same problem. Compare them with each other. When several state the same problem, judge the one that states it most completely and mark each of the others DUPLICATE with that candidate's id; when they state different problems, judge each on its own and say in `reasoning` how they differ. Two candidates that state the same problem must never receive opposite verdicts.
+7. `restatement` — only when the candidate is kept (SUPPORTED, REQUIRES_CLARIFICATION, or a refuting verdict with `residual_ambiguity` true) but part of its claim is refuted by the document or not proven by the cited text (a cause, value, missing item, source or consequence it names that the document contradicts or does not show): `title` and `explanation` rewritten in Russian to state only the part that stands, and `consequence` when the candidate's `consequence` relies on the removed part. Add no new claims, facts or places and make it no longer than the original; name the removed part in `reasoning`. Leave it null when the whole claim stands.
+8. Candidates that carry the same `group` attribute were put together by the program because they cite the same places or use similar words; they may or may not describe the same problem. Compare them with each other. When several state the same problem, judge the one that states it most completely and mark each of the others DUPLICATE with that candidate's id; when they state different problems, judge each on its own and say in `reasoning` how they differ. Two candidates that state the same problem must never receive opposite verdicts.
 
 Rules: two genuine quotations are not a contradiction if their meanings are compatible. A preference for another design is a recommendation, not a defect. Be strict but fair: a real defect is SUPPORTED even if it is small. The program computes severity from the impact flags; do not argue about severity. Return exactly one verdict per candidate id.
 
@@ -320,6 +321,7 @@ For each candidate decide again, strictly from the document text, following the 
    - a refuting verdict rests on document text named in `reasoning`; set `residual_ambiguity` for it exactly as in the critic method (true when the behaviour is still not stated explicitly and could be implemented differently — then give impact and owner_question);
    - impact flags: conflicting_obligations, blocks_implementation, blocks_testing, customer_or_money_impact, local_wording_only, core_business_flow, boundary_only, non_behavioural — answer each literally; impact is required for SUPPORTED, REQUIRES_CLARIFICATION and a refuting verdict with residual_ambiguity true, null otherwise.
 5. `reasoning`: 1–3 Russian sentences with the decisive point, naming the document text it rests on.
+6. `restatement` exactly as in the critic method: only for a kept candidate whose claim is partly refuted or not proven — the title and explanation (and consequence, when it relies on the removed part) restated in Russian with only the part that stands, nothing new, no longer than the original; null when the whole claim stands.
 
 The program computes severity from the impact flags; do not argue about severity. Return exactly one verdict per candidate id.
 
@@ -367,12 +369,16 @@ For each listed pair build a concrete scenario in which both requirements apply 
 {render_document(document)}"""
 
 
-def consolidate_prompt(items: list[str]) -> str:
+def consolidate_prompt(items: list[str], places: list[str] | None = None) -> str:
     """Equivalence check over the items already accepted for publication; the document itself is not needed."""
-    return f"""Task: the items in <items> were accepted for publication by separate checks. Find items that state THE SAME problem, so that the report shows each problem once.
+    return f"""Task: the items in <items> were accepted for publication by separate checks. Find items that state THE SAME problem, and items that repeat PART of what other items state, so that the report shows each problem once.
 
 Two items state the same problem when fixing one of them in the document necessarily fixes the other: the same missing or conflicting information, the same decision the owner has to take. They may cite the same, neighbouring or different places and may be worded differently or have different categories. They are NOT the same when they concern different obligations, different fields or operations, or when one also states a further, distinct problem.
 
-Return `groups`: for each set of equivalent items, `keep` — the id of the item that states the problem most completely, `same` — the ids of the other items of the set, `reasoning` — one Russian sentence on why fixing one fixes the others. Leave items that have no equivalent out of `groups`. Return an empty list when no two items are equivalent.
+1. `groups`: for each set of equivalent items, `keep` — the id of the item that states the problem most completely, `same` — the ids of the other items of the set, `reasoning` — one Russian sentence on why fixing one fixes the others. Leave items that have no equivalent out of `groups`.
+2. `overlaps`: an item that is not equivalent to another as a whole, but part of whose claim is already stated by other items. `item` — its id; `covered_by` — the ids of the items that state the repeated part; `reasoning` — one Russian sentence naming the shared part. `remainder` — null only when everything the item states is already stated by the `covered_by` items together; otherwise its `title` and `explanation` rewritten in Russian to state only what the `covered_by` items do not (the distinct obligation, field, operation, case or decision), shorter than the original and with nothing new. Keep distinct obligations apart: when the items differ in what has to be fixed, give a remainder rather than null. Do not list an item of `groups` here, and do not list an item both as `item` and in `covered_by`.
+3. `scope_links`: <places>, when present, lists places of the document's own checklist or template and process descriptions with the first assessment of the completeness pass. For each place, `place` — its id (S01, S02, …) and `items` — the ids of the items that state that the topic of this place is missing, incomplete, conflicting or wrong in the document. Leave places without such items out.
 
-{_hints("items", items)}"""
+Return empty lists when nothing applies.
+
+{_hints("items", items)}{_hints("places", places or [])}"""

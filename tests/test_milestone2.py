@@ -449,7 +449,7 @@ def test_report_separates_defects_questions_recommendations_and_rejections():
     report = render_markdown(run)
     # Appendix A was renamed in Milestone 3A: it also lists defects without a semantic verdict, which are not "confirmed".
     for heading in ("## Приложение А. Дефекты с подтверждёнными цитатами", "## Приложение Б. Очередь решений для владельца требований",
-                    "## Приложение В. Рекомендации", "## Приложение Г. Отклонённые и неподтверждённые кандидаты",
+                    "## Приложение В. Рекомендации", "## Приложение Г. Отклонённые кандидаты и объединённые повторы",
                     "## Приложение Д. Покрытие анализа и ограничения", "## Приложение Е. Методика"):
         assert heading in report
     assert "Что происходит с кэшбэком при возврате покупки?" in report

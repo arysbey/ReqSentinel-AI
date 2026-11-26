@@ -100,6 +100,10 @@ def _finding(finding: Finding, rewrite) -> None:
         finding.semantic.reasoning = rewrite(finding.semantic.reasoning)
     for item in finding.merged:
         item.title, item.reason = rewrite(item.title), rewrite(item.reason)
+    if finding.original_wording is not None:
+        original = finding.original_wording
+        original.title, original.explanation = rewrite(original.title), rewrite(original.explanation)
+        original.impact = rewrite(original.impact)
 
 
 def humanize_references(run: AnalysisRun) -> None:

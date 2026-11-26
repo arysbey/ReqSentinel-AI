@@ -47,7 +47,7 @@ from ..provenance import engine_fingerprint, loaded_engine_fingerprint
 from ..rubric import RUBRIC_VERSION, SET_IDS
 from .consolidate import consolidate
 from .critic import STOP_ERRORS, critique
-from .decide import decide, order_and_number, summarise
+from .decide import decide, order_and_number, settle_scope, summarise
 from .extract import NORMATIVE, extract_requirements, uncovered_normative
 from .refs import humanize_references
 from .severity import assign_severity
@@ -340,7 +340,7 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
     for finding in published:
         assign_severity(finding)
     progress("Проверка повторов среди принятых замечаний…")
-    consolidation = consolidate(client, document, published, stop_before=stop is not None)
+    consolidation = consolidate(client, document, published, stop_before=stop is not None, scope_checks=run.scope_checks)
     passes.append(consolidation.record)
     stop = stop or consolidation.error
     published = [finding for finding in published if not finding.duplicate]
@@ -355,9 +355,7 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
         finding.id = f"X-{number:03d}"
     _link_merged_duplicates(run)
     settle_statuses(run.reviews, run.set_assessments, run.findings)
-    for check in run.scope_checks:
-        check.finding_ids = [finding.id for finding in run.findings
-                             if any(span.block_id == check.block_id for span in finding.verified_spans)]
+    settle_scope(run, consolidation.scope_links)
 
     for record in passes:
         if record.status in (PassStatus.FAILED, PassStatus.SKIPPED) and record.id != "critic":
@@ -385,7 +383,7 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
     progress(f"Готово: требований {run.summary.requirements_total}, дефектов с цитатами {run.summary.findings_total} "
              f"(подтверждено {confirmed}, не проверено {run.summary.defects_unverified}), "
              f"вопросов {run.summary.questions_total}, рекомендаций {run.summary.recommendations_total}, "
-             f"отклонено кандидатов {run.summary.candidates_rejected}.")
+             f"отклонено кандидатов {run.summary.candidates_rejected}, объединено повторов {run.summary.candidates_merged}.")
     if client.trace_problems:  # the analysis is complete; only its audit record is not, which a release check will refuse
         progress(f"ВНИМАНИЕ: не записано файлов трассировки: {len(client.trace_problems)} ({'; '.join(client.trace_problems[:3])}). "
                  "Анализ выполнен, но такой прогон нельзя проверить по трассам и сдать как итоговый.")

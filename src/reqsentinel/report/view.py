@@ -14,6 +14,7 @@ from ..pipeline.decide import decision_queue
 from ..rubric import ALL, INDIVIDUAL, SET, title
 from ..textnorm import shorten
 from .markdown import (
+    APPENDIX_D_TITLE,
     ASSURANCE_RU,
     ASSURANCE_SHORT_RU,
     CATEGORY_RU,
@@ -33,12 +34,15 @@ from .markdown import (
     VERDICT_RU,
     VERIFICATION_RU,
     _usage_rows,
+    appendix_d_intro,
     completion_text,
     defect_count_line,
     generation_text,
     limitations,
+    merged_rows,
     merged_text,
     queue_text,
+    rejected_rows,
     repeat_step,
     scope_rows,
 )
@@ -253,7 +257,7 @@ def build_view(run: AnalysisRun, note: str | None = None) -> ReportView:
     # 2. short conclusion -----------------------------------------------------------------------------------------
     counts = (f"Требований выделено: {summary.requirements_total}. {defect_count_line(summary)} Вопросов владельцу: "
               f"{summary.questions_total}. Рекомендаций: {summary.recommendations_total}. Отклонённых кандидатов: "
-              f"{summary.candidates_rejected}.")
+              f"{summary.candidates_rejected}; объединено повторов: {summary.candidates_merged}.")
     sections.append(Section("summary", "2. Краткий вывод", [
         Callout(VERDICT_RU[readiness.verdict] + ".", VERDICT_TONE[readiness.verdict], "Вывод"),
         Bullets(list(readiness.reasons)), Para(counts)]))
@@ -352,7 +356,8 @@ def build_view(run: AnalysisRun, note: str | None = None) -> ReportView:
         ["Критичных / существенных / незначительных",
          f"{severity.get('critical', 0)} / {severity.get('major', 0)} / {severity.get('minor', 0)}"],
         ["Вопросов владельцу / рекомендаций", f"{summary.questions_total} / {summary.recommendations_total}"],
-        ["Кандидатов всего / отклонено проверкой", f"{summary.candidates_total} / {summary.candidates_rejected}"],
+        ["Кандидатов всего / отклонено проверкой / объединено как повторы",
+         f"{summary.candidates_total} / {summary.candidates_rejected} / {summary.candidates_merged}"],
         ["Цитат проверено / подтверждено исходным текстом", f"{summary.evidence_total} / {summary.evidence_verified}"],
     ]
     key_rows = []
@@ -422,16 +427,15 @@ def build_view(run: AnalysisRun, note: str | None = None) -> ReportView:
     blocks = [finding_card(run, finding) for finding in advice] or [Para("Рекомендаций нет.")]
     sections.append(Section("app-c", "Приложение В. Рекомендации (необязательные улучшения)", blocks))
 
-    blocks = [Para(f"Кандидатов всего: {summary.candidates_total}. Опубликовано: {len(run.findings)}. Отклонено: "
-                   f"{summary.candidates_rejected}. Отклонённые кандидаты не считаются дефектами и приведены для прозрачности: "
-                   "цитата не найдена в исходнике, текст документа опровергает утверждение, доказательств недостаточно или "
-                   "это дубликат.", "muted")]
-    if run.rejected_findings:
-        blocks.append(Table(["№", "Кандидат", "Источник", "Требования", "Причина отклонения"],
-                            [[finding.id, finding.title, _source(finding), ", ".join(finding.requirement_ids) or "—",
-                              " ".join(finding.verification_notes) or "—"] for finding in run.rejected_findings],
-                            [0.7, 2.2, 1.3, 1.1, 3.7], small=True))
-    sections.append(Section("app-d", "Приложение Г. Отклонённые и неподтверждённые кандидаты", blocks))
+    blocks = [Para(appendix_d_intro(run), "muted"), Sub("Г.1. Отклонённые проверкой")]
+    rows = rejected_rows(run, _source)
+    blocks.append(Table(["№", "Кандидат", "Источник", "Требования", "Причина отклонения"], rows,
+                        [0.7, 2.2, 1.3, 1.1, 3.7], small=True) if rows else Para("Отклонённых кандидатов нет."))
+    blocks.append(Sub("Г.2. Повторы, объединённые с другими замечаниями"))
+    rows = merged_rows(run, _source)
+    blocks.append(Table(["№", "Кандидат", "Источник", "Объединён с", "Основание"], rows,
+                        [0.7, 2.2, 1.3, 1.1, 3.7], small=True) if rows else Para("Объединённых повторов нет."))
+    sections.append(Section("app-d", APPENDIX_D_TITLE, blocks))
 
     unproven = sum(assessment.status is Status.UNCERTAIN and not assessment.finding_ids
                    for review in run.reviews for assessment in review.assessments)

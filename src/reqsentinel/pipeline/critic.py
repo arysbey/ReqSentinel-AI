@@ -41,6 +41,7 @@ from ..models import (
     Finding,
     Impact,
     Origin,
+    OriginalWording,
     OwnerQuestion,
     Requirement,
     SemanticCheck,
@@ -50,7 +51,7 @@ from ..models import (
 from ..textnorm import shorten
 from .prompts import CRITIC_SYSTEM, _inert, critic_prompt, inert_line, reconcile_prompt
 from .verify import PAIR_TYPES, absorb, verify_evidence
-from .wire import CriticVerdict, WireCritique
+from .wire import CriticVerdict, WireCritique, WireRestatement
 
 CRITIC_BATCH = 12
 RECONCILE_LIMIT = 16  # candidates in the single reconciliation call; the rest is settled conservatively and disclosed
@@ -239,6 +240,8 @@ def _render(finding: Finding, requirements: dict[str, Requirement], index: Block
     lines = [f'<candidate id="{finding.candidate_id}"{label} scope="{finding.scope}" type="{finding.type}" '
              f'criterion="{finding.criterion}" source="{finding.found_by or finding.rule_id or "review"}">',
              f"title: {_inert(finding.title)}", f"claim: {_inert(' '.join(finding.explanation.split()))}"]
+    if finding.impact:
+        lines.append(f"consequence: {_inert(shorten(' '.join(finding.impact.split()), 240))}")
     lines += extra or []
     for req_id in finding.requirement_ids[:6]:
         requirement = requirements.get(req_id)
@@ -258,6 +261,33 @@ def _render(finding: Finding, requirements: dict[str, Requirement], index: Block
             lines.append(f"checked_by_code: {_inert(relation.text)}")
     lines.append("</candidate>")
     return "\n".join(lines)
+
+
+NARROW_SLACK = 1.15  # a restated claim may be at most this much longer than the original (plus a little): nothing new
+NARROWED_NOTE = ("Формулировка сокращена по итогам проверки критика: опровергнутая или не доказанная часть исходного "
+                 "утверждения убрана (что именно — в строке семантической проверки; исходная формулировка сохранена в "
+                 "JSON-результате, поле original_wording).")
+
+
+def narrow(finding: Finding, restatement: WireRestatement, by: str, note: str) -> bool:
+    """Publish only the part of a claim that a later check kept. Code accepts a restatement only when it is not longer
+    than the original (it may remove, never add) and keeps the original wording for the audit trail."""
+    explanation = " ".join((restatement.explanation or "").split())
+    if len(explanation) < 10 or len(explanation) > len(finding.explanation) * NARROW_SLACK + 40:
+        return False
+    if finding.original_wording is None:
+        finding.original_wording = OriginalWording(title=finding.title, explanation=finding.explanation,
+                                                   impact=finding.impact)
+    finding.original_wording.narrowed_by.append(by)
+    finding.explanation = explanation
+    title = " ".join((restatement.title or "").split())
+    if 3 <= len(title) <= len(finding.title) * 1.3 + 20:
+        finding.title = title
+    consequence = " ".join((restatement.consequence or "").split())
+    if consequence and finding.impact and len(consequence) <= len(finding.impact) * NARROW_SLACK + 40:
+        finding.impact = consequence
+    finding.verification_notes.append(note)
+    return True
 
 
 def _not_checked(finding: Finding, note: str) -> None:
@@ -598,3 +628,8 @@ def _apply(document: Document, batch: list[Finding], wire: WireCritique) -> None
         else:  # DUPLICATE: tentative until _resolve_duplicates has seen every batch
             finding.semantic = SemanticCheck(verdict=SemanticVerdict.DUPLICATE, method="llm_critic", reasoning=reasoning,
                                              duplicate_of=(verdict.duplicate_of or "").strip() or None)
+        if verdict.restatement is not None and finding.semantic.verdict in KEPT:
+            narrow(finding, verdict.restatement, "критик", NARROWED_NOTE)
+
+
+KEPT = (SemanticVerdict.SUPPORTED, SemanticVerdict.REQUIRES_CLARIFICATION, SemanticVerdict.NOT_CHECKED)

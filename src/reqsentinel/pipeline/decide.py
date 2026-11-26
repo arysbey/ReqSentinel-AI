@@ -27,10 +27,12 @@ from ..models import (
     Readiness,
     ReadinessDecision,
     Scope,
+    ScopeCheck,
     Severity,
     Status,
     Summary,
 )
+from .severity import serious_consequence
 
 SEVERITY_ORDER = {Severity.CRITICAL: 0, Severity.MAJOR: 1, Severity.MINOR: 2, Severity.INFO: 3}
 CATEGORY_ORDER = {Category.DEFECT: 0, Category.QUESTION: 1, Category.RECOMMENDATION: 2}
@@ -75,7 +77,8 @@ def consequence_weight(finding: Finding) -> int:
         return 0
     weight = (4 * impact.core_business_flow + 3 * impact.customer_or_money_impact + 2 * impact.conflicting_obligations
               + impact.blocks_implementation + impact.blocks_testing)
-    return weight - 3 * impact.boundary_only - 4 * impact.non_behavioural - 2 * impact.local_wording_only
+    edge = impact.boundary_only and not serious_consequence(impact)
+    return weight - 3 * edge - 4 * impact.non_behavioural - 2 * impact.local_wording_only
 
 
 def decision_queue(findings: list[Finding]) -> list[tuple[Finding, list[Finding]]]:
@@ -94,6 +97,70 @@ def decision_queue(findings: list[Finding]) -> list[tuple[Finding, list[Finding]
         else:
             entry[1].append(finding)
     return queue
+
+
+def _blocks_of(finding: Finding, claimed: bool = False) -> set[str]:
+    blocks = {span.block_id for span in finding.verified_spans}
+    if claimed:
+        blocks |= {item.block_id.strip().strip("[]") for item in finding.evidence}
+    return blocks
+
+
+def scope_outcome(check: ScopeCheck) -> str:
+    """The final state of a scope place after every check: the pass's first answer reconciled with what was published
+    and what the critic rejected, so the table never calls a refuted gap a gap or a place with findings "covered"."""
+    if check.status == "not_answered":
+        return "not_answered"
+    if check.status == "not_needed" or check.applicable == "no":
+        return "not_needed_with_findings" if check.finding_ids else "not_needed"
+    if check.status == "gap":
+        if check.finding_ids:
+            return "gap_confirmed"
+        return "gap_refuted" if check.rejected_ids else "gap_unreported"
+    return "covered_with_findings" if check.finding_ids else "covered"
+
+
+def settle_scope(run: AnalysisRun, links: dict[str, list[str]] | None = None) -> None:
+    """Link every scope place to the published items about it (citing it, or linked to its topic by the repeat check,
+    through the item a candidate was merged into) and to the rejected candidates citing it; then compute its outcome."""
+    holder: dict[str, Finding] = {}
+    for finding in run.findings:
+        if finding.candidate_id:
+            holder.setdefault(finding.candidate_id, finding)
+        for item in finding.merged:
+            if item.candidate_id:
+                holder.setdefault(item.candidate_id, finding)
+    order = {id(finding): index for index, finding in enumerate(run.findings)}
+    for check in run.scope_checks:
+        found = [finding for finding in run.findings if check.block_id in _blocks_of(finding)]
+        found += [holder[name] for name in (links or {}).get(check.block_id, []) if name in holder]
+        unique = sorted({id(finding): finding for finding in found}.values(), key=lambda finding: order[id(finding)])
+        check.finding_ids = [finding.id for finding in unique]
+        check.rejected_ids = [finding.id for finding in run.rejected_findings
+                              if not finding.duplicate and check.block_id in _blocks_of(finding, claimed=True)]
+        check.outcome = scope_outcome(check)
+
+
+def duplicate_holder(run: AnalysisRun, finding: Finding) -> Finding | None:
+    """The item a merged duplicate ended up in: the one whose `merged` list records it, else the item its duplicate
+    verdict names (followed while that one is itself a merged duplicate)."""
+    everything = [*run.findings, *run.rejected_findings]
+    by_candidate = {item.candidate_id: item for item in everything if item.candidate_id}
+    current, seen = finding, set()
+    while id(current) not in seen:
+        seen.add(id(current))
+        holder = next((item for item in everything if item is not current and any(
+            (merged.candidate_id and merged.candidate_id == current.candidate_id)
+            or (not merged.candidate_id and (merged.title, merged.found_by) == (current.title, current.found_by))
+            for merged in item.merged)), None)
+        if holder is None and current.semantic is not None and current.semantic.duplicate_of:
+            holder = by_candidate.get(current.semantic.duplicate_of)
+        if holder is None or holder is current:
+            return None if current is finding else current
+        if not holder.duplicate or any(holder is item for item in run.findings):
+            return holder
+        current = holder
+    return None
 
 
 def defects(run: AnalysisRun) -> list[Finding]:
@@ -121,7 +188,8 @@ def summarise(run: AnalysisRun) -> Summary:
         findings_set_scope=sum(finding.scope is Scope.SET for finding in found),
         critical_finding_ids=[finding.id for finding in found if finding.severity is Severity.CRITICAL],
         candidates_total=len(candidates),
-        candidates_rejected=len(run.rejected_findings),
+        candidates_rejected=sum(not finding.duplicate for finding in run.rejected_findings),
+        candidates_merged=sum(finding.duplicate for finding in run.rejected_findings),
         evidence_total=sum(len(finding.evidence) for finding in candidates),
         evidence_verified=sum(len(finding.verified_spans) for finding in candidates),
         blocks_total=len(run.document.blocks),

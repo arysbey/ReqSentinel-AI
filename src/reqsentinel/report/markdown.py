@@ -16,7 +16,7 @@ from ..models import (
     SourceSpan,
     Status,
 )
-from ..pipeline.decide import coverage_gaps, decision_queue
+from ..pipeline.decide import coverage_gaps, decision_queue, duplicate_holder, scope_outcome
 from ..rubric import ALL, INDIVIDUAL, SET, title
 from ..textnorm import shorten
 
@@ -38,17 +38,67 @@ SEMANTIC_RU = {
 METHOD_RU = {"llm_critic": "независимый критик (LLM)", "rule": "программная проверка", "arithmetic": "арифметическая проверка",
              "not_run": "не выполнялась", "llm_consolidate": "проверка повторов (LLM) и сверка мест программой"}
 SCOPE_APPLICABLE_RU = {"yes": "нужна", "no": "не нужна", "unclear": "неясно"}
-SCOPE_STATUS_RU = {"covered": "раскрыта", "gap": "**пробел**", "not_needed": "не требуется", "not_answered": "**без оценки**"}
+SCOPE_STATUS_RU = {"covered": "раскрыта", "gap": "пробел", "not_needed": "не требуется", "not_answered": "без оценки"}
+SCOPE_OUTCOME_RU = {
+    "not_answered": "**без оценки прохода**",
+    "not_needed": "не требуется",
+    "not_needed_with_findings": "проход счёл тему ненужной, но к месту есть замечания: {found}",
+    "gap_confirmed": "**пробел подтверждён**: {found}",
+    "gap_refuted": "пробел не подтверждён проверкой: {rejected} (причина — в Приложении Г)",
+    "gap_unreported": "**пробел** (замечание не составлено)",
+    "covered": "раскрыта",
+    "covered_with_findings": "раскрыта не полностью: {found}",
+}
+
+
+def scope_result(check) -> str:
+    """The final column: computed from published and rejected items, never the pass's first answer alone."""
+    text = SCOPE_OUTCOME_RU[check.outcome or scope_outcome(check)].format(
+        found=", ".join(check.finding_ids) or "—", rejected=", ".join(check.rejected_ids) or "—")
+    if check.status == "not_answered" and check.finding_ids:
+        text += f"; замечания к месту: {', '.join(check.finding_ids)}"
+    return text
 
 
 def scope_rows(run: AnalysisRun) -> list[list[str]]:
     """One row per checklist or process place given to the completeness pass: is the topic needed, is it covered."""
     return [[check.location, shorten(check.item, 140), SCOPE_APPLICABLE_RU.get(check.applicable, check.applicable),
-             SCOPE_STATUS_RU.get(check.status, check.status), shorten(check.note, 220) or "—",
-             ", ".join(check.finding_ids) or "—"] for check in run.scope_checks]
+             SCOPE_STATUS_RU.get(check.status, check.status), shorten(check.note, 220) or "—", scope_result(check)]
+            for check in run.scope_checks]
 
 
-SCOPE_HEADER = ["Место", "Пункт или процесс", "Тема для объёма", "Оценка", "Обоснование прохода", "Замечания"]
+SCOPE_HEADER = ["Место", "Пункт или процесс", "Тема для объёма", "Первичная оценка прохода", "Обоснование прохода",
+                "Итог после проверки"]
+APPENDIX_D_TITLE = "Приложение Г. Отклонённые кандидаты и объединённые повторы"
+
+
+def appendix_d_intro(run: AnalysisRun) -> str:
+    summary = run.summary
+    return (f"Кандидатов всего: {summary.candidates_total}. Опубликовано: {len(run.findings)}. Отклонено проверкой: "
+            f"{summary.candidates_rejected} (Г.1). Объединено как повторы: {summary.candidates_merged} (Г.2) — это не "
+            "отказ: та же проблема показана один раз в итоговом замечании, цитаты перенесены туда. Отклонённые кандидаты "
+            "не считаются дефектами и приведены для прозрачности: цитата не найдена в исходнике, текст документа "
+            "опровергает утверждение или доказательств недостаточно.")
+
+
+def rejected_rows(run: AnalysisRun, source=None) -> list[list[str]]:
+    source = source or _source
+    return [[finding.id, finding.title, source(finding), ", ".join(finding.requirement_ids) or "—",
+             " ".join(finding.verification_notes) or "—"] for finding in run.rejected_findings if not finding.duplicate]
+
+
+def merged_rows(run: AnalysisRun, source=None) -> list[list[str]]:
+    source = source or _source
+    rows = []
+    published = {id(item) for item in run.findings}
+    for finding in run.rejected_findings:
+        if not finding.duplicate:
+            continue
+        holder = duplicate_holder(run, finding)
+        where = "—" if holder is None else (f"{holder.id} (опубликовано)" if id(holder) in published
+                                            else f"{holder.id} (отклонено, см. Г.1)")
+        rows.append([finding.id, finding.title, source(finding), where, " ".join(finding.verification_notes) or "—"])
+    return rows
 def queue_text(finding: Finding) -> str:
     """Heading of a queue entry that has no owner question of its own."""
     if finding.category is Category.DEFECT:
@@ -388,7 +438,7 @@ def render_markdown(run: AnalysisRun, note: str | None = None) -> str:
     severity = summary.findings_by_severity
     out += ["", f"Требований выделено: **{summary.requirements_total}**. {defect_count_line(summary)} "
             f"Вопросов владельцу: **{summary.questions_total}**. Рекомендаций: {summary.recommendations_total}. "
-            f"Отклонённых кандидатов: {summary.candidates_rejected}.", ""]
+            f"Отклонённых кандидатов: {summary.candidates_rejected}; объединено повторов: {summary.candidates_merged}.", ""]
 
     # ------------------------------------------------------------------ extraction
     out += ["## 3. Как агент нарезал требования", "",
@@ -486,7 +536,8 @@ def render_markdown(run: AnalysisRun, note: str | None = None) -> str:
             f"| Критичных / существенных / незначительных | {severity.get('critical', 0)} / {severity.get('major', 0)} / "
             f"{severity.get('minor', 0)} |",
             f"| Вопросов владельцу / рекомендаций | {summary.questions_total} / {summary.recommendations_total} |",
-            f"| Кандидатов всего / отклонено проверкой | {summary.candidates_total} / {summary.candidates_rejected} |",
+            f"| Кандидатов всего / отклонено проверкой / объединено как повторы | {summary.candidates_total} / "
+            f"{summary.candidates_rejected} / {summary.candidates_merged} |",
             f"| Цитат проверено / подтверждено исходным текстом | {summary.evidence_total} / {summary.evidence_verified} |", ""]
     out += ["| Ключевой тип дефекта | Количество | Замечания |", "| :--- | :---: | :--- |"]
     for label, types in KEY_TYPES:
@@ -568,16 +619,21 @@ def render_markdown(run: AnalysisRun, note: str | None = None) -> str:
     else:
         out += ["Рекомендаций нет.", ""]
 
-    out += ["## Приложение Г. Отклонённые и неподтверждённые кандидаты", "",
-            f"Кандидатов всего: {summary.candidates_total}. Опубликовано: {len(run.findings)}. Отклонено: {summary.candidates_rejected}. "
-            "Отклонённые кандидаты не считаются дефектами и приведены для прозрачности: цитата не найдена в исходнике, текст "
-            "документа опровергает утверждение, доказательств недостаточно или это дубликат.", ""]
-    if run.rejected_findings:
+    out += [f"## {APPENDIX_D_TITLE}", "", appendix_d_intro(run), "", "### Г.1. Отклонённые проверкой", ""]
+    rows = rejected_rows(run)
+    if rows:
         out += ["| № | Кандидат | Источник | Требования | Причина отклонения |", "| :--- | :--- | :--- | :--- | :--- |"]
-        for finding in run.rejected_findings:
-            out.append(f"| {finding.id} | {_cell(finding.title)} | {_cell(_source(finding))} | {_cell(', '.join(finding.requirement_ids))} "
-                       f"| {_cell(' '.join(finding.verification_notes))} |")
-        out.append("")
+        out += ["| " + " | ".join(_cell(value) for value in row) + " |" for row in rows]
+    else:
+        out.append("Отклонённых кандидатов нет.")
+    out += ["", "### Г.2. Повторы, объединённые с другими замечаниями", ""]
+    rows = merged_rows(run)
+    if rows:
+        out += ["| № | Кандидат | Источник | Объединён с | Основание |", "| :--- | :--- | :--- | :--- | :--- |"]
+        out += ["| " + " | ".join(_cell(value) for value in row) + " |" for row in rows]
+    else:
+        out.append("Объединённых повторов нет.")
+    out.append("")
 
     out += ["## Приложение Д. Покрытие анализа и ограничения", "", *_passes_table(run), ""]
     if run.scope_checks:
@@ -628,7 +684,10 @@ def render_markdown(run: AnalysisRun, note: str | None = None) -> str:
             "**Критичность (вычисляется кодом).** Критичная — дефект подтверждён семантически, все цитаты найдены, части документа "
             "требуют несовместимого поведения или реализация/приёмка без решения невозможна, И возможны неверные суммы, уведомления "
             "клиенту или риски безопасности, И последствие затрагивает основной бизнес-сценарий документа при обычной работе (а не "
-            "только ветку ошибки или редкий граничный случай); число процитированных мест на критичность не влияет. Существенная — "
+            "только ветку ошибки или редкий крайний случай; граница, которую обычная работа пересекает постоянно, — смена "
+            "периода, порог, ради которого функция существует, — относится к основному сценарию, а граничное условие не "
+            "снижает критичность, если возможны неверные суммы или уведомления при несовместимых требованиях или "
+            "невозможности реализации); число процитированных мест на критичность не влияет. Существенная — "
             "есть хотя бы одно из этих последствий. Незначительная — остальное, только неточность формулировки или "
             "последствие для оформления, метаданных или значений конфигурации без вреда клиенту и деньгам. Рекомендация — в документе нет ошибки. Уверенность, указанная моделью, не считается "
             "вероятностью; низкая уверенность только запрещает критичность.", "",

@@ -257,6 +257,12 @@ class WireImpact(BaseModel):
     non_behavioural: bool = False
 
 
+class WireRestatement(BaseModel):
+    title: Title | None = None
+    explanation: LongText = Field(min_length=10)
+    consequence: Note | None = None
+
+
 class WireVerdict(BaseModel):
     candidate_id: Label
     verdict: CriticVerdict
@@ -267,6 +273,7 @@ class WireVerdict(BaseModel):
     impact: WireImpact | None = None  # None = the critic did not assess impact; code never fills in "all False"
     owner_question: WireOwnerQuestion | None = None
     residual_ambiguity: bool | None = None  # refuting verdicts only: the behaviour is still not stated explicitly
+    restatement: WireRestatement | None = None  # accepted verdicts only: the claim without its refuted or unproven part
 
 
 class WireConsolidationGroup(BaseModel):
@@ -275,8 +282,22 @@ class WireConsolidationGroup(BaseModel):
     reasoning: Note = Field(min_length=5)
 
 
+class WireOverlap(BaseModel):
+    item: Label
+    covered_by: Annotated[list[Label], _clip(6)] = Field(min_length=1)
+    remainder: WireRestatement | None = None  # None: everything the item states is already stated by covered_by
+    reasoning: Note = Field(min_length=5)
+
+
+class WireScopeLink(BaseModel):
+    place: Label
+    items: Annotated[list[Label], _clip(12)] = Field(min_length=1)
+
+
 class WireConsolidation(BaseModel):
     groups: list[WireConsolidationGroup] = Field(default_factory=list)
+    overlaps: list[WireOverlap] = Field(default_factory=list)
+    scope_links: list[WireScopeLink] = Field(default_factory=list)
 
 
 class WireCritique(BaseModel):

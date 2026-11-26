@@ -248,9 +248,25 @@ class ScopeCheck(BaseModel):
     location: str
     item: str
     applicable: str = Field(description="yes / no / unclear: is the topic needed for the scope of this document")
-    status: str = Field(description="covered / gap / not_needed / not_answered")
+    status: str = Field(description="covered / gap / not_needed / not_answered (the completeness pass's first answer)")
     note: str = ""
-    finding_ids: list[str] = Field(default_factory=list)
+    finding_ids: list[str] = Field(default_factory=list, description=(
+        "Published findings about this place: those citing it and those the repeat check linked to its topic."))
+    rejected_ids: list[str] = Field(default_factory=list, description=(
+        "Rejected (not merged) candidates citing this place. Absent in results written before stage 5Е."))
+    outcome: str = Field(default="", description=(
+        "Final outcome after all checks, computed by code (decide.scope_outcome): not_answered, not_needed, "
+        "not_needed_with_findings, gap_confirmed, gap_refuted, gap_unreported, covered, covered_with_findings. Empty in "
+        "results written before stage 5Е."))
+
+
+class OriginalWording(BaseModel):
+    """A candidate's own wording before a later check removed a refuted, unsupported or repeated part of the claim."""
+
+    title: str
+    explanation: str
+    impact: str | None = None
+    narrowed_by: list[str] = Field(default_factory=list)
 
 
 class MergedCandidate(BaseModel):
@@ -319,6 +335,9 @@ class Finding(BaseModel):
     merged: list[MergedCandidate] = Field(default_factory=list, description=(
         "Candidates that state the same problem and were folded into this finding; their verified quotations and "
         "requirement ids were added to it."))
+    original_wording: OriginalWording | None = Field(default=None, description=(
+        "Set when the critic or the repeat check narrowed the published claim to its supported or distinct part; the "
+        "wording before that. Absent in results written before stage 5Е."))
 
     @property
     def verified_spans(self) -> list[SourceSpan]:
@@ -553,7 +572,11 @@ class Summary(BaseModel):
     findings_set_scope: int = 0
     critical_finding_ids: list[str] = Field(default_factory=list)
     candidates_total: int = 0
-    candidates_rejected: int = 0
+    candidates_rejected: int = Field(default=0, description=(
+        "Candidates rejected by a check (quotation not found, refuted, not proven). Since stage 5Е merged duplicates are "
+        "counted separately in candidates_merged; before it they were included here."))
+    candidates_merged: int = Field(default=0, description=(
+        "Candidates folded into another item as the same problem (not a rejection). Absent before stage 5Е."))
     evidence_total: int = 0
     evidence_verified: int = 0
     blocks_total: int = 0

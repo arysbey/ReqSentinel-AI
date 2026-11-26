@@ -33,7 +33,7 @@ from reqsentinel.report.markdown import render_markdown
 
 from .conftest import supporting_critic
 from .test_milestone2 import _block_with, _set_finding, _settings, scripted
-from .test_stage_e import CORE, PAYMENTS, RULES, _doc, _proven, _published, _rejected
+from .test_stage_e import PAYMENTS, RULES, _doc, _proven, _published, _rejected
 
 # --------------------------------------------------------------------------- helpers
 
@@ -287,10 +287,12 @@ def test_every_scope_place_gets_an_explicit_applicability_and_assessment_record(
     gap = next(finding for finding in run.findings if finding.title.startswith("Тема пункта не раскрыта"))
     assert gap.type is FindingType.OMISSION and gap.verified_spans[0].block_id == rows[0]
     assert "Реализация предусматривает схему отката решений" in gap.verified_spans[0].quote
-    assert checks[rows[0]].finding_ids == [gap.id]
+    assert checks[rows[0]].finding_ids == [gap.id] and checks[rows[0]].outcome == "gap_confirmed"
     markdown = render_markdown(run)
-    assert "| Место | Пункт или процесс | Тема для объёма | Оценка |" in markdown
-    assert "**пробел**" in markdown and "**без оценки**" in markdown
+    # stage 5Е: the pass's first answer and the outcome after every check are separate columns
+    assert ("| Место | Пункт или процесс | Тема для объёма | Первичная оценка прохода | Обоснование прохода | "
+            "Итог после проверки |") in markdown
+    assert f"**пробел подтверждён**: {gap.id}" in markdown and "**без оценки прохода**" in markdown
 
 
 def test_a_gap_already_reported_by_the_model_is_not_reported_twice(tmp_path):
@@ -366,11 +368,13 @@ def test_a_failed_follow_up_keeps_the_first_answer_and_discloses_the_rest(tmp_pa
 
 
 def test_a_consequence_only_at_a_boundary_is_not_critical():
-    """Before (5Г-2): a rule that misbehaves only at an exact threshold value was critical like a broken main flow."""
-    edge = _proven({**CORE, "boundary_only": True})
+    """Before (5Г-2): a rule that misbehaves only at an exact threshold value was critical like a broken main flow.
+    Stage 5Е keeps that for a consequence that is only untestable, but no longer for serious harm (see test_stage_5e)."""
+    edge = _proven({"blocks_testing": True, "customer_or_money_impact": True, "core_business_flow": True,
+                    "boundary_only": True})
     assign_severity(edge)
-    assert edge.severity is Severity.MAJOR and "на границе" in edge.severity_basis
-    control = _proven(CORE)
+    assert edge.severity is Severity.MAJOR and "редком крайнем случае" in edge.severity_basis
+    control = _proven({"blocks_testing": True, "customer_or_money_impact": True, "core_business_flow": True})
     assign_severity(control)
     assert control.severity is Severity.CRITICAL
 

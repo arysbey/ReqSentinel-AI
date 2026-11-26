@@ -8,8 +8,9 @@ Impact facts (answered literally by the semantic critic, or fixed per determinis
 - local_wording_only — the meaning is recoverable from context;
 - core_business_flow — the consequence hits the main scenario the specification exists for in ordinary use (not only
   an error branch, a rare boundary case, an integrator's handling of a response or the wording of a message);
-- boundary_only — the consequence occurs only for boundary inputs (period or day change, exact limit, time-zone edge) or
-  a rare combination of conditions;
+- boundary_only — the consequence occurs only for rare edge inputs that ordinary use seldom reaches (a value hit exactly,
+  a time-zone or calendar edge) or a rare combination of conditions; a boundary every customer crosses in ordinary use
+  (each period change, the threshold the feature exists for) belongs to the core flow;
 - non_behavioural — the consequence concerns metadata, layout, headings, naming or an environment/configuration value,
   not what the system does.
 
@@ -17,7 +18,9 @@ Rule (also printed in the report):
 - recommendation → info;
 - critical — a SUPPORTED defect with all citations verified, at least one of {conflicting obligations, blocks
   implementation, blocks testing} AND customer/money impact AND the consequence hits the core business flow AND it is
-  not limited to boundary inputs; self-reported model confidence below 0.5 caps it at major;
+  not limited to boundary inputs — unless the consequence is serious (customer/money impact together with conflicting
+  obligations or a blocked implementation): a boundary never lowers that; self-reported model confidence below 0.5 caps
+  it at major;
 - major — any of {conflicting obligations, blocks implementation, blocks testing, customer/money impact};
 - minor — otherwise, when only the wording is affected, or when the consequence is not behavioural (metadata, layout,
   naming, configuration values) and touches neither customers, money nor conflicting obligations;
@@ -36,9 +39,15 @@ _FLAG_RU = {
     "customer_or_money_impact": "возможны неверные суммы, уведомления клиенту или риски безопасности",
     "local_wording_only": "смысл восстанавливается из контекста",
     "core_business_flow": "последствие затрагивает основной бизнес-сценарий",
-    "boundary_only": "последствие возникает только на границе (смена периода, точное значение лимита) или в редком сочетании условий",
+    "boundary_only": "последствие возникает только в редком крайнем случае или в редком сочетании условий",
     "non_behavioural": "последствие касается оформления, метаданных или значений конфигурации, а не поведения системы",
 }
+
+
+def serious_consequence(impact: Impact) -> bool:
+    """Harm to customers or money together with conflicting obligations or a blocked implementation: an edge condition
+    does not make such a consequence less important."""
+    return impact.customer_or_money_impact and (impact.conflicting_obligations or impact.blocks_implementation)
 
 
 def assign_severity(finding: Finding) -> None:
@@ -54,7 +63,8 @@ def assign_severity(finding: Finding) -> None:
     verdict = finding.semantic.verdict if finding.semantic else SemanticVerdict.NOT_CHECKED
     proven = verdict is SemanticVerdict.SUPPORTED and finding.verification is Verification.VERIFIED
     confident = finding.confidence is None or finding.confidence >= LOW_CONFIDENCE
-    core = impact.core_business_flow and not impact.boundary_only
+    serious = serious_consequence(impact)
+    core = impact.core_business_flow and (not impact.boundary_only or serious)
     if (impact.local_wording_only or impact.non_behavioural) and not harm and not impact.conflicting_obligations:
         severity = Severity.MINOR
     elif strong and harm and core and proven and confident:
@@ -66,8 +76,8 @@ def assign_severity(finding: Finding) -> None:
     reasons = "; ".join(_FLAG_RU[name] for name in flags) or "влияние ограничено формулировкой"
     caps = []
     if strong and harm and severity is not Severity.CRITICAL:
-        if impact.boundary_only:
-            caps.append("последствие возникает только на границе или в редком сочетании условий")
+        if impact.boundary_only and not serious:
+            caps.append("последствие возникает только в редком крайнем случае или в редком сочетании условий")
         elif not core:
             caps.append("последствие ограничено частным сценарием, а не основным бизнес-процессом")
         if verdict is not SemanticVerdict.SUPPORTED:
