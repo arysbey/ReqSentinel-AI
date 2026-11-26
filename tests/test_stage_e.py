@@ -240,6 +240,9 @@ def test_more_rule_pairs_than_the_old_limit_are_examined_one_by_one(tmp_path):
     analyse(path, _settings(), MockProvider(scripted(document, seen=seen)))
     hints = seen["set_logic"].split("<pairs_to_examine>", 1)[1].split("</pairs_to_examine>", 1)[0]
     assert hints.count("↔") == 36 > 25 and MAX_PAIRS >= 36  # 9 rules sharing terms and money: all 36 pairs
+    # official run of stage 5Г: with 60 pairs the model answered only the notable ones (7 of 60 confirmed); the method
+    # now asks for an entry per listed pair, and the pass still counts only the pairs that have one
+    assert "Return one `pairs` entry for every listed pair" in seen["set_logic"]
 
 
 def test_contract_internal_pairs_are_routed_to_the_interface_pass(tmp_path):
