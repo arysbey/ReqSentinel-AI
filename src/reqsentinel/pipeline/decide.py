@@ -12,6 +12,7 @@ Readiness methodology (documented in docs/ARCHITECTURE.md and printed in the rep
 """
 from __future__ import annotations
 
+import re
 from collections import Counter
 
 from ..models import (
@@ -50,6 +51,40 @@ def order_and_number(document, findings: list[Finding]) -> list[Finding]:
     return ordered
 
 
+_QUESTION_WORD = re.compile(r"\w{4,}", re.UNICODE)
+SAME_QUESTION = 0.5  # word overlap above which two owner questions about a common place are one decision
+
+
+def _question_words(finding: Finding) -> frozenset[str]:
+    text = finding.owner_question.question if finding.owner_question else finding.title
+    return frozenset(word.casefold().replace("ё", "е")[:6] for word in _QUESTION_WORD.findall(text))
+
+
+def _same_decision(first: Finding, second: Finding) -> bool:
+    """Two owner questions are one decision when their words overlap and they concern a common place of the document."""
+    a, b = _question_words(first), _question_words(second)
+    overlap = len(a & b) / len(a | b) if a | b else 0.0
+    shared = {span.block_id for span in first.verified_spans} & {span.block_id for span in second.verified_spans}
+    return (overlap >= SAME_QUESTION and bool(shared)) or overlap >= 0.8
+
+
+def decision_queue(findings: list[Finding]) -> list[tuple[Finding, list[Finding]]]:
+    """Owner decisions by importance (severity first, then defect before question, then report order), one entry per
+    decision: a question that repeats an earlier one about the same place is listed under it, not as a new item."""
+    items = [finding for finding in findings
+             if finding.category is Category.QUESTION or (finding.category is Category.DEFECT and finding.owner_question)]
+    position = {id(finding): index for index, finding in enumerate(findings)}
+    items.sort(key=lambda finding: (SEVERITY_ORDER[finding.severity], CATEGORY_ORDER[finding.category], position[id(finding)]))
+    queue: list[tuple[Finding, list[Finding]]] = []
+    for finding in items:
+        entry = next((entry for entry in queue if _same_decision(entry[0], finding)), None)
+        if entry is None:
+            queue.append((finding, []))
+        else:
+            entry[1].append(finding)
+    return queue
+
+
 def defects(run: AnalysisRun) -> list[Finding]:
     return [finding for finding in run.findings if finding.category is Category.DEFECT]
 
@@ -57,7 +92,8 @@ def defects(run: AnalysisRun) -> list[Finding]:
 def summarise(run: AnalysisRun) -> Summary:
     found = defects(run)
     candidates = [*run.findings, *run.rejected_findings]
-    with_violations = {req_id for finding in found for req_id in finding.requirement_ids}
+    with_violations = {req_id for finding in found
+                       for req_id in [*finding.requirement_ids, *(rid for item in finding.merged for rid in item.requirement_ids)]}
     tokens = [record.total_tokens for record in run.llm_calls if not record.failed]
     return Summary(
         requirements_total=len(run.requirements),

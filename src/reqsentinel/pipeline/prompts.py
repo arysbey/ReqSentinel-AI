@@ -196,8 +196,11 @@ Record in `dimensions` whether you checked each of: rules, numbers_units, time, 
 {render_document(document)}"""
 
 
-def interface_prompt(document: Document, catalog: list[Requirement], facts: list[str]) -> str:
-    return f"""Task: review the interface (API) descriptions as a contract, and against the rest of the document.
+def interface_prompt(document: Document, catalog: list[Requirement], facts: list[str], pairs: list[str] | None = None) -> str:
+    pair_note = ("\nInterface items listed in <pairs_to_examine> mention the same fields or method; compare each pair while you "
+                 "check the aspects (same name, type, range, unit and meaning in both places; status codes and response "
+                 "bodies that agree).\n" if pairs else "")
+    return f"""Task: review the interface (API) descriptions as a contract, and against the rest of the document.{pair_note}
 
 Check each aspect and record it in `aspects` (status ok, problem or not_applicable, with a short Russian note):
 - method_semantics: the declared method matches what the operation does (reading versus creating or changing data); description, URL and method agree with each other.
@@ -214,7 +217,7 @@ Judgement:
 
 {_SET_FINDING_RULES}
 
-{_hints("facts_checked_by_code", facts)}{render_catalog(catalog)}
+{_hints("pairs_to_examine", pairs or [])}{_hints("facts_checked_by_code", facts)}{render_catalog(catalog)}
 
 {render_document(document)}"""
 
@@ -231,6 +234,9 @@ Method — work through these comparisons systematically:
 6. Cross-references between parts and to other documents: do they resolve and do both sides say the same?
 7. Coverage: which stated goals, flows or rules have no requirement, and which requirements have no acceptance criterion; which realistic situations implied by the document have no defined behaviour.
 8. Terminology: one term for one concept across all parts.
+9. Process flows and diagrams, including those written as prose or arrows: every decision point has each of its outcomes defined (condition met and not met, a step that fails or times out, a rejected, repeated or late event). When a later step can fail after an earlier step has already changed data or informed someone, the document says what happens to that change (undo, compensation, or an inconsistency that is accepted). Report a missing branch only when the flow makes it reachable.
+10. Items of the document's own checklists or templates that <observations_by_code> lists as unanswered: for each, decide whether the scope of THIS document needs the topic the item names. If it does and the document neither covers the topic anywhere nor marks the item as not required, report an omission citing the item and the place that makes the topic necessary. If the scope does not need the topic, report nothing.
+11. Protection of data and access, when the scope handles customer, account or payment data or exposes operations to callers: who may call each operation and how the caller is identified, whose data an operation may read or change, which data must not appear in messages, logs or responses. Report only what the scope makes necessary and the document does not cover anywhere.
 
 Criteria for the set:
 {_criteria(SET)}
@@ -274,10 +280,41 @@ For each candidate:
    - blocks_implementation: a developer cannot implement the affected behaviour correctly without a decision;
    - blocks_testing: an acceptance test cannot be written, or passes or fails depending on which text is followed;
    - customer_or_money_impact: a realistic scenario leads to wrong amounts, wrong or missing customer notifications or decisions, or a security or compliance exposure;
-   - local_wording_only: the meaning is recoverable from the context; only the wording is unclear.
+   - local_wording_only: the meaning is recoverable from the context; only the wording is unclear;
+   - core_business_flow: the consequence occurs in the main scenario the specification exists for (its central calculation, decision, operation or customer notification) during ordinary use — not only in an error branch, a rare boundary case, an integrator's handling of a response, or the wording of a message.
 6. `reasoning`: 1–3 Russian sentences with the decisive point.
+7. Candidates that carry the same `group` attribute were put together by the program because they cite the same places or use similar words; they may or may not describe the same problem. Compare them with each other. When several state the same problem, judge the one that states it most completely and mark each of the others DUPLICATE with that candidate's id; when they state different problems, judge each on its own and say in `reasoning` how they differ. Two candidates that state the same problem must never receive opposite verdicts.
 
 Rules: two genuine quotations are not a contradiction if their meanings are compatible. A preference for another design is a recommendation, not a defect. Be strict but fair: a real defect is SUPPORTED even if it is small. The program computes severity from the impact flags; do not argue about severity. Return exactly one verdict per candidate id.
+
+<candidates>
+{chr(10).join(candidates)}
+</candidates>
+
+{render_catalog(catalog)}
+
+{render_document(document)}"""
+
+
+def reconcile_prompt(document: Document, catalog: list[Requirement], candidates: list[str]) -> str:
+    """Second, bounded look at candidates whose earlier verdicts disagree or whose duplicate claim was not confirmed."""
+    return f"""Task: settle disagreements left by the earlier critic step. Each candidate in <candidates> shows the verdict and reasoning it received earlier (`earlier_verdict`, `earlier_reasoning`). They are listed here for one of two reasons, given in `why_listed`:
+- conflict: candidates of one `group` cite the same places and make similar claims, but were judged in different batches and received opposite verdicts;
+- unconfirmed_duplicate: the candidate was called a duplicate of an item that is not published or does not share its places, so it has no verdict of its own yet.
+
+For each candidate decide again, strictly from the document text, following the method below. Earlier verdicts are hints and may be wrong in either direction.
+1. Read the cited places in full together with their section, and search the whole document for text that resolves, explains or refutes the claim.
+2. Compare the candidates of one group with each other first. If they state the same problem, they must end with the same verdict, or all but one are DUPLICATE of the remaining one, which must itself be SUPPORTED or REQUIRES_CLARIFICATION here. If they state different problems, judge each on its own and say in `reasoning` how they differ.
+3. DUPLICATE is allowed only with the id of another candidate in this list that shares its cited places.
+4. verdict, category, impact flags, counter_evidence and owner_question have exactly the meaning given in the critic method:
+   - SUPPORTED — the cited text, read in the context of the whole document, proves the claim;
+   - CONTRADICTED_BY_SOURCE — the document refutes the claim; copy the refuting text exactly into `counter_evidence`;
+   - INSUFFICIENT_EVIDENCE — the cited text does not prove the claim and nothing settles it;
+   - REQUIRES_CLARIFICATION — a genuine gap or ambiguity only the document owner can settle; fill `owner_question`;
+   - impact flags: conflicting_obligations, blocks_implementation, blocks_testing, customer_or_money_impact, local_wording_only, core_business_flow — answer each literally.
+5. `reasoning`: 1–3 Russian sentences with the decisive point, naming the document text it rests on.
+
+The program computes severity from the impact flags; do not argue about severity. Return exactly one verdict per candidate id.
 
 <candidates>
 {chr(10).join(candidates)}

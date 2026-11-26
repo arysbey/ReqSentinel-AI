@@ -16,7 +16,7 @@ from ..models import (
     SourceSpan,
     Status,
 )
-from ..pipeline.decide import coverage_gaps
+from ..pipeline.decide import coverage_gaps, decision_queue
 from ..rubric import ALL, INDIVIDUAL, SET, title
 from ..textnorm import shorten
 
@@ -37,6 +37,8 @@ SEMANTIC_RU = {
 }
 METHOD_RU = {"llm_critic": "независимый критик (LLM)", "rule": "программная проверка", "arithmetic": "арифметическая проверка",
              "not_run": "не выполнялась"}
+# A pass that ran but left required units unconfirmed (pairs, dimensions, aspects, criteria) is not "done".
+PARTIAL_STATUS_RU = "выполнен частично"
 PASS_STATUS_RU = {PassStatus.DONE: "выполнен", PassStatus.NOT_APPLICABLE: "неприменим", PassStatus.FAILED: "**не выполнен**",
                   PassStatus.SKIPPED: "**пропущен**"}
 TYPE_RU = {
@@ -138,11 +140,22 @@ def defect_count_line(summary) -> str:
             f"существенных {severity.get('major', 0)}, незначительных {severity.get('minor', 0)}.")
 
 
+SOURCE_RU = {"review_each": "проверка требования", "set_acceptance": "проход «критерии приёмки»", "set_logic": "проход «согласованность»",
+             "set_interface": "проход «интерфейс»", "set_review": "проход «полнота набора»"}
+
+
 def _source(finding: Finding) -> str:
     if finding.rule_id:
         return f"правило `{finding.rule_id}`"
-    return {"review_each": "проверка требования", "set_acceptance": "проход «критерии приёмки»", "set_logic": "проход «согласованность»",
-            "set_interface": "проход «интерфейс»", "set_review": "проход «полнота набора»"}.get(finding.found_by or "", "модель")
+    return SOURCE_RU.get(finding.found_by or "", "модель")
+
+
+def merged_text(finding: Finding) -> str | None:
+    """Candidates folded into this finding: same problem found by other passes; their quotations are listed above."""
+    if not finding.merged:
+        return None
+    return "; ".join(f"«{item.title}» ({SOURCE_RU.get(item.found_by or '', item.found_by or 'модель')}, "
+                     f"{TYPE_RU.get(item.type.value, item.type.value)})" for item in finding.merged)
 
 
 def token_limit_text(usage) -> str:
@@ -288,6 +301,8 @@ def _finding_card(run: AnalysisRun, finding: Finding) -> list[str]:
         "- **Доказательства из документа:**",
     ]
     lines += [f"  - {_quote(span)}" for span in finding.verified_spans]
+    if merged_text(finding):
+        lines.append(f"- **Та же проблема найдена также как:** {_text(merged_text(finding))} — объединено, цитаты перенесены")
     lines.append(f"- **В чём суть:** {_text(finding.explanation)}")
     if finding.inspected_scope:
         lines.append(f"- **Где искали недостающее:** {_text(finding.inspected_scope)}")
@@ -312,7 +327,8 @@ def _passes_table(run: AnalysisRun) -> list[str]:
         reach = (f"{record.units_checked} из {record.units_total} {record.unit_name}" if record.units_total is not None
                  and record.unit_name else "—")
         note = " ".join(filter(None, [record.reason, *record.notes]))
-        lines.append(f"| {_cell(record.title)} | {record.method} | {PASS_STATUS_RU[record.status]} | {_cell(reach)} | "
+        status = PARTIAL_STATUS_RU if record.status is PassStatus.DONE and record.unconfirmed else PASS_STATUS_RU[record.status]
+        lines.append(f"| {_cell(record.title)} | {record.method} | {status} | {_cell(reach)} | "
                      f"{record.candidates} | {_cell(note)} |")
     return lines
 
@@ -323,7 +339,6 @@ def render_markdown(run: AnalysisRun, note: str | None = None) -> str:
     readiness = run.readiness
     by_id = {finding.id: finding for finding in run.findings}
     found = [finding for finding in run.findings if finding.category is Category.DEFECT]
-    questions = [finding for finding in run.findings if finding.category is Category.QUESTION]
     advice = [finding for finding in run.findings if finding.category is Category.RECOMMENDATION]
     out: list[str] = [f"# Отчёт о проверке требований: {_text(run.passport.document_title or run.passport.document_name)}", ""]
     if note:
@@ -481,16 +496,17 @@ def render_markdown(run: AnalysisRun, note: str | None = None) -> str:
     else:
         out += ["Подтверждённых нарушений нет.", ""]
 
-    queue = [*questions, *[finding for finding in found if finding.owner_question]]
+    queue = decision_queue(run.findings)
     out += ["## Приложение Б. Очередь решений для владельца требований", "",
             "Вопросы, на которые должен ответить владелец документа или аналитик, по убыванию важности. Варианты — предложения "
-            "агента, а не принятые решения.", ""]
+            "агента, а не принятые решения. Вопрос, повторяющий уже заданный о том же месте, указан при нём, а не отдельно.", ""]
     if queue:
-        for number, finding in enumerate(queue, start=1):
+        for number, (finding, related) in enumerate(queue, start=1):
             question = finding.owner_question
             text = question.question if question else f"Подтвердите или опровергните: {finding.title}"
+            also = f"; тот же вопрос возникает в {', '.join(item.id for item in related)}" if related else ""
             out += [f"**{number}. {_text(text)}** (к {finding.id}, {CATEGORY_RU[finding.category]}, "
-                    f"важность — {SEVERITY_RU[finding.severity.value]})", ""]
+                    f"важность — {SEVERITY_RU[finding.severity.value]}{also})", ""]
             if finding.category is Category.QUESTION:
                 out.append(f"- Суть: {_text(finding.explanation)}")
             if question and question.why_it_matters:
@@ -556,12 +572,16 @@ def render_markdown(run: AnalysisRun, note: str | None = None) -> str:
             "документа (предложение целиком); цитата короче 6 знаков принимается, только если это целая ячейка или блок. "
             + ("7) Кандидаты с подтверждёнными цитатами прошли семантическую проверку: независимый критик пытался опровергнуть "
                "каждый по всему документу (с подсказками программы о возможных опровержениях), а противоречие, которое "
-               "опровергается арифметикой примера, отклоняется программой. "
+               "опровергается арифметикой примера, отклоняется программой. Похожие кандидаты (общие места и слова) критик "
+               "рассматривал вместе; повтор одной проблемы сливается с опубликованным замечанием вместе с цитатами, а "
+               "противоположные вердикты похожих кандидатов сверяются отдельным запросом — несогласованное остаётся вопросом. "
                if any(record.id == "critic" for record in run.passes) else f"7) {NO_CRITIC_STEP[0].upper()}{NO_CRITIC_STEP[1:]}. ")
             + "8) Критичность, статусы, количества и вывод вычислены программно.", "",
             "**Критичность (вычисляется кодом).** Критичная — дефект подтверждён семантически, все цитаты найдены, части документа "
             "требуют несовместимого поведения или реализация/приёмка без решения невозможна, И возможны неверные суммы, уведомления "
-            "клиенту или риски безопасности. Существенная — есть хотя бы одно из этих последствий. Незначительная — остальное или "
+            "клиенту или риски безопасности, И последствие затрагивает основной бизнес-сценарий документа при обычной работе (а не "
+            "только ветку ошибки или редкий граничный случай); число процитированных мест на критичность не влияет. Существенная — "
+            "есть хотя бы одно из этих последствий. Незначительная — остальное или "
             "только неточность формулировки. Рекомендация — в документе нет ошибки. Уверенность, указанная моделью, не считается "
             "вероятностью; низкая уверенность только запрещает критичность.", "",
             "**Вывод о готовности.** НЕ ГОТОВ — есть подтверждённый критичный дефект; ГОТОВ С УСЛОВИЯМИ — есть существенные дефекты, "

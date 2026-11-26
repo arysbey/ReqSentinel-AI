@@ -46,7 +46,7 @@ from .conftest import PASS_ALL, make_pdf, supporting_critic
 ADV = Path(__file__).parent / "fixtures" / "adversarial"
 KEY = "k" * 30
 FULL_IMPACT = {"conflicting_obligations": True, "blocks_implementation": True, "blocks_testing": True,
-               "customer_or_money_impact": True}
+               "customer_or_money_impact": True, "core_business_flow": True}  # Stage E: core flow is required for critical
 
 
 # --------------------------------------------------------------------------- helpers

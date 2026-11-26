@@ -19,6 +19,7 @@ from ..models import (
     Evidence,
     Finding,
     FindingType,
+    MergedCandidate,
     Origin,
     OwnerQuestion,
     Requirement,
@@ -254,6 +255,24 @@ def _loose_match(first: tuple, second: tuple) -> bool:
     return bool(union) and len(words_a & words_b) / len(union) >= TITLE_OVERLAP
 
 
+def absorb(target: Finding, other: Finding, reason: str) -> None:
+    """Fold `other` into `target` without losing evidence: its verified quotations that `target` lacks are carried over and
+    it is recorded in `target.merged`. Requirement ids are united only for set-level targets — a requirement-level finding
+    stays about its own requirement (the absorbed ids remain visible in `merged` and count for status settlement)."""
+    have = {(span.block_id, normalize(span.quote)) for span in target.verified_spans}
+    for item in other.evidence:
+        if item.verified and item.span is not None and (item.span.block_id, normalize(item.span.quote)) not in have:
+            target.evidence.append(item.model_copy(deep=True))
+            have.add((item.span.block_id, normalize(item.span.quote)))
+    if target.scope is Scope.SET:
+        target.requirement_ids = sorted(dict.fromkeys([*target.requirement_ids, *other.requirement_ids]))
+    target.merged.append(MergedCandidate(
+        candidate_id=other.candidate_id, title=other.title, scope=other.scope, criterion=other.criterion, type=other.type,
+        found_by=other.found_by or other.rule_id, requirement_ids=list(other.requirement_ids), reason=reason))
+    target.merged.extend(other.merged)
+    other.merged = []
+
+
 def deduplicate(findings: list[Finding]) -> tuple[list[Finding], list[Finding]]:
     """Merge candidates that make the same claim about the same places. Returns (kept, dropped duplicates).
 
@@ -286,9 +305,11 @@ def deduplicate(findings: list[Finding]) -> tuple[list[Finding], list[Finding]]:
 
         better, worse = (finding, current) if order(finding) < order(current) else (current, finding)
         better.requirement_ids = sorted(dict.fromkeys([*better.requirement_ids, *worse.requirement_ids]))
+        absorb(better, worse, "совпадают критерий, вид дефекта и места документа")
         worse.verification = Verification.REJECTED
         worse.duplicate = True
-        worse.verification_notes.append(f"Дубликат: то же замечание по тем же местам документа уже учтено («{better.title}»).")
+        worse.verification_notes.append(f"Дубликат: то же замечание по тем же местам документа уже учтено («{better.title}»); "
+                                        "его цитаты перенесены в опубликованное замечание.")
         kept[match] = better
         dropped.append(worse)
     return kept, dropped

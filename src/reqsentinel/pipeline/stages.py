@@ -10,6 +10,7 @@ examine first; every pass records its coverage, so a dimension is never skipped 
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from ..analysis.facts import DocumentFacts
@@ -20,6 +21,8 @@ from ..llm.base import StructuredClient
 from ..models import (
     AnalysisPass,
     Block,
+    BlockKind,
+    BlockRole,
     Category,
     CriterionAssessment,
     Document,
@@ -59,7 +62,8 @@ FULL_CONTEXT_CHAR_LIMIT = 120_000  # documents up to this size are always shown 
 NO_PROOF_NOTE = "(Замечание модели без подтверждённой цитаты: нарушением не считается, требует взгляда человека.)"
 NOT_REVIEWED_NOTE = "Модель не вернула оценку по этому требованию — проверка не выполнена."
 STOP_ERRORS = (LLMQuotaError, LLMUnavailable, BudgetExceeded)
-MAX_PAIRS = 25
+MAX_PAIRS = 60  # rule pairs answered one by one in the single set_logic request (compact lines, about 1.5k prompt tokens)
+MAX_CONTRACT_PAIRS = 60  # contract-internal pairs listed for the interface pass
 MAX_FACT_LINES = 60
 DIMENSION_RU = {
     Dimension.RULES: "правила", Dimension.NUMBERS_UNITS: "числа и единицы", Dimension.TIME: "время и сроки",
@@ -245,6 +249,40 @@ def acceptance_pass(client, document, requirements, model: RelationshipModel, fa
     return PassResult(record, candidates)
 
 
+_CONTRACT_FACTS = frozenset({"field", "method"})
+
+
+def _contract_internal(model: RelationshipModel, edge) -> bool:
+    """Two interface items linked only because they mention the same interface field or method name.
+
+    Such pairs are the subject of the interface-contract pass (parameters, response fields, status codes, examples); they
+    are handed to it instead of the rule-conflict pass, so the pairwise budget goes to links between rules.
+    """
+    kinds = {model.nodes[edge.a].requirement.kind, model.nodes[edge.b].requirement.kind}
+    if kinds != {RequirementKind.INTERFACE}:
+        return False
+    shared: set[str] = set()
+    for reason in edge.reasons:
+        if not reason.startswith("общие виды фактов: "):
+            return False  # an explicit reference or shared terms make the pair a rule-level link
+        shared |= {item.strip() for item in reason.split(": ", 1)[1].split(",")}
+    return bool(shared) and shared <= _CONTRACT_FACTS
+
+
+def partition_pairs(model: RelationshipModel, requirements: list[Requirement]):
+    """(pairs for the rule-conflict pass, contract-internal pairs for the interface pass), strongest first."""
+    ids = {requirement.id for requirement in requirements
+           if requirement.kind not in (RequirementKind.ACCEPTANCE, RequirementKind.BUSINESS_GOAL)}
+    edges = [edge for edge in model.edges if edge.a in ids and edge.b in ids]
+    contract = [edge for edge in edges if _contract_internal(model, edge)]
+    return [edge for edge in edges if edge not in contract], contract
+
+
+def _pair_line(model: RelationshipModel, edge) -> str:
+    return (f"{_label(model.nodes[edge.a].requirement)} ↔ {_label(model.nodes[edge.b].requirement)}: "
+            f"{'; '.join(edge.reasons) or 'связь по тексту'}")
+
+
 def logic_pass(client, document, requirements, model: RelationshipModel, facts, relations, owners) -> PassResult:
     title = "Согласованность правил, чисел, единиц, времени, статусов и терминов"
     rules = [requirement for requirement in requirements
@@ -253,11 +291,9 @@ def logic_pass(client, document, requirements, model: RelationshipModel, facts, 
         return PassResult(_record("set_logic", title, "llm+rules", PassStatus.NOT_APPLICABLE,
                                   reason="Меньше двух требований — сравнивать нечего.", unit_name="пар требований",
                                   units_total=0, units_checked=0))
-    ids = {requirement.id for requirement in rules}
-    candidates_all = [edge for edge in model.edges if edge.a in ids and edge.b in ids]
+    candidates_all, contract = partition_pairs(model, requirements)
     edges = candidates_all[:MAX_PAIRS]  # the strongest pairs first (graph order); the rest is disclosed below
-    pairs = [f"{_label(model.nodes[edge.a].requirement)} ↔ {_label(model.nodes[edge.b].requirement)}: "
-             f"{'; '.join(edge.reasons) or 'связь по тексту'}" for edge in edges]
+    pairs = [_pair_line(model, edge) for edge in edges]
     blocks = {block_id for requirement in requirements for block_id in requirement.block_ids}
     record = _record("set_logic", title, "llm+rules", PassStatus.DONE, stage="set_logic", unit_name="пар требований",
                      units_total=len(edges))
@@ -271,10 +307,13 @@ def logic_pass(client, document, requirements, model: RelationshipModel, facts, 
     record.units_checked = len(given & answered)
     record.unconfirmed = [f"пара {_label(model.nodes[edge.a].requirement)} ↔ {_label(model.nodes[edge.b].requirement)}"
                           for edge in edges if frozenset((edge.a, edge.b)) not in answered]
+    if contract:
+        record.notes.append(f"Пар внутри контракта интерфейса, связанных только общими полями или методом: {len(contract)}; "
+                            "они переданы проходу «интерфейс» и сверяются там по аспектам контракта, а не попарно.")
     if len(candidates_all) > len(edges):
         hidden = len(candidates_all) - len(edges)
-        record.notes.append(f"Пар-кандидатов найдено {len(candidates_all)}; модели переданы {len(edges)} самых сильных, "
-                            f"остальные {hidden} не сопоставлялись попарно (их охватывает только общий анализ набора).")
+        record.notes.append(f"Пар-кандидатов между правилами найдено {len(candidates_all)}; модели переданы {len(edges)} самых "
+                            f"сильных, остальные {hidden} не сопоставлялись попарно (их охватывает только общий анализ набора).")
         record.unconfirmed.append(f"{hidden} пар-кандидатов сверх лимита {MAX_PAIRS} (попарно не сопоставлялись)")
     checked = {entry.dimension for entry in wire.dimensions if entry.checked}
     missing = [DIMENSION_RU[dimension] for dimension in Dimension if dimension not in checked]
@@ -290,7 +329,8 @@ def logic_pass(client, document, requirements, model: RelationshipModel, facts, 
     return PassResult(record, candidates)
 
 
-def interface_pass(client, document, requirements, facts: DocumentFacts, owners) -> PassResult:
+def interface_pass(client, document, requirements, facts: DocumentFacts, owners,
+                   model: RelationshipModel | None = None) -> PassResult:
     title = "Контракт интерфейса (API) и его соответствие остальному документу"
     interface_kinds = (RequirementKind.INTERFACE, RequirementKind.INTEGRATION)
     if not facts.has_api and not any(requirement.kind is RequirementKind.INTERFACE for requirement in requirements):
@@ -309,7 +349,12 @@ def interface_pass(client, document, requirements, facts: DocumentFacts, owners)
     lines += [f"{_label(requirement)} опирается на интерфейс: {shorten(requirement.statement, 140)}" for requirement in users]
     record = _record("set_interface", title, "llm+rules", PassStatus.DONE, stage="set_interface",
                      unit_name="аспектов контракта", units_total=len(Aspect))
-    wire, error = _run(client, "set_interface", interface_prompt(document, requirements, lines[:MAX_FACT_LINES]),
+    contract = partition_pairs(model, requirements)[1] if model is not None else []
+    pairs = [_pair_line(model, edge) for edge in contract[:MAX_CONTRACT_PAIRS]]
+    if contract:
+        record.notes.append(f"Пар элементов контракта с общими полями или методом передано для сверки: {len(pairs)} из "
+                            f"{len(contract)} (сверка по аспектам, без отдельного ответа по каждой паре).")
+    wire, error = _run(client, "set_interface", interface_prompt(document, requirements, lines[:MAX_FACT_LINES], pairs),
                        WireInterfaceReview, record)
     if wire is None:
         return PassResult(record, error=error)
@@ -325,11 +370,44 @@ def interface_pass(client, document, requirements, facts: DocumentFacts, owners)
     return PassResult(record, candidates)
 
 
+_CHOICE_WORDS = frozenset({"да", "нет", "не", "требуется", "применимо", "yes", "no", "n/a", "na", "/", "-", "—", "–"})
+_FLOW_ARROW = re.compile(r"→|->|⇒")
+MAX_CHECKLIST_ITEMS = 16
+MAX_FLOWS = 6
+
+
+def _is_choice(cell: str) -> bool:
+    """An empty answer cell of a checklist («Да / Нет / Не требуется»)."""
+    return all(word in _CHOICE_WORDS for word in re.findall(r"[\w/]+|[-—–]", cell.casefold()))
+
+
+def scope_observations(document: Document, roles: dict) -> list[str]:
+    """Deterministic pointers for the completeness pass (no judgement): unanswered items of the document's own checklists or
+    templates, and process flows the extraction treated as context. Whether a topic is needed is decided by the model and
+    then by the critic; code only makes sure these places are looked at."""
+    lines: list[str] = []
+    for block in document.blocks:
+        if roles.get(block.id) is not BlockRole.TEMPLATE or block.kind not in (BlockKind.TABLE_ROW, BlockKind.LIST_ITEM):
+            continue
+        cells = block.cells if block.cells else [re.sub(r"^\s*\[[ xX]?\]\s*", "", block.text)]
+        named = [" ".join(cell.replace("**", "").split()) for cell in cells if cell.strip() and not _is_choice(cell)]
+        if not named or len(named[0].split()) < 3:
+            continue
+        note = f"; примечание в шаблоне: «{shorten(named[-1], 120)}»" if len(named) > 1 else ""
+        lines.append(f"[{block.id}] пункт чек-листа или шаблона документа без ответа: «{shorten(named[0], 160)}»{note}")
+        if len(lines) >= MAX_CHECKLIST_ITEMS:
+            break
+    flows = [block for block in document.blocks if roles.get(block.id) is BlockRole.CONTEXT and _FLOW_ARROW.search(block.text)]
+    lines += [f"[{block.id}] описание процесса или схемы (выделение отнесло его к контексту): «{shorten(' '.join(block.text.split()), 200)}»"
+              for block in flows[:MAX_FLOWS]]
+    return lines
+
+
 def coverage_pass(client, document, requirements, model: RelationshipModel, uncovered: list[SourceSpan],
-                  observations: list[str], owners) -> PassResult:
+                  observations: list[str], owners, scope_items: list[str] | None = None) -> PassResult:
     title = "Полнота, прослеживаемость и критерии набора"
     criteria = [requirement for requirement in requirements if requirement.kind is RequirementKind.ACCEPTANCE]
-    hints = list(observations)
+    hints = list(observations) + list(scope_items or [])
     if criteria:
         checked = {RequirementKind.FUNCTIONAL, RequirementKind.DATA, RequirementKind.INTEGRATION, RequirementKind.INTERFACE}
         for requirement in requirements:
@@ -339,6 +417,9 @@ def coverage_pass(client, document, requirements, model: RelationshipModel, unco
               for span in uncovered[:10]]
     record = _record("set_review", title, "llm", PassStatus.DONE, stage="set_review", unit_name="критериев набора",
                      units_total=len(SET_IDS))
+    if scope_items:
+        record.notes.append(f"Программа указала проходу места для проверки объёма: {len(scope_items)} (пункты чек-листа или "
+                            "шаблона без ответа, описания процессов); нужна ли тема для этого документа, решает проверка.")
     wire, error = _run(client, "set_review", set_review_prompt(document, requirements, hints), WireSetReview, record)
     if wire is None:
         assessments = [CriterionAssessment(criterion=criterion, status=Status.UNCERTAIN, note=NOT_REVIEWED_NOTE)
@@ -385,11 +466,19 @@ def settle_statuses(reviews: list[RequirementReview], set_assessments: list[Crit
         else:
             assessment.status = assessment.model_status
 
+    def covers(finding: Finding, scope: str, criterion: str, requirement_id: str | None) -> bool:
+        """A published finding speaks for a criterion directly, or through a candidate folded into it (`merged`)."""
+        entries = [(finding.scope.value, finding.criterion, finding.requirement_ids)]
+        entries += [(item.scope.value, item.criterion, item.requirement_ids) for item in finding.merged]
+        return any(entry_scope == scope and entry_criterion == criterion
+                   and (requirement_id is None or requirement_id in requirement_ids)
+                   for entry_scope, entry_criterion, requirement_ids in entries)
+
     for review in reviews:
         for assessment in review.assessments:
-            matching = [finding for finding in published if finding.scope.value == "requirement"
-                        and finding.criterion == assessment.criterion and review.requirement_id in finding.requirement_ids]
+            matching = [finding for finding in published
+                        if covers(finding, "requirement", assessment.criterion, review.requirement_id)]
             settle(assessment, matching, review.reviewed)
     for assessment in set_assessments:
-        matching = [finding for finding in published if finding.scope.value == "set" and finding.criterion == assessment.criterion]
+        matching = [finding for finding in published if covers(finding, "set", assessment.criterion, None)]
         settle(assessment, matching, assessment.model_status is not None)

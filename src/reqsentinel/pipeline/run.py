@@ -48,6 +48,7 @@ from ..rubric import RUBRIC_VERSION, SET_IDS
 from .critic import STOP_ERRORS, critique
 from .decide import decide, order_and_number, summarise
 from .extract import NORMATIVE, extract_requirements, uncovered_normative
+from .refs import humanize_references
 from .severity import assign_severity
 from .stages import (
     NOT_REVIEWED_NOTE,
@@ -56,6 +57,7 @@ from .stages import (
     interface_pass,
     logic_pass,
     review_requirements,
+    scope_observations,
     settle_statuses,
 )
 from .verify import block_owners, deduplicate, rule_finding
@@ -253,7 +255,7 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
             ("set_logic", "Согласованность правил, чисел, единиц, времени, статусов и терминов",
              lambda: logic_pass(client, document, run.requirements, model, facts, relations, owners)),
             ("set_interface", "Контракт интерфейса (API) и его соответствие остальному документу",
-             lambda: interface_pass(client, document, run.requirements, facts, owners)),
+             lambda: interface_pass(client, document, run.requirements, facts, owners, model)),
         ]
         for pass_id, title, step in steps:
             if stop is not None:
@@ -269,7 +271,8 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
                         for candidate in rule_candidates if candidate.mechanical]
         if stop is None:
             progress("Анализ набора: полнота, прослеживаемость, критерии набора…")
-            result = coverage_pass(client, document, run.requirements, model, run.uncovered_normative, observations, owners)
+            result = coverage_pass(client, document, run.requirements, model, run.uncovered_normative, observations, owners,
+                                   scope_observations(document, run.block_roles))
             passes.append(result.record)
             candidates.extend(result.candidates)
             run.set_assessments = result.assessments
@@ -309,7 +312,9 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
     passes.append(AnalysisPass(
         id="critic", title="Семантическая проверка кандидатов (критик + арифметика)", method="llm+rules",
         status=critic_status, stage="critic", unit_name="кандидатов", units_total=outcome.total, units_checked=outcome.checked,
-        notes=outcome.problems, reason=(f"Остановлено: {outcome.error.code}" if outcome.error else
+        notes=[*outcome.problems, *outcome.notes]
+        + ([f"Подтверждённых дубликатов объединено с опубликованными замечаниями: {outcome.merged} (их цитаты перенесены)."]
+           if outcome.merged else []), reason=(f"Остановлено: {outcome.error.code}" if outcome.error else
                                         f"Не выполнялся: обращения к модели остановлены ({stop.code})."
                                         if stop is not None and to_check else
                                         f"Не получен ответ критика по группам кандидатов: {outcome.failed_batches}."
@@ -326,7 +331,8 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
         finding.duplicate = verdict is SemanticVerdict.DUPLICATE
         reason = finding.semantic.reasoning or ""
         method = {"arithmetic": "арифметическая проверка", "llm_critic": "критик"}.get(finding.semantic.method, finding.semantic.method)
-        target = f" ({finding.semantic.duplicate_of})" if finding.semantic.duplicate_of else ""
+        target = (f" — объединён с замечанием {finding.semantic.duplicate_of}, его цитаты перенесены туда"
+                  if finding.duplicate and finding.semantic.duplicate_of else "")
         finding.verification_notes.append(f"Семантическая проверка ({method}): {VERDICT_RU[verdict]}{target}. {reason}".strip())
         refuted.append(finding)
     for finding in published:
@@ -361,6 +367,7 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
     finished = datetime.now().astimezone()
     passport.finished_at = finished.isoformat(timespec="seconds")
     passport.duration_s = round(time.monotonic() - clock, 1)
+    humanize_references(run)  # [B033] → «строка 33», C26 → F-004 in report text; quotations are untouched
     run.summary = summarise(run)
     run.readiness = decide(run)
     confirmed = run.summary.defects_established + run.summary.defects_critic_supported

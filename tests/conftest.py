@@ -144,7 +144,7 @@ def cashback_answers(stage: str, system: str, prompt: str) -> dict:
 # written for (contradiction of a money limit → critical; untestable / unimplementable rule → major; wording → minor).
 CRITIC_IMPACT = {
     "Лимит кэшбэка задан и отменён": {"conflicting_obligations": True, "blocks_implementation": True,
-                                      "customer_or_money_impact": True},
+                                      "customer_or_money_impact": True, "core_business_flow": True},
     "Срок начисления не измерим": {"blocks_testing": True},
     "Не описан возврат покупки": {"blocks_implementation": True},
 }

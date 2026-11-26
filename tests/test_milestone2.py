@@ -43,7 +43,9 @@ from .conftest import (
 )
 
 CASHBACK = FIXTURES / "loyalty_cashback.md"
-FULL = {"conflicting_obligations": True, "blocks_implementation": True, "blocks_testing": True, "customer_or_money_impact": True}
+# Stage E: "full impact" includes the consequence reaching the core business flow (required for critical).
+FULL = {"conflicting_obligations": True, "blocks_implementation": True, "blocks_testing": True, "customer_or_money_impact": True,
+        "core_business_flow": True}
 
 
 # --------------------------------------------------------------------------- scripted model for ad-hoc documents

@@ -11,19 +11,27 @@ what the candidate claims. This module adds:
 Mapping of verdicts (see docs/ARCHITECTURE.md):
 SUPPORTED → published in the critic's category; CONTRADICTED_BY_SOURCE with verified counter-evidence →
 rejected; CONTRADICTED_BY_SOURCE without verified counter-evidence → a question (the dispute is unresolved);
-INSUFFICIENT_EVIDENCE → rejected; REQUIRES_CLARIFICATION → question; DUPLICATE → rejected as duplicate only if the
-target is published, is not itself a duplicate and shares a verified block (decided after all batches);
-no verdict, an unconfirmed duplicate claim or no impact assessment → NOT_CHECKED (published, never critical).
-Counter-evidence refutes only when it lies outside the candidate's own cited spans.
+INSUFFICIENT_EVIDENCE → rejected; REQUIRES_CLARIFICATION → question; DUPLICATE → folded into its target only if the
+target is published (following a chain of duplicate claims), shares a verified block with it, and the claim survives
+reconciliation; the duplicate's verified quotations and requirement ids are carried over to the target (`merged`);
+no verdict, a duplicate claim the code cannot confirm even after reconciliation, or no impact assessment →
+NOT_CHECKED (published, never critical). Counter-evidence refutes only when it lies outside the candidate's own spans.
+
+Consistency (Stage E): candidates that cite the same places or use similar words are grouped by code and judged in one
+batch with a shared `group` label. Related candidates that still got opposite verdicts in different batches, and
+duplicate claims the code could not confirm, get ONE bounded reconciliation call. A disagreement that stays unsettled
+(the call failed or did not fit) is never published as a confirmed defect: the accepted side becomes a question.
 """
 from __future__ import annotations
 
+import math
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 
 from ..analysis.graph import BlockIndex
-from ..analysis.rules import Relation, quote_values
+from ..analysis.rules import Relation, quote_values, stems
 from ..errors import BudgetExceeded, LLMError, LLMQuotaError, LLMUnavailable, ReqSentinelError
 from ..llm.base import StructuredClient
 from ..models import (
@@ -40,13 +48,21 @@ from ..models import (
     SourceSpan,
 )
 from ..textnorm import shorten
-from .prompts import CRITIC_SYSTEM, _inert, critic_prompt, inert_line
-from .verify import PAIR_TYPES, verify_evidence
+from .prompts import CRITIC_SYSTEM, _inert, critic_prompt, inert_line, reconcile_prompt
+from .verify import PAIR_TYPES, absorb, verify_evidence
 from .wire import CriticVerdict, WireCritique
 
 CRITIC_BATCH = 12
+RECONCILE_LIMIT = 16  # candidates in the single reconciliation call; the rest is settled conservatively and disclosed
+GROUP_SHARED_SIMILARITY = 0.2  # word similarity enough to relate two candidates that cite a common block
+GROUP_TEXT_SIMILARITY = 0.5  # word similarity that relates two candidates without a common block
 NO_IMPACT_NOTE = "Семантический вердикт не установлен: критик не оценил влияние, серьёзность не определена, нужен просмотр человеком."
+UNCONFIRMED_DUPLICATE_NOTE = ("Критик назвал кандидата дубликатом другого замечания, но программа это не подтвердила (то замечание "
+                              "не опубликовано или относится к другим местам документа), а сверка не дала собственного вердикта: "
+                              "дубликат не принят, замечание опубликовано без семантического подтверждения.")
 STOP_ERRORS = (LLMQuotaError, LLMUnavailable, BudgetExceeded)
+_ACCEPTED = (SemanticVerdict.SUPPORTED, SemanticVerdict.REQUIRES_CLARIFICATION)
+_REFUTED = (SemanticVerdict.INSUFFICIENT_EVIDENCE, SemanticVerdict.CONTRADICTED_BY_SOURCE)
 
 
 @dataclass
@@ -55,7 +71,11 @@ class CriticOutcome:
     checked: int = 0
     calls: int = 0
     problems: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
     failed_batches: int = 0  # batches that got no usable answer (blocked, schema failure, HTTP 400/413...) but did not stop the run
+    merged: int = 0
+    reconcile_candidates: int = 0
+    unresolved: int = 0
     error: ReqSentinelError | None = None
 
 
@@ -120,10 +140,80 @@ def _outside_own_spans(document: Document, counter: SourceSpan, own: list[Source
     return True
 
 
-def _render(finding: Finding, requirements: dict[str, Requirement], index: BlockIndex, relations: list[Relation]) -> str:
-    lines = [f'<candidate id="{finding.candidate_id}" scope="{finding.scope}" type="{finding.type}" '
+# --------------------------------------------------------------------------- grouping of related candidates
+
+
+def _blocks(finding: Finding) -> set[str]:
+    return {span.block_id for span in finding.verified_spans}
+
+
+def candidate_links(findings: list[Finding]) -> dict[tuple[int, int], float]:
+    """Pairs of candidates that may state the same problem, with a link strength (deterministic, no model).
+
+    Related = they cite a common verified block and their words overlap (or they share most of their blocks), or their
+    words overlap strongly without a common block. Used only to decide which candidates the critic sees side by side
+    and which opposite verdicts need reconciliation — never to publish or reject anything by itself.
+    """
+    terms = [Counter(stems(f"{finding.title} {finding.explanation}")) for finding in findings]
+    frequency = Counter(term for counter in terms for term in counter)
+    total = max(len(findings), 1)
+    idf = {term: math.log(1 + total / count) for term, count in frequency.items()}
+    vectors = [{term: count * idf[term] for term, count in counter.items()} for counter in terms]
+    norms = [math.sqrt(sum(value * value for value in vector.values())) or 1.0 for vector in vectors]
+    blocks = [_blocks(finding) for finding in findings]
+    links: dict[tuple[int, int], float] = {}
+    for first in range(len(findings)):
+        for second in range(first + 1, len(findings)):
+            a, b = vectors[first], vectors[second]
+            cosine = sum(value * b[term] for term, value in a.items() if term in b) / (norms[first] * norms[second])
+            shared = blocks[first] & blocks[second]
+            overlap = len(shared) / len(blocks[first] | blocks[second]) if shared else 0.0
+            if (shared and (cosine >= GROUP_SHARED_SIMILARITY or overlap >= 0.5)) or cosine >= GROUP_TEXT_SIMILARITY:
+                links[(first, second)] = round(cosine + overlap, 4)
+    return links
+
+
+def group_candidates(findings: list[Finding], cap: int = CRITIC_BATCH) -> list[list[Finding]]:
+    """Single-link groups over the strongest links first, never larger than one critic batch."""
+    parent = list(range(len(findings)))
+    size = [1] * len(findings)
+
+    def root(item: int) -> int:
+        while parent[item] != item:
+            parent[item] = parent[parent[item]]
+            item = parent[item]
+        return item
+
+    for (first, second), _ in sorted(candidate_links(findings).items(), key=lambda entry: (-entry[1], entry[0])):
+        a, b = root(first), root(second)
+        if a != b and size[a] + size[b] <= cap:
+            parent[b] = a
+            size[a] += size[b]
+    groups: dict[int, list[Finding]] = {}
+    for index, finding in enumerate(findings):
+        groups.setdefault(root(index), []).append(finding)
+    return list(groups.values())
+
+
+def pack_batches(groups: list[list[Finding]], cap: int = CRITIC_BATCH) -> list[list[Finding]]:
+    """First-fit decreasing: a group is never split across batches."""
+    batches: list[list[Finding]] = []
+    for group in sorted(groups, key=lambda members: -len(members)):  # stable: equal sizes keep document order
+        target = next((batch for batch in batches if len(batch) + len(group) <= cap), None)
+        if target is None:
+            batches.append(list(group))
+        else:
+            target.extend(group)
+    return batches
+
+
+def _render(finding: Finding, requirements: dict[str, Requirement], index: BlockIndex, relations: list[Relation],
+            group: str | None = None, extra: list[str] | None = None) -> str:
+    label = f' group="{group}"' if group else ""
+    lines = [f'<candidate id="{finding.candidate_id}"{label} scope="{finding.scope}" type="{finding.type}" '
              f'criterion="{finding.criterion}" source="{finding.found_by or finding.rule_id or "review"}">',
              f"title: {_inert(finding.title)}", f"claim: {_inert(' '.join(finding.explanation.split()))}"]
+    lines += extra or []
     for req_id in finding.requirement_ids[:6]:
         requirement = requirements.get(req_id)
         if requirement:
@@ -172,9 +262,15 @@ def critique(client: StructuredClient, document: Document, requirements: list[Re
     established_lines = [
         f'<established id="{finding.candidate_id}">{_inert(finding.title)}; места: '
         f'{", ".join(span.block_id for span in finding.verified_spans)}</established>' for finding in established]
-    batches = [pending[start:start + CRITIC_BATCH] for start in range(0, len(pending), CRITIC_BATCH)]
+    groups = group_candidates(pending)
+    labels = {finding.candidate_id: f"G{number:02d}"
+              for number, group in enumerate([group for group in groups if len(group) > 1], start=1) for finding in group}
+    batches = pack_batches(groups)
+    batch_of: dict[str, int] = {}
     for number, batch in enumerate(batches, start=1):
-        lines = [_render(finding, by_req, index, relations) for finding in batch]
+        for finding in batch:
+            batch_of[finding.candidate_id] = number
+        lines = [_render(finding, by_req, index, relations, labels.get(finding.candidate_id)) for finding in batch]
         if established_lines:
             lines.append("Already established by deterministic checks (for DUPLICATE detection only; do not judge them):")
             lines += established_lines
@@ -194,43 +290,189 @@ def critique(client: StructuredClient, document: Document, requirements: list[Re
             for finding in batch:
                 _not_checked(finding, "Ответ критика по этой группе не получен или не прошёл проверку схемы.")
             continue
-        _apply(document, batch, wire, outcome)
+        _apply(document, batch, wire)
         for finding in batch:
             if finding.semantic is None:
                 _not_checked(finding, "Критик не вернул вердикт по этому кандидату.")
-    _resolve_duplicates(pending, established, outcome)
+    if len(groups) < len(pending):
+        outcome.notes.append(f"Похожие кандидаты (общие места и слова) сгруппированы программой: групп из двух и более — "
+                             f"{sum(len(group) > 1 for group in groups)}; каждая группа проверялась критиком в одном пакете.")
+    _reconcile(client, document, requirements, pending, established, relations, index, batch_of, outcome)
+    _resolve_duplicates(pending, established, outcome, final=True)
+    outcome.checked = sum(finding.semantic is not None and finding.semantic.verdict is not SemanticVerdict.NOT_CHECKED
+                          for finding in pending)
     return outcome
 
 
 def _published_target(finding: Finding) -> bool:
-    return finding.semantic is not None and finding.semantic.verdict in (SemanticVerdict.SUPPORTED,
-                                                                         SemanticVerdict.REQUIRES_CLARIFICATION)
+    return finding.semantic is not None and finding.semantic.verdict in _ACCEPTED
 
 
-def _resolve_duplicates(pending: list[Finding], established: list[Finding], outcome: CriticOutcome) -> None:
-    """Accept a claimed duplicate only once every batch is judged, and only if its target really is published.
+def _duplicate_target(finding: Finding, targets: dict[str, Finding], established: list[Finding]) -> Finding | None:
+    """The published item a claimed duplicate folds into: follows a chain of duplicate claims (no cycles); the end of the
+    chain must be published (an established rule finding or SUPPORTED / REQUIRES_CLARIFICATION) and share a verified block
+    with the candidate. None when the claim cannot be confirmed by code."""
+    seen = {finding.candidate_id}
+    target = targets.get((finding.semantic.duplicate_of or "").strip())
+    while (target is not None and target.candidate_id not in seen and target.semantic is not None
+           and target.semantic.verdict is SemanticVerdict.DUPLICATE):
+        seen.add(target.candidate_id)
+        target = targets.get((target.semantic.duplicate_of or "").strip())
+    if target is None or target.candidate_id in seen:
+        return None
+    if not (_blocks(target) & _blocks(finding)):
+        return None
+    if not (any(target is item for item in established) or _published_target(target)):
+        return None
+    return target
 
-    The target must be an established rule finding or a candidate whose final verdict is SUPPORTED/REQUIRES_CLARIFICATION,
-    must not be a claimed duplicate itself (no chains, no cycles) and must share a verified block with the candidate.
-    Otherwise the claim is not trusted: the candidate stays published as NOT_CHECKED.
+
+def _resolve_duplicates(pending: list[Finding], established: list[Finding], outcome: CriticOutcome,
+                        final: bool) -> list[Finding]:
+    """Duplicate claims are decided only after every batch (and the reconciliation) has been judged.
+
+    final=False: returns the claims the code cannot confirm, so that they are reconciled; nothing is changed.
+    final=True: confirmed claims are folded into their target (evidence and requirement ids carried over, `merged`);
+    a claim still unconfirmed is published as NOT_CHECKED — a candidate is never discarded on the critic's word alone.
     """
     claimed = [finding for finding in pending
                if finding.semantic is not None and finding.semantic.verdict is SemanticVerdict.DUPLICATE]
-    if not claimed:
-        return
     targets = {finding.candidate_id: finding for finding in [*pending, *established] if finding.candidate_id}
-    claimed_ids = {finding.candidate_id for finding in claimed}  # evaluated against the state before any resolution
+    resolved = {finding.candidate_id: _duplicate_target(finding, targets, established) for finding in claimed}
+    unconfirmed = [finding for finding in claimed if resolved[finding.candidate_id] is None]
+    if not final:
+        return unconfirmed
     for finding in claimed:
-        target_id = (finding.semantic.duplicate_of or "").strip()
-        target = targets.get(target_id)
-        shared = target is not None and ({span.block_id for span in target.verified_spans}
-                                         & {span.block_id for span in finding.verified_spans})
-        valid = (target is not None and target is not finding and target_id not in claimed_ids and bool(shared)
-                 and (any(target is item for item in established) or _published_target(target)))
-        if not valid:
-            outcome.checked -= 1
-            _not_checked(finding, "Критик назвал кандидата дубликатом другого замечания, но это не подтвердилось "
-                                  "(замечание не опубликовано или относится к другим местам): дубликат не принят.")
+        target = resolved[finding.candidate_id]
+        if target is None:
+            _not_checked(finding, UNCONFIRMED_DUPLICATE_NOTE)
+            continue
+        finding.semantic.duplicate_of = target.candidate_id
+        absorb(target, finding, f"критик: то же замечание ({_inert(shorten(finding.semantic.reasoning or '', 200))})")
+        outcome.merged += 1
+    return unconfirmed
+
+
+def _conflict_sets(pending: list[Finding], batch_of: dict[str, int]) -> list[list[Finding]]:
+    """Related candidates judged in different batches with opposite outcomes (one published, one refuted by the critic)."""
+    links = candidate_links(pending)
+    parent = {finding.candidate_id: finding.candidate_id for finding in pending}
+
+    def root(item: str) -> str:
+        while parent[item] != item:
+            item = parent[item]
+        return item
+
+    involved: set[str] = set()
+    for first, second in links:
+        a, b = pending[first], pending[second]
+        if a.semantic is None or b.semantic is None or batch_of.get(a.candidate_id) == batch_of.get(b.candidate_id):
+            continue
+        if a.semantic.method != "llm_critic" or b.semantic.method != "llm_critic":
+            continue
+        verdicts = {a.semantic.verdict, b.semantic.verdict}
+        if verdicts & set(_ACCEPTED) and verdicts & set(_REFUTED):
+            involved |= {a.candidate_id, b.candidate_id}
+            parent[root(b.candidate_id)] = root(a.candidate_id)
+    sets: dict[str, list[Finding]] = {}
+    for finding in pending:
+        if finding.candidate_id in involved:
+            sets.setdefault(root(finding.candidate_id), []).append(finding)
+    return list(sets.values())
+
+
+def _leave_open(finding: Finding, others: list[Finding], why: str) -> None:
+    """An unsettled disagreement is never a confirmed defect: the published side becomes a question for the owner."""
+    if finding.semantic is None or finding.semantic.verdict not in _ACCEPTED:
+        return
+    names = ", ".join(f"«{shorten(other.title, 80)}»" for other in others if other is not finding)
+    finding.semantic = SemanticCheck(
+        verdict=SemanticVerdict.REQUIRES_CLARIFICATION, method="llm_critic", counter_evidence=finding.semantic.counter_evidence,
+        reasoning=f"{finding.semantic.reasoning or ''} Похожий кандидат по тем же местам ({names}) получил у критика "
+                  f"противоположный вердикт, а сверка {why}: замечание оставлено вопросом владельцу, а не подтверждённым "
+                  "дефектом.".strip())
+    finding.category = Category.QUESTION
+
+
+def _reconcile(client: StructuredClient, document: Document, requirements: list[Requirement], pending: list[Finding],
+               established: list[Finding], relations: list[Relation], index: BlockIndex, batch_of: dict[str, int],
+               outcome: CriticOutcome) -> None:
+    if outcome.error is not None:
+        return
+    conflicts = _conflict_sets(pending, batch_of)
+    unconfirmed = _resolve_duplicates(pending, established, outcome, final=False)
+    by_id = {finding.candidate_id: finding for finding in pending}
+    units: list[tuple[str, list[Finding]]] = [("conflict", members) for members in conflicts]
+    for finding in unconfirmed:
+        target = by_id.get((finding.semantic.duplicate_of or "").strip())
+        units.append(("unconfirmed_duplicate", [finding, *([target] if target is not None and target is not finding else [])]))
+    if not units:
+        return
+    chosen: list[tuple[str, list[Finding]]] = []
+    seen: set[str] = set()
+    for reason, members in units:
+        fresh = [member for member in members if member.candidate_id not in seen]
+        if not fresh:
+            continue
+        if len(seen) + len(fresh) > RECONCILE_LIMIT:
+            _settle_without_reconciliation(reason, members, "не уместилась в лимит одного запроса сверки")
+            continue
+        chosen.append((reason, fresh))
+        seen |= {member.candidate_id for member in fresh}
+    if not chosen:
+        outcome.notes.append("Сверка расхождений критика не выполнялась: кандидаты не уместились в лимит запроса.")
+        return
+    reasons = {member.candidate_id: reason for reason, members in chosen for member in members}
+    group_of = {member.candidate_id: f"K{number:02d}" for number, (_, members) in enumerate(chosen, start=1) for member in members}
+    members = [member for _, group in chosen for member in group]
+    lines = []
+    for member in members:
+        earlier = member.semantic
+        extra = [f"why_listed: {reasons[member.candidate_id]}",
+                 f"earlier_verdict: {earlier.verdict if earlier else 'none'}"
+                 + (f" (duplicate_of {earlier.duplicate_of})" if earlier and earlier.duplicate_of else ""),
+                 f"earlier_reasoning: {_inert(' '.join((earlier.reasoning or '').split()) if earlier else '')}"]
+        lines.append(_render(member, {r.id: r for r in requirements}, index, relations, group_of[member.candidate_id], extra))
+    outcome.reconcile_candidates = len(members)
+    try:
+        wire = client.call("critic_reconcile", CRITIC_SYSTEM, reconcile_prompt(document, requirements, lines), WireCritique)
+        outcome.calls += 1
+    except STOP_ERRORS as exc:
+        outcome.error = exc
+        for reason, group in chosen:
+            _settle_without_reconciliation(reason, group, f"не выполнена ({exc.code})")
+        outcome.unresolved += len(members)
+        return
+    except LLMError as exc:  # counted like a failed critic batch: the semantic check is not complete
+        outcome.failed_batches += 1
+        outcome.problems.append(f"Сверка расхождений критика не выполнена: {exc.message}")
+        for reason, group in chosen:
+            _settle_without_reconciliation(reason, group, "не выполнена (ответ не получен или не прошёл проверку схемы)")
+        outcome.unresolved += len(members)
+        return
+    earlier = {member.candidate_id: member.semantic for member in members}
+    for member in members:
+        member.semantic = None
+    _apply(document, members, wire)
+    missing = [member for member in members if member.semantic is None]
+    unanswered = {member.candidate_id for member in missing}
+    for member in missing:  # no new verdict: the earlier one stands, but a disagreement is not settled by silence
+        member.semantic = earlier[member.candidate_id]
+    for reason, group in chosen:
+        if reason == "conflict" and any(member.candidate_id in unanswered for member in group):
+            _settle_without_reconciliation(reason, group, "не дала вердикта по всем похожим кандидатам")
+    outcome.unresolved += len(missing)
+    outcome.notes.append(
+        f"Сверка расхождений критика: кандидатов {len(members)} (противоположные вердикты похожих кандидатов: "
+        f"{sum(len(group) for reason, group in chosen if reason == 'conflict')}; неподтверждённые дубликаты: "
+        f"{sum(reason == 'unconfirmed_duplicate' for reason, _ in chosen)}); без нового вердикта: {len(missing)}.")
+
+
+def _settle_without_reconciliation(reason: str, members: list[Finding], why: str) -> None:
+    if reason == "conflict":
+        for member in members:
+            _leave_open(member, members, why)
+    # an unconfirmed duplicate keeps its DUPLICATE claim here and is published as NOT_CHECKED by the final resolution
 
 
 def _flags(prior: Impact | None, given: Impact | None, union: bool) -> Impact | None:
@@ -239,13 +481,12 @@ def _flags(prior: Impact | None, given: Impact | None, union: bool) -> Impact | 
     return Impact(**{name: bool(getattr(prior, name) or getattr(given, name)) for name in Impact.model_fields})
 
 
-def _apply(document: Document, batch: list[Finding], wire: WireCritique, outcome: CriticOutcome) -> None:
+def _apply(document: Document, batch: list[Finding], wire: WireCritique) -> None:
     by_id = {finding.candidate_id: finding for finding in batch}
     for verdict in wire.verdicts:
         finding = by_id.get(verdict.candidate_id.strip())
         if finding is None or finding.semantic is not None:
             continue
-        outcome.checked += 1
         counter: list[Evidence] = [verify_evidence(document, item) for item in verdict.counter_evidence]
         verified_counter = [item for item in counter if item.verified]
         # counter-evidence must be a different place than the candidate's own citations, or it refutes nothing
@@ -261,7 +502,6 @@ def _apply(document: Document, batch: list[Finding], wire: WireCritique, outcome
             finding.category = Category(verdict.category.value)
             finding.impact_flags = merged
             if merged is None:
-                outcome.checked -= 1
                 _not_checked(finding, NO_IMPACT_NOTE)
         elif verdict.verdict is CriticVerdict.CONTRADICTED_BY_SOURCE and foreign_counter:
             finding.semantic = SemanticCheck(verdict=SemanticVerdict.CONTRADICTED_BY_SOURCE, method="llm_critic",
@@ -280,7 +520,6 @@ def _apply(document: Document, batch: list[Finding], wire: WireCritique, outcome
                     acceptance_scenario=(verdict.owner_question.acceptance_scenario or "").strip() or None,
                     why_it_matters=finding.impact)
             if merged is None:
-                outcome.checked -= 1
                 _not_checked(finding, NO_IMPACT_NOTE)
         elif verdict.verdict is CriticVerdict.INSUFFICIENT_EVIDENCE:
             finding.semantic = SemanticCheck(verdict=SemanticVerdict.INSUFFICIENT_EVIDENCE, method="llm_critic",

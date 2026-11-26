@@ -229,6 +229,23 @@ class Impact(BaseModel):
     blocks_testing: bool = False
     customer_or_money_impact: bool = False
     local_wording_only: bool = False
+    core_business_flow: bool = Field(default=False, description=(
+        "The consequence hits the main scenario the specification exists for during ordinary use, not only an error "
+        "branch, a rare boundary case, an integrator's handling of a response or the wording of a message. Absent "
+        "(False) in results written before Stage E."))
+
+
+class MergedCandidate(BaseModel):
+    """A candidate folded into a published finding because it states the same problem; its evidence was carried over."""
+
+    candidate_id: str
+    title: str
+    scope: Scope
+    criterion: str
+    type: FindingType
+    found_by: str | None = None
+    requirement_ids: list[str] = Field(default_factory=list)
+    reason: str
 
 
 class Evidence(BaseModel):
@@ -281,6 +298,9 @@ class Finding(BaseModel):
     severity_basis: str | None = Field(default=None, description="Why the code assigned this severity (Russian).")
     rule_id: str | None = None
     found_by: str | None = None
+    merged: list[MergedCandidate] = Field(default_factory=list, description=(
+        "Candidates that state the same problem and were folded into this finding; their verified quotations and "
+        "requirement ids were added to it."))
 
     @property
     def verified_spans(self) -> list[SourceSpan]:

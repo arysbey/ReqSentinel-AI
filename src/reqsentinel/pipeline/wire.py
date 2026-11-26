@@ -231,6 +231,7 @@ class WireImpact(BaseModel):
     blocks_testing: bool = False
     customer_or_money_impact: bool = False
     local_wording_only: bool = False
+    core_business_flow: bool = False
 
 
 class WireVerdict(BaseModel):

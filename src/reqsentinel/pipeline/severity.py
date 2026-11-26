@@ -5,15 +5,19 @@ Impact facts (answered literally by the semantic critic, or fixed per determinis
 - blocks_implementation — the behaviour cannot be implemented correctly without an owner decision;
 - blocks_testing — an acceptance test cannot be written or its verdict depends on which text is followed;
 - customer_or_money_impact — wrong amounts, wrong or missing customer communication, security/compliance exposure;
-- local_wording_only — the meaning is recoverable from context.
+- local_wording_only — the meaning is recoverable from context;
+- core_business_flow — the consequence hits the main scenario the specification exists for in ordinary use (not only
+  an error branch, a rare boundary case, an integrator's handling of a response or the wording of a message).
 
 Rule (also printed in the report):
 - recommendation → info;
 - critical — a SUPPORTED defect with all citations verified, at least one of {conflicting obligations, blocks
-  implementation, blocks testing} AND customer/money impact; self-reported model confidence below 0.5 caps it at major;
+  implementation, blocks testing} AND customer/money impact AND the consequence hits the core business flow;
+  self-reported model confidence below 0.5 caps it at major;
 - major — any of {conflicting obligations, blocks implementation, blocks testing, customer/money impact};
 - minor — otherwise, or when only the wording is affected;
 - an item that was not semantically checked is never critical.
+The number of places a finding cites plays no part: a gap or an ambiguity proven by one quotation can be critical.
 """
 from __future__ import annotations
 
@@ -26,6 +30,7 @@ _FLAG_RU = {
     "blocks_testing": "критерий приёмки нельзя проверить однозначно",
     "customer_or_money_impact": "возможны неверные суммы, уведомления клиенту или риски безопасности",
     "local_wording_only": "смысл восстанавливается из контекста",
+    "core_business_flow": "последствие затрагивает основной бизнес-сценарий",
 }
 
 
@@ -42,9 +47,10 @@ def assign_severity(finding: Finding) -> None:
     verdict = finding.semantic.verdict if finding.semantic else SemanticVerdict.NOT_CHECKED
     proven = verdict is SemanticVerdict.SUPPORTED and finding.verification is Verification.VERIFIED
     confident = finding.confidence is None or finding.confidence >= LOW_CONFIDENCE
+    core = impact.core_business_flow
     if impact.local_wording_only and not harm and not impact.conflicting_obligations:
         severity = Severity.MINOR
-    elif strong and harm and proven and confident:
+    elif strong and harm and core and proven and confident:
         severity = Severity.CRITICAL
     elif strong or harm:
         severity = Severity.MAJOR
@@ -53,6 +59,8 @@ def assign_severity(finding: Finding) -> None:
     reasons = "; ".join(_FLAG_RU[name] for name in flags) or "влияние ограничено формулировкой"
     caps = []
     if strong and harm and severity is not Severity.CRITICAL:
+        if not core:
+            caps.append("последствие ограничено частным сценарием, а не основным бизнес-процессом")
         if verdict is not SemanticVerdict.SUPPORTED:
             caps.append("не подтверждено семантической проверкой")
         if finding.verification is not Verification.VERIFIED:

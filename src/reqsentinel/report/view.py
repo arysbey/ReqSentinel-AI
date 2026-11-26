@@ -10,6 +10,7 @@ import re
 from dataclasses import dataclass, field
 
 from ..models import AnalysisRun, Assurance, BlockRole, Category, Finding, PassStatus, Readiness, RunMode, Status
+from ..pipeline.decide import decision_queue
 from ..rubric import ALL, INDIVIDUAL, SET, title
 from ..textnorm import shorten
 from .markdown import (
@@ -21,6 +22,7 @@ from .markdown import (
     KIND_RU,
     METHOD_RU,
     NO_CRITIC_STEP,
+    PARTIAL_STATUS_RU,
     ROLE_RU,
     SEMANTIC_RU,
     SEVERITY_RU,
@@ -34,6 +36,7 @@ from .markdown import (
     defect_count_line,
     generation_text,
     limitations,
+    merged_text,
 )
 
 _MARKUP = re.compile(r"\*\*|`")
@@ -165,6 +168,8 @@ def finding_card(run: AnalysisRun, finding: Finding) -> Card:
         ("Уровень", "набор требований" if finding.scope.value == "set" else "отдельное требование"),
         ("Источник", _source(finding)),
         ("Требования", requirements),
+        *([("Та же проблема найдена также как", merged_text(finding) + " — объединено, цитаты перенесены")]
+          if merged_text(finding) else []),
         ("В чём суть", finding.explanation),
     ]
     if finding.inspected_scope:
@@ -198,7 +203,8 @@ def _passes_table(run: AnalysisRun) -> Table | Para:
         reach = (f"{record.units_checked} из {record.units_total} {record.unit_name}" if record.units_total is not None
                  and record.unit_name else "—")
         note = " ".join(filter(None, [record.reason, *record.notes])) or "—"
-        rows.append([record.title, record.method, PASS_STATUS_PLAIN[record.status], reach, str(record.candidates), note])
+        status = PARTIAL_STATUS_RU if record.status is PassStatus.DONE and record.unconfirmed else PASS_STATUS_PLAIN[record.status]
+        rows.append([record.title, record.method, status, reach, str(record.candidates), note])
     return Table(["Проход", "Метод", "Статус", "Охват", "Кандидатов", "Примечание"], rows, [3, 1.1, 1.2, 1.8, 1, 3.4], small=True)
 
 
@@ -208,7 +214,6 @@ def build_view(run: AnalysisRun, note: str | None = None) -> ReportView:
     p = run.passport
     by_id = {finding.id: finding for finding in run.findings}
     found = [finding for finding in run.findings if finding.category is Category.DEFECT]
-    questions = [finding for finding in run.findings if finding.category is Category.QUESTION]
     advice = [finding for finding in run.findings if finding.category is Category.RECOMMENDATION]
     severity = summary.findings_by_severity
     sections: list[Section] = []
@@ -380,14 +385,16 @@ def build_view(run: AnalysisRun, note: str | None = None) -> ReportView:
     blocks += [finding_card(run, finding) for finding in found] or [Para("Подтверждённых нарушений нет.")]
     sections.append(Section("app-a", "Приложение А. Дефекты с подтверждёнными цитатами", blocks))
 
-    queue = [*questions, *[finding for finding in found if finding.owner_question]]
+    queue = decision_queue(run.findings)
     blocks = [Para("Вопросы, на которые должен ответить владелец документа или аналитик, по убыванию важности. Варианты — "
-                   "предложения агента, а не принятые решения.", "muted")]
-    for number, finding in enumerate(queue, start=1):
+                   "предложения агента, а не принятые решения. Вопрос, повторяющий уже заданный о том же месте, указан при "
+                   "нём, а не отдельно.", "muted")]
+    for number, (finding, related) in enumerate(queue, start=1):
         question = finding.owner_question
         text = question.question if question else f"Подтвердите или опровергните: {finding.title}"
+        also = f"; тот же вопрос возникает в {', '.join(item.id for item in related)}" if related else ""
         blocks.append(Sub(f"{number}. {text} (к {finding.id}, {CATEGORY_RU[finding.category]}, важность — "
-                          f"{SEVERITY_RU[finding.severity.value]})"))
+                          f"{SEVERITY_RU[finding.severity.value]}{also})"))
         items = []
         if finding.category is Category.QUESTION:
             items.append(f"Суть: {finding.explanation}")

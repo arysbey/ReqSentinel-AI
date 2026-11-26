@@ -137,7 +137,10 @@ def test_obligation_marked_as_metadata_is_listed_for_a_human(tmp_path):
     hidden = _block(document, "подтвердить заявку")
     run = analyse(path, _settings(), MockProvider(_complete(document, extract_roles={hidden: "metadata"})))
     extract = next(record for record in run.passes if record.id == "extract")
-    assert any("отнесла к шаблону или служебным данным: 1" in note and hidden in note for note in extract.notes)
+    # Stage E: the block is named by its place in the document (the internal block id means nothing to a reader)
+    where = document.block(hidden).location()
+    assert any("отнесла к шаблону или служебным данным: 1" in note and where in note and hidden not in note
+               for note in extract.notes)
 
 
 def test_template_rows_without_obligations_are_not_listed(tmp_path):
