@@ -329,3 +329,46 @@ def test_a_pass_with_unconfirmed_units_is_reported_as_partial(tmp_path):
     assert logic.status is PassStatus.DONE and logic.unconfirmed
     row = next(line for line in render_markdown(run).splitlines() if line.startswith(f"| {logic.title}"))
     assert "выполнен частично" in row
+
+
+# --------------------------------------------------------------------------- 7. accepted without an impact assessment
+
+
+def test_question_without_impact_is_asked_again_and_published_with_its_grade(tmp_path):
+    """Before (dev pilot of stage 5Г): REQUIRES_CLARIFICATION verdicts came without `impact`; the questions were published
+    «not checked», were never asked again, and their duplicates were published separately."""
+    def critic(prompt, ids, reconcile):
+        if reconcile:
+            return {"Код не описан": {"verdict": "REQUIRES_CLARIFICATION", "impact": {"blocks_testing": True}},
+                    "Тип кода не задан": {"verdict": "DUPLICATE", "duplicate_of": ids["Код не описан"]}}
+        return {"Код не описан": {"verdict": "REQUIRES_CLARIFICATION", "impact": None},
+                "Тип кода не задан": {"verdict": "DUPLICATE", "duplicate_of": ids["Код не описан"]}}
+
+    seen: dict = {}
+    run, _ = _run(tmp_path, _pair, critic, seen=seen)
+    assert "required for SUPPORTED and REQUIRES_CLARIFICATION" in seen["critic_01"]  # the method asks for it
+    assert "why_listed: missing_impact" in seen["critic_reconcile"]
+    question = _published(run, "Код не описан")
+    assert question.semantic.verdict is SemanticVerdict.REQUIRES_CLARIFICATION and question.impact_flags.blocks_testing
+    assert question.category is Category.QUESTION
+    assert [item.title for item in question.merged] == ["Тип кода не задан"]
+    assert _published(run, "Тип кода не задан") is None
+
+
+def test_duplicate_of_an_ungraded_item_is_merged_not_published_twice(tmp_path):
+    """Still no impact after reconciliation: the item stays unverified (no severity is invented), keeps the critic's
+    words, and the candidate called its duplicate folds into it with its quotation instead of a second «not checked»."""
+    def critic(prompt, ids, reconcile):
+        return {"Код не описан": {"verdict": "REQUIRES_CLARIFICATION", "impact": None,
+                                  "reasoning": "Формат одноразового кода в документе не задан."},
+                "Тип кода не задан": {"verdict": "DUPLICATE", "duplicate_of": ids["Код не описан"]}}
+
+    run, _ = _run(tmp_path, _pair, critic)
+    kept = _published(run, "Код не описан")
+    assert kept.semantic.verdict is SemanticVerdict.NOT_CHECKED and "критик не оценил влияние" in kept.semantic.reasoning
+    assert "Формат одноразового кода в документе не задан" in kept.semantic.reasoning
+    assert kept.impact_flags is None and kept.severity is not Severity.CRITICAL
+    assert [item.title for item in kept.merged] == ["Тип кода не задан"]
+    dropped = _rejected(run, "Тип кода не задан")
+    assert _published(run, "Тип кода не задан") is None and dropped is not None and dropped.duplicate
+    assert {span.quote for span in dropped.verified_spans} <= {span.quote for span in kept.verified_spans}

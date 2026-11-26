@@ -238,6 +238,20 @@ def _not_checked(finding: Finding, note: str) -> None:
     finding.semantic = SemanticCheck(verdict=SemanticVerdict.NOT_CHECKED, method="not_run", reasoning=note)
 
 
+_ACCEPTED_RU = {CriticVerdict.SUPPORTED: "подтвердил замечание", CriticVerdict.REQUIRES_CLARIFICATION: "счёл нужным уточнение"}
+
+
+def _ungraded(finding: Finding, verdict: CriticVerdict, reasoning: str) -> None:
+    """Accepted by the critic without the impact assessment: no severity can be computed, so it stays unverified, keeping
+    the critic's own words for the reader and for the reconciliation step."""
+    _not_checked(finding, f"{NO_IMPACT_NOTE} Критик {_ACCEPTED_RU[verdict]}: {reasoning}")
+
+
+def _is_ungraded(finding: Finding) -> bool:
+    return (finding.semantic is not None and finding.semantic.verdict is SemanticVerdict.NOT_CHECKED
+            and (finding.semantic.reasoning or "").startswith(NO_IMPACT_NOTE))
+
+
 def critique(client: StructuredClient, document: Document, requirements: list[Requirement], candidates: list[Finding],
              established: list[Finding], relations: list[Relation], stop_before: bool = False) -> CriticOutcome:
     outcome = CriticOutcome()
@@ -310,8 +324,9 @@ def _published_target(finding: Finding) -> bool:
 
 def _duplicate_target(finding: Finding, targets: dict[str, Finding], established: list[Finding]) -> Finding | None:
     """The published item a claimed duplicate folds into: follows a chain of duplicate claims (no cycles); the end of the
-    chain must be published (an established rule finding or SUPPORTED / REQUIRES_CLARIFICATION) and share a verified block
-    with the candidate. None when the claim cannot be confirmed by code."""
+    chain must be published (an established rule finding, SUPPORTED / REQUIRES_CLARIFICATION, or accepted by the critic
+    without an impact assessment — published unverified) and share a verified block with the candidate. None when the
+    claim cannot be confirmed by code."""
     seen = {finding.candidate_id}
     target = targets.get((finding.semantic.duplicate_of or "").strip())
     while (target is not None and target.candidate_id not in seen and target.semantic is not None
@@ -322,7 +337,7 @@ def _duplicate_target(finding: Finding, targets: dict[str, Finding], established
         return None
     if not (_blocks(target) & _blocks(finding)):
         return None
-    if not (any(target is item for item in established) or _published_target(target)):
+    if not (any(target is item for item in established) or _published_target(target) or _is_ungraded(target)):
         return None
     return target
 
@@ -406,6 +421,12 @@ def _reconcile(client: StructuredClient, document: Document, requirements: list[
     for finding in unconfirmed:
         target = by_id.get((finding.semantic.duplicate_of or "").strip())
         units.append(("unconfirmed_duplicate", [finding, *([target] if target is not None and target is not finding else [])]))
+    for finding in pending:  # accepted without impact: asked again together with the candidates called its duplicates
+        if _is_ungraded(finding):
+            claims = [other for other in pending if other is not finding and other.semantic is not None
+                      and other.semantic.verdict is SemanticVerdict.DUPLICATE
+                      and (other.semantic.duplicate_of or "").strip() == finding.candidate_id]
+            units.append(("missing_impact", [finding, *claims]))
     if not units:
         return
     chosen: list[tuple[str, list[Finding]]] = []
@@ -465,14 +486,16 @@ def _reconcile(client: StructuredClient, document: Document, requirements: list[
     outcome.notes.append(
         f"Сверка расхождений критика: кандидатов {len(members)} (противоположные вердикты похожих кандидатов: "
         f"{sum(len(group) for reason, group in chosen if reason == 'conflict')}; неподтверждённые дубликаты: "
-        f"{sum(reason == 'unconfirmed_duplicate' for reason, _ in chosen)}); без нового вердикта: {len(missing)}.")
+        f"{sum(reason == 'unconfirmed_duplicate' for reason, _ in chosen)}; принятые без оценки влияния: "
+        f"{sum(reason == 'missing_impact' for reason, _ in chosen)}); без нового вердикта: {len(missing)}.")
 
 
 def _settle_without_reconciliation(reason: str, members: list[Finding], why: str) -> None:
     if reason == "conflict":
         for member in members:
             _leave_open(member, members, why)
-    # an unconfirmed duplicate keeps its DUPLICATE claim here and is published as NOT_CHECKED by the final resolution
+    # an unconfirmed duplicate keeps its DUPLICATE claim here and is published as NOT_CHECKED by the final resolution;
+    # an item accepted without impact stays published unverified, and its duplicates still fold into it
 
 
 def _flags(prior: Impact | None, given: Impact | None, union: bool) -> Impact | None:
@@ -502,7 +525,7 @@ def _apply(document: Document, batch: list[Finding], wire: WireCritique) -> None
             finding.category = Category(verdict.category.value)
             finding.impact_flags = merged
             if merged is None:
-                _not_checked(finding, NO_IMPACT_NOTE)
+                _ungraded(finding, verdict.verdict, reasoning)
         elif verdict.verdict is CriticVerdict.CONTRADICTED_BY_SOURCE and foreign_counter:
             finding.semantic = SemanticCheck(verdict=SemanticVerdict.CONTRADICTED_BY_SOURCE, method="llm_critic",
                                              reasoning=reasoning, counter_evidence=foreign_counter)
@@ -520,7 +543,7 @@ def _apply(document: Document, batch: list[Finding], wire: WireCritique) -> None
                     acceptance_scenario=(verdict.owner_question.acceptance_scenario or "").strip() or None,
                     why_it_matters=finding.impact)
             if merged is None:
-                _not_checked(finding, NO_IMPACT_NOTE)
+                _ungraded(finding, CriticVerdict.REQUIRES_CLARIFICATION, finding.semantic.reasoning or reasoning)
         elif verdict.verdict is CriticVerdict.INSUFFICIENT_EVIDENCE:
             finding.semantic = SemanticCheck(verdict=SemanticVerdict.INSUFFICIENT_EVIDENCE, method="llm_critic",
                                              reasoning=reasoning, counter_evidence=verified_counter)

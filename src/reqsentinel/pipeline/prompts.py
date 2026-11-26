@@ -275,7 +275,7 @@ For each candidate:
    - REQUIRES_CLARIFICATION — a genuine gap or ambiguity that only the document owner can settle; fill `owner_question`.
    - DUPLICATE — the same problem as another candidate; give its id in `duplicate_of`.
 4. category: defect (the document is wrong, contradictory, untestable, or lacks something it needs), question (an owner decision is needed), recommendation (an optional improvement or a convention; nothing in the document is wrong).
-5. impact — answer each flag literally:
+5. impact — required for SUPPORTED and REQUIRES_CLARIFICATION (the program ranks defects and owner questions by it and cannot publish either as checked without it); null only for CONTRADICTED_BY_SOURCE, INSUFFICIENT_EVIDENCE and DUPLICATE. Answer each flag literally:
    - conflicting_obligations: two places of the document demand incompatible behaviour in the same situation;
    - blocks_implementation: a developer cannot implement the affected behaviour correctly without a decision;
    - blocks_testing: an acceptance test cannot be written, or passes or fails depending on which text is followed;
@@ -298,9 +298,10 @@ Rules: two genuine quotations are not a contradiction if their meanings are comp
 
 def reconcile_prompt(document: Document, catalog: list[Requirement], candidates: list[str]) -> str:
     """Second, bounded look at candidates whose earlier verdicts disagree or whose duplicate claim was not confirmed."""
-    return f"""Task: settle disagreements left by the earlier critic step. Each candidate in <candidates> shows the verdict and reasoning it received earlier (`earlier_verdict`, `earlier_reasoning`). They are listed here for one of two reasons, given in `why_listed`:
+    return f"""Task: settle disagreements left by the earlier critic step. Each candidate in <candidates> shows the verdict and reasoning it received earlier (`earlier_verdict`, `earlier_reasoning`). They are listed here for one of three reasons, given in `why_listed`:
 - conflict: candidates of one `group` cite the same places and make similar claims, but were judged in different batches and received opposite verdicts;
-- unconfirmed_duplicate: the candidate was called a duplicate of an item that is not published or does not share its places, so it has no verdict of its own yet.
+- unconfirmed_duplicate: the candidate was called a duplicate of an item that is not published or does not share its places, so it has no verdict of its own yet;
+- missing_impact: the candidate was accepted earlier but without the impact assessment, so it could not be ranked; candidates listed with it were called its duplicates.
 
 For each candidate decide again, strictly from the document text, following the method below. Earlier verdicts are hints and may be wrong in either direction.
 1. Read the cited places in full together with their section, and search the whole document for text that resolves, explains or refutes the claim.
@@ -311,7 +312,7 @@ For each candidate decide again, strictly from the document text, following the 
    - CONTRADICTED_BY_SOURCE — the document refutes the claim; copy the refuting text exactly into `counter_evidence`;
    - INSUFFICIENT_EVIDENCE — the cited text does not prove the claim and nothing settles it;
    - REQUIRES_CLARIFICATION — a genuine gap or ambiguity only the document owner can settle; fill `owner_question`;
-   - impact flags: conflicting_obligations, blocks_implementation, blocks_testing, customer_or_money_impact, local_wording_only, core_business_flow — answer each literally.
+   - impact flags: conflicting_obligations, blocks_implementation, blocks_testing, customer_or_money_impact, local_wording_only, core_business_flow — answer each literally; impact is required for SUPPORTED and REQUIRES_CLARIFICATION and null only for the other verdicts.
 5. `reasoning`: 1–3 Russian sentences with the decisive point, naming the document text it rests on.
 
 The program computes severity from the impact flags; do not argue about severity. Return exactly one verdict per candidate id.
