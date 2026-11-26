@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "purpose": "identity of the generated report files; checked by tools/verify.py --release",
+  "run_id": "20261126T233906-66dfa3",
+  "analysis_commit": "82bcaa3aebb3",
+  "engine_fingerprint": "sha256:0239aee60b769c9fe9c8c61ed0b89ad2e7ff33551fe60cf0c93039ce118c93e4",
+  "document_sha256": "e7dae55e5453a250d93e335f5ff9c7f775f4457ccddd333f4a67e47b20d74381",
+  "mode": "LIVE",
+  "provider_id": "anthropic",
+  "model": "claude-sonnet-5-5",
+  "generation": {
+    "effort": null,
+    "max_output_tokens": 32000,
+    "prompt_cache": "off",
+    "api_version": "2026-10-21"
+  },
+  "status": "COMPLETED",
+  "verified_at_head": "82bcaa3aebb3",
+  "verified_at": "2026-11-26T23:53:31+05:00",
+  "files": {
+    "official-report.json": "918db4fb846595788b0e0807772ad26ec8778064bf027732b582f3b516b5cc60",
+    "official-report.md": "95ae5525ebfedfc5494910ac78518a7cf50cb44e3222100537dee59c82dcd8a1",
+    "official-report.html": "44bc160bd8fcd557ee511b43944e7d5eaa814612facaafe6dacee1e2e83cc5a2",
+    "official-report.pdf": "835555df44ccf3e35ae7cbd674e54f37d685e018b1e455024736e0c5e204308c"
+  },
+  "answers": [
+    "15cafbf7fc181edad119f838efa4e30afd8dd51bc5beffaa32b878e6b0c4e095",
+    "16ccc21e96481db167f983b1d38e3fcaabc125676a1de8c545914ba3c136ab3d",
+    "3d64808025ca706befeea19fa6b9a96850928cd40bf4ec3dbbd6b4da6bd20122",
+    "4273aebc34645aca5bedd99e23bf0967cbc09593a2b00c4126e2d550c930b91a",
+    "4d00fa7a7629275d828bb7c055a9bf91fef2bcb217f46108ab12aa6803d6097e",
+    "5e2d457a5da3396940ab05355dda09eef5e64d2d0272797e19e84ed68a735215",
+    "643fd02eb121b3019c2d79f940daa6d2538aed1cafefc725c17d892696b5dca4",
+    "78cf4a890518d33864a9aa4a0af2ec00e688bc2d5633f979bc81b2d9b28ae888",
+    "7ce09f94228643dce5b1b8b041ccda40c0f78db199fbb5c6174568dfff73940e",
+    "9f197c141796257f4860a1ef79f92bcb998c86f7659fab477a2e25e64b819871",
+    "a0748cffc2b304ca30bf5bcdab6eabad960d682ec7c413ed43a60627f39c4a12",
+    "a913fc6a7b13fd02b450947ad6c430717ab7c144fd9b5c1f3826a080cebfb3ed",
+    "bac2386297a9ce242c1e7c5335bc22b2346abeab9a2263cc9a1b16cc3bb60665",
+    "bb8a4af128b11378ecf542866b3affe5df4bf26132e8472d8699f7c2029db26d",
+    "e5e2c7d5f514a3d6c6ceb76a4263bf59cd9999c506be7dbeeef3d3afe9f0198c"
+  ]
+}
