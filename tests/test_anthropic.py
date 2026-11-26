@@ -530,7 +530,8 @@ def _pipeline_answers(n, request):
     body = json.loads(request.content)
     properties = body["output_config"]["format"]["schema"]["properties"]
     stage = next(stage for key, stage in (("requirements", "extract"), ("reviews", "review_01"), ("assessments", "set_review"),
-                                          ("checks", "set_acceptance"), ("pairs", "set_logic"), ("verdicts", "critic_01"))
+                                          ("checks", "set_acceptance"), ("pairs", "set_logic"), ("verdicts", "critic_01"),
+                                          ("groups", "consolidate"))
                  if key in properties)
     answer = cashback_answers(stage, body["system"][0]["text"], body["messages"][0]["content"])
     return stream(json.dumps(answer, ensure_ascii=False), input_tokens=3000, output_tokens=800)

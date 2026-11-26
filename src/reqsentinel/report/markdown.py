@@ -36,7 +36,26 @@ SEMANTIC_RU = {
     SemanticVerdict.DUPLICATE: "дубликат", SemanticVerdict.NOT_CHECKED: "не проверялось",
 }
 METHOD_RU = {"llm_critic": "независимый критик (LLM)", "rule": "программная проверка", "arithmetic": "арифметическая проверка",
-             "not_run": "не выполнялась"}
+             "not_run": "не выполнялась", "llm_consolidate": "проверка повторов (LLM) и сверка мест программой"}
+SCOPE_APPLICABLE_RU = {"yes": "нужна", "no": "не нужна", "unclear": "неясно"}
+SCOPE_STATUS_RU = {"covered": "раскрыта", "gap": "**пробел**", "not_needed": "не требуется", "not_answered": "**без оценки**"}
+
+
+def scope_rows(run: AnalysisRun) -> list[list[str]]:
+    """One row per checklist or process place given to the completeness pass: is the topic needed, is it covered."""
+    return [[check.location, shorten(check.item, 140), SCOPE_APPLICABLE_RU.get(check.applicable, check.applicable),
+             SCOPE_STATUS_RU.get(check.status, check.status), shorten(check.note, 220) or "—",
+             ", ".join(check.finding_ids) or "—"] for check in run.scope_checks]
+
+
+SCOPE_HEADER = ["Место", "Пункт или процесс", "Тема для объёма", "Оценка", "Обоснование прохода", "Замечания"]
+def queue_text(finding: Finding) -> str:
+    """Heading of a queue entry that has no owner question of its own."""
+    if finding.category is Category.DEFECT:
+        return f"Исправить: {finding.title}"
+    return f"Подтвердите или опровергните: {finding.title}"
+
+
 # A pass that ran but left required units unconfirmed (pairs, dimensions, aspects, criteria) is not "done".
 PARTIAL_STATUS_RU = "выполнен частично"
 PASS_STATUS_RU = {PassStatus.DONE: "выполнен", PassStatus.NOT_APPLICABLE: "неприменим", PassStatus.FAILED: "**не выполнен**",
@@ -70,9 +89,23 @@ ASSURANCE_SHORT_RU = {Assurance.ESTABLISHED_BY_RULE: "доказано кодо�
 VERIFICATION_RU = {"verified": "все цитаты найдены в исходном тексте",
                    "partially_verified": "найдена часть цитат; опубликованы только найденные",
                    "rejected": "цитаты не подтверждены"}
-CRITIC_STEP = "кандидаты прошли семантическую проверку независимым критиком и программной арифметикой"
+CRITIC_STEP = ("кандидаты прошли семантическую проверку независимым критиком и программной арифметикой; опровергнуть "
+               "кандидата критик может только текстом документа, иначе кандидат становится вопросом владельцу")
 NO_CRITIC_STEP = ("семантической проверки в версии агента, сделавшей этот прогон, не было: все опубликованные замечания — "
                   "кандидаты с найденными цитатами, а не подтверждённые дефекты")
+def repeat_step(run: AnalysisRun) -> str:
+    """The repeat-check step of the method as it actually went in this run ("" for a run made before it existed)."""
+    record = next((record for record in run.passes if record.id == "consolidate"), None)
+    if record is None:
+        return ""
+    if record.status is PassStatus.DONE:
+        return ("принятые замечания отдельным запросом сверены на повторы: одна проблема, найденная в разных местах, "
+                "показана один раз со всеми цитатами, а замечания о разных требованиях программа не объединяет")
+    if record.status is PassStatus.NOT_APPLICABLE:
+        return "сверка принятых замечаний на повторы не потребовалась: принятых замечаний меньше двух"
+    return "сверка принятых замечаний на повторы не выполнена (см. Приложение Д): повторы могли остаться"
+
+
 def limitations(run: AnalysisRun) -> str:
     """Limitations paragraph; it names the semantic check only if this run actually had one."""
     critic = ("Семантическая проверка выполняется той же моделью в другой роли, поэтому её ошибки могут совпадать с "
@@ -498,17 +531,20 @@ def render_markdown(run: AnalysisRun, note: str | None = None) -> str:
 
     queue = decision_queue(run.findings)
     out += ["## Приложение Б. Очередь решений для владельца требований", "",
-            "Вопросы, на которые должен ответить владелец документа или аналитик, по убыванию важности. Варианты — предложения "
-            "агента, а не принятые решения. Вопрос, повторяющий уже заданный о том же месте, указан при нём, а не отдельно.", ""]
+            "Всё, что должен сделать владелец документа или аналитик: решить вопрос или исправить дефект, — по убыванию "
+            "важности (серьёзность, затем охват последствий). Варианты — предложения агента, а не принятые решения. Вопрос, "
+            "повторяющий уже заданный о том же месте, указан при нём, а не отдельно.", ""]
     if queue:
         for number, (finding, related) in enumerate(queue, start=1):
             question = finding.owner_question
-            text = question.question if question else f"Подтвердите или опровергните: {finding.title}"
+            text = question.question if question else queue_text(finding)
             also = f"; тот же вопрос возникает в {', '.join(item.id for item in related)}" if related else ""
             out += [f"**{number}. {_text(text)}** (к {finding.id}, {CATEGORY_RU[finding.category]}, "
                     f"важность — {SEVERITY_RU[finding.severity.value]}{also})", ""]
-            if finding.category is Category.QUESTION:
+            if finding.category is Category.QUESTION or not question:
                 out.append(f"- Суть: {_text(finding.explanation)}")
+            if not question and finding.suggestion:
+                out.append(f"- Предложение агента: {_text(finding.suggestion)}")
             if question and question.why_it_matters:
                 out.append(f"- Почему важно: {_text(question.why_it_matters)}")
             out += [f"- Место в документе: {_quote(span, 160)}" for span in finding.verified_spans]
@@ -544,6 +580,12 @@ def render_markdown(run: AnalysisRun, note: str | None = None) -> str:
         out.append("")
 
     out += ["## Приложение Д. Покрытие анализа и ограничения", "", *_passes_table(run), ""]
+    if run.scope_checks:
+        out += ["Пункты собственного чек-листа или шаблона документа без ответа и описания процессов, которые программа "
+                "передала проходу полноты, с его явной оценкой: нужна ли тема для объёма этого документа и раскрыта ли она.", "",
+                "| " + " | ".join(SCOPE_HEADER) + " |", "| " + " | ".join(":---" for _ in SCOPE_HEADER) + " |"]
+        out += ["| " + " | ".join(_cell(value) for value in row) + " |" for row in scope_rows(run)]
+        out.append("")
     unproven = sum(assessment.status is Status.UNCERTAIN and not assessment.finding_ids
                    for review in run.reviews for assessment in review.assessments)
     not_checked = [finding.id for finding in run.findings if finding.assurance is Assurance.UNVERIFIED]
@@ -565,8 +607,11 @@ def render_markdown(run: AnalysisRun, note: str | None = None) -> str:
             "единицы, проценты, диапазоны, сроки и периоды, ограничения частоты, статусы и переходы, методы и поля интерфейса, "
             "идентификаторы и ссылки. 2) Модель выделила требования; программа проверила каждое место и идентификатор. "
             "3) Модель оценила каждое требование по 9 критериям. 4) Набор проверен целевыми проходами: критерии приёмки против "
-            "правил, согласованность правил и величин, контракт интерфейса, полнота и прослеживаемость; программа заранее подобрала "
-            "пары требований по общим терминам, фактам и ссылкам. 5) Детерминированные правила проверили арифметику примеров, "
+            "правил, согласованность правил и величин, контракт интерфейса, полнота и прослеживаемость"
+            + (" (каждый пункт собственного чек-листа документа без ответа и каждое описание процесса получили явную оценку: "
+               "нужна ли тема и раскрыта ли она)" if run.scope_checks else "")
+            + "; программа заранее подобрала пары требований по общим терминам, фактам и ссылкам, а пары без ответа модели "
+            "запрашивались повторно один раз. 5) Детерминированные правила проверили арифметику примеров, "
             "дубли и висячие ссылки, коды ответа и их подписи, семантику методов HTTP, типы полей, единицы денег, диапазоны, "
             "пустые разделы и переходы статусов. 6) Каждая цитата проверена по исходнику: в отчёт попадает текст, вырезанный из "
             "документа (предложение целиком); цитата короче 6 знаков принимается, только если это целая ячейка или блок. "
@@ -575,14 +620,17 @@ def render_markdown(run: AnalysisRun, note: str | None = None) -> str:
                "опровергается арифметикой примера, отклоняется программой. Похожие кандидаты (общие места и слова) критик "
                "рассматривал вместе; повтор одной проблемы сливается с опубликованным замечанием вместе с цитатами, а "
                "противоположные вердикты похожих кандидатов сверяются отдельным запросом — несогласованное остаётся вопросом. "
+               "Опровергнуть кандидата критик может только текстом документа; если документ прямого ответа не даёт, кандидат "
+               "публикуется как вопрос владельцу, а не отклоняется. "
                if any(record.id == "critic" for record in run.passes) else f"7) {NO_CRITIC_STEP[0].upper()}{NO_CRITIC_STEP[1:]}. ")
-            + "8) Критичность, статусы, количества и вывод вычислены программно.", "",
+            + (f"8) {repeat_step(run)[0].upper()}{repeat_step(run)[1:]}. 9) " if repeat_step(run) else "8) ")
+            + "Критичность, статусы, количества и вывод вычислены программно.", "",
             "**Критичность (вычисляется кодом).** Критичная — дефект подтверждён семантически, все цитаты найдены, части документа "
             "требуют несовместимого поведения или реализация/приёмка без решения невозможна, И возможны неверные суммы, уведомления "
             "клиенту или риски безопасности, И последствие затрагивает основной бизнес-сценарий документа при обычной работе (а не "
             "только ветку ошибки или редкий граничный случай); число процитированных мест на критичность не влияет. Существенная — "
-            "есть хотя бы одно из этих последствий. Незначительная — остальное или "
-            "только неточность формулировки. Рекомендация — в документе нет ошибки. Уверенность, указанная моделью, не считается "
+            "есть хотя бы одно из этих последствий. Незначительная — остальное, только неточность формулировки или "
+            "последствие для оформления, метаданных или значений конфигурации без вреда клиенту и деньгам. Рекомендация — в документе нет ошибки. Уверенность, указанная моделью, не считается "
             "вероятностью; низкая уверенность только запрещает критичность.", "",
             "**Вывод о готовности.** НЕ ГОТОВ — есть подтверждённый критичный дефект; ГОТОВ С УСЛОВИЯМИ — есть существенные дефекты, "
             "открытые вопросы владельцу, непроверенные замечания или сомнения модели без подтверждения; ГОТОВ — только "

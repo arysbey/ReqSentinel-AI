@@ -68,13 +68,24 @@ def _same_decision(first: Finding, second: Finding) -> bool:
     return (overlap >= SAME_QUESTION and bool(shared)) or overlap >= 0.8
 
 
+def consequence_weight(finding: Finding) -> int:
+    """Order within one severity: how much of the business the consequence reaches (from the impact facts)."""
+    impact = finding.impact_flags
+    if impact is None:
+        return 0
+    weight = (4 * impact.core_business_flow + 3 * impact.customer_or_money_impact + 2 * impact.conflicting_obligations
+              + impact.blocks_implementation + impact.blocks_testing)
+    return weight - 3 * impact.boundary_only - 4 * impact.non_behavioural - 2 * impact.local_wording_only
+
+
 def decision_queue(findings: list[Finding]) -> list[tuple[Finding, list[Finding]]]:
-    """Owner decisions by importance (severity first, then defect before question, then report order), one entry per
-    decision: a question that repeats an earlier one about the same place is listed under it, not as a new item."""
-    items = [finding for finding in findings
-             if finding.category is Category.QUESTION or (finding.category is Category.DEFECT and finding.owner_question)]
+    """Everything the document owner has to act on — every published defect (to fix) and question (to decide) — by
+    importance: severity, then the reach of the consequence, then defect before question, then report order. A question
+    that repeats an earlier one about the same place is listed under it, not as a new item."""
+    items = [finding for finding in findings if finding.category in (Category.QUESTION, Category.DEFECT)]
     position = {id(finding): index for index, finding in enumerate(findings)}
-    items.sort(key=lambda finding: (SEVERITY_ORDER[finding.severity], CATEGORY_ORDER[finding.category], position[id(finding)]))
+    items.sort(key=lambda finding: (SEVERITY_ORDER[finding.severity], -consequence_weight(finding),
+                                    CATEGORY_ORDER[finding.category], position[id(finding)]))
     queue: list[tuple[Finding, list[Finding]]] = []
     for finding in items:
         entry = next((entry for entry in queue if _same_decision(entry[0], finding)), None)

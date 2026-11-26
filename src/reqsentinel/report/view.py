@@ -24,6 +24,7 @@ from .markdown import (
     NO_CRITIC_STEP,
     PARTIAL_STATUS_RU,
     ROLE_RU,
+    SCOPE_HEADER,
     SEMANTIC_RU,
     SEVERITY_RU,
     STATUS_MARK,
@@ -37,6 +38,9 @@ from .markdown import (
     generation_text,
     limitations,
     merged_text,
+    queue_text,
+    repeat_step,
+    scope_rows,
 )
 
 _MARKUP = re.compile(r"\*\*|`")
@@ -386,18 +390,20 @@ def build_view(run: AnalysisRun, note: str | None = None) -> ReportView:
     sections.append(Section("app-a", "Приложение А. Дефекты с подтверждёнными цитатами", blocks))
 
     queue = decision_queue(run.findings)
-    blocks = [Para("Вопросы, на которые должен ответить владелец документа или аналитик, по убыванию важности. Варианты — "
-                   "предложения агента, а не принятые решения. Вопрос, повторяющий уже заданный о том же месте, указан при "
-                   "нём, а не отдельно.", "muted")]
+    blocks = [Para("Всё, что должен сделать владелец документа или аналитик: решить вопрос или исправить дефект, — по "
+                   "убыванию важности (серьёзность, затем охват последствий). Варианты — предложения агента, а не принятые "
+                   "решения. Вопрос, повторяющий уже заданный о том же месте, указан при нём, а не отдельно.", "muted")]
     for number, (finding, related) in enumerate(queue, start=1):
         question = finding.owner_question
-        text = question.question if question else f"Подтвердите или опровергните: {finding.title}"
+        text = question.question if question else queue_text(finding)
         also = f"; тот же вопрос возникает в {', '.join(item.id for item in related)}" if related else ""
         blocks.append(Sub(f"{number}. {text} (к {finding.id}, {CATEGORY_RU[finding.category]}, важность — "
                           f"{SEVERITY_RU[finding.severity.value]}{also})"))
         items = []
-        if finding.category is Category.QUESTION:
+        if finding.category is Category.QUESTION or not question:
             items.append(f"Суть: {finding.explanation}")
+        if not question and finding.suggestion:
+            items.append(f"Предложение агента: {finding.suggestion}")
         if question and question.why_it_matters:
             items.append(f"Почему важно: {question.why_it_matters}")
         if question:
@@ -432,6 +438,9 @@ def build_view(run: AnalysisRun, note: str | None = None) -> ReportView:
     not_checked = [finding.id for finding in run.findings if finding.assurance is Assurance.UNVERIFIED]
     sections.append(Section("app-e", "Приложение Д. Покрытие анализа и ограничения", [
         _passes_table(run),
+        *([Para("Пункты собственного чек-листа или шаблона документа без ответа и описания процессов, которые программа "
+                "передала проходу полноты, с его явной оценкой: нужна ли тема для объёма этого документа и раскрыта ли она."),
+           Table(SCOPE_HEADER, scope_rows(run), [1.0, 2.0, 0.9, 0.9, 2.4, 0.9], small=True)] if run.scope_checks else []),
         Bullets([f"Статусов «требует уточнения» без подтверждённого замечания: {unproven}.",
                  f"Опубликованных замечаний без семантической проверки: {len(not_checked)}"
                  + (f" ({', '.join(not_checked)})." if not_checked else "."),
@@ -449,6 +458,7 @@ def build_view(run: AnalysisRun, note: str | None = None) -> ReportView:
                    "по 9 критериям; набор проверен целевыми проходами; детерминированные правила проверили арифметику, ссылки, "
                    "коды ответа, типы, единицы и статусы; каждая цитата проверена по исходнику; "
                    + (CRITIC_STEP if any(record.id == "critic" for record in run.passes) else NO_CRITIC_STEP)
+                   + (f"; {repeat_step(run)}" if repeat_step(run) else "")
                    + "; критичность, статусы, количества и вывод вычислены программно."),
               Para("Пояснения, описания последствий и предложения по исправлению — текст модели: по исходному документу "
                    "проверяются только цитаты (место и дословность). Их нужно читать как мнение модели, подтверждённое "

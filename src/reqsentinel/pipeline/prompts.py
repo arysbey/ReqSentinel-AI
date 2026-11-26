@@ -35,7 +35,7 @@ Language: write every free-text field (statement, title, explanation, impact, su
 
 
 # Every wrapper element the prompts (and the structured client's repair feedback) put around untrusted text.
-WRAPPER_TAGS = ("candidates?", "established", "acceptance_criteria", "pairs_to_examine", "facts_checked_by_code",
+WRAPPER_TAGS = ("candidates?", "established", "acceptance_criteria", "pairs_to_examine", "facts_checked_by_code", "scope_items", "items",
                 "observations_by_code", "document", "requirements?", "validation_feedback")
 _WRAPPER_TAG = re.compile(r"<(\s*/?)\s*(" + "|".join(WRAPPER_TAGS) + r")\b", re.IGNORECASE)
 
@@ -181,7 +181,7 @@ def logic_prompt(document: Document, catalog: list[Requirement], pairs: list[str
     return f"""Task: find logical conflicts BETWEEN requirements, and inconsistencies of numbers, units, time semantics, states and terminology across the document. Acceptance criteria are checked in another step; interface contracts in another.
 
 Method:
-1. Examine the pairs in <pairs_to_examine> first. For each pair build a concrete scenario in which both requirements apply at the same time (same customer or object, same period, same event) and check whether both can be satisfied together. relation = consistent, conflict, unclear (both can apply but the document does not say how they interact) or unrelated. Put the scenario in `reasoning`. Return one `pairs` entry for every listed pair, with its two ids: the program counts a pair as examined only when it has its own entry. For a consistent or unrelated pair one short sentence is enough; spend the detail on conflicts and unclear interactions.
+1. Examine the pairs in <pairs_to_examine> first. For each pair build a concrete scenario in which both requirements apply at the same time (same customer or object, same period, same event) and check whether both can be satisfied together. relation = consistent, conflict, unclear (both can apply but the document does not say how they interact) or unrelated. Put the scenario in `reasoning`. Return one `pairs` entry for every listed pair, with its two ids: the program counts a pair as examined only when it has its own entry; a pair left unanswered is sent to you once more. For a consistent or unrelated pair one short sentence is enough; spend the detail on conflicts and unclear interactions.
 2. Then look beyond the listed pairs: rules that act on the same event, counter, limit, status, message or period.
 3. numbers_units: the same quantity has the same unit, range, inclusivity and precision everywhere; amounts that are compared or added are in comparable units.
 4. time: which event's timestamp decides a period, the time zone, period boundaries, deadlines and what they are measured from.
@@ -210,6 +210,7 @@ Check each aspect and record it in `aspects` (status ok, problem or not_applicab
 - errors: rejected input, missing authorisation and missing resources are specified.
 - examples: every example agrees with the contract it illustrates.
 - integration_fit: requirements elsewhere that rely on this interface (reading, saving, changing or deleting data, repeated delivery) can be fulfilled with the operations that are documented. An operation the rest of the document needs but the interface does not offer is an omission.
+- preconditions: every condition the business rules put on the operation (who may perform it, the state, type or currency of the object, limits) is checked in the operation's described logic or explicitly assigned elsewhere, and each failed condition has a defined response. A rule condition that no step checks and no response covers is an omission.
 
 Judgement:
 - A deliberate design choice made for a stated or evident reason (for example a status code chosen for security reasons) is not a defect. If the document declares something and also contradicts it, report the inconsistency; if the intent is merely unclear, report a question (owner_question) rather than a defect.
@@ -222,7 +223,8 @@ Judgement:
 {render_document(document)}"""
 
 
-def set_review_prompt(document: Document, catalog: list[Requirement], hints: list[str] | None = None) -> str:
+def set_review_prompt(document: Document, catalog: list[Requirement], hints: list[str] | None = None,
+                      scope_items: list[str] | None = None) -> str:
     return f"""Task: review the specification AS A WHOLE SET. Individual wording defects are handled in another step; here look for problems that are visible only when several places are compared, and above all for what is missing from the set. Acceptance criteria versus rules, conflicts between rules and interface contracts are examined in dedicated steps; report such a problem here only if you are certain it would otherwise be missed.
 
 Method — work through these comparisons systematically:
@@ -235,7 +237,7 @@ Method — work through these comparisons systematically:
 7. Coverage: which stated goals, flows or rules have no requirement, and which requirements have no acceptance criterion; which realistic situations implied by the document have no defined behaviour.
 8. Terminology: one term for one concept across all parts.
 9. Process flows and diagrams, including those written as prose or arrows: every decision point has each of its outcomes defined (condition met and not met, a step that fails or times out, a rejected, repeated or late event). When a later step can fail after an earlier step has already changed data or informed someone, the document says what happens to that change (undo, compensation, or an inconsistency that is accepted). Report a missing branch only when the flow makes it reachable.
-10. Items of the document's own checklists or templates that <observations_by_code> lists as unanswered: for each, decide whether the scope of THIS document needs the topic the item names. If it does and the document neither covers the topic anywhere nor marks the item as not required, report an omission citing the item and the place that makes the topic necessary. If the scope does not need the topic, report nothing.
+10. Places listed in <scope_items> (unanswered items of the document's own checklists or templates, and process descriptions): return exactly one `scope_items` entry for every listed place, with its block id. `applicable`: yes when the scope of THIS document needs the topic the item names (for a process description: the flow is part of the scope), no when it does not, unclear when the document does not let you decide. `status`: covered when the document covers the topic (for a process: every branch and failure the flow makes reachable is defined) — name where in `note`; gap when it is needed and not covered — then also report an omission finding citing that place and the place that makes the topic necessary; not_needed when the scope does not need it. `note`: one Russian sentence with the decisive point.
 11. Protection of data and access, when the scope handles customer, account or payment data or exposes operations to callers: who may call each operation and how the caller is identified, whose data an operation may read or change, which data must not appear in messages, logs or responses. Report only what the scope makes necessary and the document does not cover anywhere.
 
 Criteria for the set:
@@ -252,7 +254,7 @@ Rules:
 5. `impact`, `suggestion` and `owner_question` as described: concrete consequence, a proposal, and the decision the owner must take with options and an acceptance scenario.
 6. Before reporting something as missing, search the whole document: information given in another section is not missing.
 
-{_hints("observations_by_code", hints or [])}{render_catalog(catalog)}
+{_hints("observations_by_code", hints or [])}{_hints("scope_items", scope_items or [])}{render_catalog(catalog)}
 
 {render_document(document)}"""
 
@@ -273,15 +275,18 @@ For each candidate:
    - CONTRADICTED_BY_SOURCE — the document contains text that refutes the claim (the "missing" information is given elsewhere, the "conflicting" statements are compatible, the arithmetic agrees, the behaviour is defined). Copy that text exactly into `counter_evidence`.
    - INSUFFICIENT_EVIDENCE — the cited text does not prove the claim and nothing settles it.
    - REQUIRES_CLARIFICATION — a genuine gap or ambiguity that only the document owner can settle; fill `owner_question`.
-   - DUPLICATE — the same problem as another candidate; give its id in `duplicate_of`.
+   - DUPLICATE — the same problem as another candidate, also when it is cited at a neighbouring or different place; give its id in `duplicate_of`. The program merges them and keeps the places and quotations of both. A candidate that also states another, distinct problem is not a duplicate.
+   A refuting verdict (CONTRADICTED_BY_SOURCE, INSUFFICIENT_EVIDENCE) must rest on document text that you name in `reasoning`. "Obviously", "naturally read as", "by common practice" or the intent you assume are not evidence. Set `residual_ambiguity` for every refuting verdict: true when the document does not state the behaviour explicitly — your verdict rests on inference from context, intent or convention — and two competent implementers or testers could still choose different behaviour; false when the document text settles it. When it is true, also give `impact` and an `owner_question`: the program publishes the candidate as a question for the owner, not as a confirmed defect. For other verdicts leave it null.
 4. category: defect (the document is wrong, contradictory, untestable, or lacks something it needs), question (an owner decision is needed), recommendation (an optional improvement or a convention; nothing in the document is wrong).
-5. impact — required for SUPPORTED and REQUIRES_CLARIFICATION (the program ranks defects and owner questions by it and cannot publish either as checked without it); null only for CONTRADICTED_BY_SOURCE, INSUFFICIENT_EVIDENCE and DUPLICATE. Answer each flag literally:
+5. impact — required for SUPPORTED and REQUIRES_CLARIFICATION and for a refuting verdict with `residual_ambiguity` true (the program ranks defects and owner questions by it and cannot publish either as checked without it); null otherwise. Answer each flag literally:
    - conflicting_obligations: two places of the document demand incompatible behaviour in the same situation;
    - blocks_implementation: a developer cannot implement the affected behaviour correctly without a decision;
    - blocks_testing: an acceptance test cannot be written, or passes or fails depending on which text is followed;
    - customer_or_money_impact: a realistic scenario leads to wrong amounts, wrong or missing customer notifications or decisions, or a security or compliance exposure;
    - local_wording_only: the meaning is recoverable from the context; only the wording is unclear;
-   - core_business_flow: the consequence occurs in the main scenario the specification exists for (its central calculation, decision, operation or customer notification) during ordinary use — not only in an error branch, a rare boundary case, an integrator's handling of a response, or the wording of a message.
+   - core_business_flow: the consequence occurs in the main scenario the specification exists for (its central calculation, decision, operation or customer notification) during ordinary use — not only in an error branch, a rare boundary case, an integrator's handling of a response, or the wording of a message;
+   - boundary_only: the consequence occurs only for inputs at a boundary (a period or day change, an exact limit value, a time-zone edge) or in a rare combination of conditions;
+   - non_behavioural: the consequence concerns document metadata, layout, headings or naming, or an environment or configuration value (an address, a version, a missing link), and not what the system does.
 6. `reasoning`: 1–3 Russian sentences with the decisive point.
 7. Candidates that carry the same `group` attribute were put together by the program because they cite the same places or use similar words; they may or may not describe the same problem. Compare them with each other. When several state the same problem, judge the one that states it most completely and mark each of the others DUPLICATE with that candidate's id; when they state different problems, judge each on its own and say in `reasoning` how they differ. Two candidates that state the same problem must never receive opposite verdicts.
 
@@ -306,13 +311,14 @@ def reconcile_prompt(document: Document, catalog: list[Requirement], candidates:
 For each candidate decide again, strictly from the document text, following the method below. Earlier verdicts are hints and may be wrong in either direction.
 1. Read the cited places in full together with their section, and search the whole document for text that resolves, explains or refutes the claim.
 2. Compare the candidates of one group with each other first. If they state the same problem, they must end with the same verdict, or all but one are DUPLICATE of the remaining one, which must itself be SUPPORTED or REQUIRES_CLARIFICATION here. If they state different problems, judge each on its own and say in `reasoning` how they differ.
-3. DUPLICATE is allowed only with the id of another candidate in this list that shares its cited places.
+3. DUPLICATE is allowed only with the id of another candidate in this list that states the same problem; the places may be the same, neighbouring or different. A candidate that also states another, distinct problem is not a duplicate.
 4. verdict, category, impact flags, counter_evidence and owner_question have exactly the meaning given in the critic method:
    - SUPPORTED — the cited text, read in the context of the whole document, proves the claim;
    - CONTRADICTED_BY_SOURCE — the document refutes the claim; copy the refuting text exactly into `counter_evidence`;
    - INSUFFICIENT_EVIDENCE — the cited text does not prove the claim and nothing settles it;
    - REQUIRES_CLARIFICATION — a genuine gap or ambiguity only the document owner can settle; fill `owner_question`;
-   - impact flags: conflicting_obligations, blocks_implementation, blocks_testing, customer_or_money_impact, local_wording_only, core_business_flow — answer each literally; impact is required for SUPPORTED and REQUIRES_CLARIFICATION and null only for the other verdicts.
+   - a refuting verdict rests on document text named in `reasoning`; set `residual_ambiguity` for it exactly as in the critic method (true when the behaviour is still not stated explicitly and could be implemented differently — then give impact and owner_question);
+   - impact flags: conflicting_obligations, blocks_implementation, blocks_testing, customer_or_money_impact, local_wording_only, core_business_flow, boundary_only, non_behavioural — answer each literally; impact is required for SUPPORTED, REQUIRES_CLARIFICATION and a refuting verdict with residual_ambiguity true, null otherwise.
 5. `reasoning`: 1–3 Russian sentences with the decisive point, naming the document text it rests on.
 
 The program computes severity from the impact flags; do not argue about severity. Return exactly one verdict per candidate id.
@@ -346,3 +352,27 @@ Rules:
 4. Report each distinct problem once. `requirements_found` is the number of requirements you identified.
 
 {render_document(document)}"""
+
+
+def logic_followup_prompt(document: Document, catalog: list[Requirement], pairs: list[str]) -> str:
+    """A bounded second request for the listed pairs the logic pass left without an answer."""
+    return f"""Task: complete the pair comparison. The earlier step returned no entry for the pairs in <pairs_to_examine>.
+
+For each listed pair build a concrete scenario in which both requirements apply at the same time (same customer or object, same period, same event) and check whether both can be satisfied together. Return exactly one `pairs` entry per listed pair with its two ids; relation = consistent, conflict, unclear (both can apply but the document does not say how they interact) or unrelated; one short Russian sentence in `reasoning` for consistent or unrelated, the scenario for conflict or unclear. Report a finding only for a conflict or unclear interaction, following the finding rules. Leave `dimensions` empty.
+
+{_SET_FINDING_RULES}
+
+{_hints("pairs_to_examine", pairs)}{render_catalog(catalog)}
+
+{render_document(document)}"""
+
+
+def consolidate_prompt(items: list[str]) -> str:
+    """Equivalence check over the items already accepted for publication; the document itself is not needed."""
+    return f"""Task: the items in <items> were accepted for publication by separate checks. Find items that state THE SAME problem, so that the report shows each problem once.
+
+Two items state the same problem when fixing one of them in the document necessarily fixes the other: the same missing or conflicting information, the same decision the owner has to take. They may cite the same, neighbouring or different places and may be worded differently or have different categories. They are NOT the same when they concern different obligations, different fields or operations, or when one also states a further, distinct problem.
+
+Return `groups`: for each set of equivalent items, `keep` — the id of the item that states the problem most completely, `same` — the ids of the other items of the set, `reasoning` — one Russian sentence on why fixing one fixes the others. Leave items that have no equivalent out of `groups`. Return an empty list when no two items are equivalent.
+
+{_hints("items", items)}"""

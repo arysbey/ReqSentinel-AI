@@ -308,8 +308,8 @@ def deduplicate(findings: list[Finding]) -> tuple[list[Finding], list[Finding]]:
         absorb(better, worse, "совпадают критерий, вид дефекта и места документа")
         worse.verification = Verification.REJECTED
         worse.duplicate = True
-        worse.verification_notes.append(f"Дубликат: то же замечание по тем же местам документа уже учтено («{better.title}»); "
-                                        "его цитаты перенесены в опубликованное замечание.")
+        worse.verification_notes.append(f"Дубликат: то же замечание по тем же местам документа, что и «{better.title}»; "
+                                        "его цитаты перенесены туда, итог проверки у них общий.")
         kept[match] = better
         dropped.append(worse)
     return kept, dropped

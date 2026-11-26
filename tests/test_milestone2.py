@@ -71,6 +71,8 @@ def scripted(document, kinds: dict[str, str] | None = None, set_answers: dict | 
         answers = {
             "set_acceptance": {"checks": [], "findings": []},
             "set_logic": {"pairs": [], "dimensions": [dict(item) for item in ALL_DIMENSIONS], "findings": []},
+            "set_logic_followup": {"pairs": [], "dimensions": [], "findings": []},
+            "consolidate": {"groups": []},
             "set_interface": {"aspects": [dict(item) for item in ALL_ASPECTS], "findings": []},
             "set_review": {"assessments": [{"criterion": name, "status": "PASS", "note": "—"} for name in SET_IDS],
                            "findings": []},

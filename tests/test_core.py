@@ -430,8 +430,8 @@ def test_resume_reuses_recorded_answers_and_reports_it(settings, tmp_path):
     assert calls[-1] == "set_review" and not any(stage.startswith("critic_") for stage in calls)  # nothing after the stop
     done_before = len(calls)
     run = analyse(CASHBACK, settings, live, trace_dir=tmp_path, resume=True)
-    # only the stage that had failed is requested again, then the semantic check that never ran
-    assert calls[done_before:] == ["set_review", "critic_01"]
+    # only the stage that had failed is requested again, then the semantic check and the repeat check that never ran
+    assert calls[done_before:] == ["set_review", "critic_01", "consolidate"]
     assert run.passport.resumed_calls == done_before - 1 and run.passport.status == "COMPLETED"
     assert "взято из записи прерванного живого прогона" in render_markdown(run)
     assert sum(record.resumed for record in run.llm_calls) == done_before - 1

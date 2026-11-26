@@ -109,11 +109,14 @@ class Scenario:
         elif stage == "set_review":
             answer = {"assessments": [{"criterion": criterion, "status": "PASS", "note": "Нарушений не видно."}
                                       for criterion in SET_IDS], "findings": list(self.findings.get("set_review", []))}
-        elif stage in ("set_acceptance", "set_logic", "set_interface"):
+        elif stage in ("set_acceptance", "set_logic", "set_logic_followup", "set_interface"):
             answer = {"checks": [], "pairs": [], "dimensions": [], "aspects": [], "findings": list(self.findings.get(stage, []))}
             answer = {key: value for key, value in answer.items() if key in {
                 "set_acceptance": ("checks", "findings"), "set_logic": ("pairs", "dimensions", "findings"),
+                "set_logic_followup": ("pairs", "dimensions", "findings"),
                 "set_interface": ("aspects", "findings")}[stage]}
+        elif stage == "consolidate":
+            answer = dict(self.findings.get("consolidate", {"groups": []}))
         elif stage.startswith("critic_"):
             answer = supporting_critic(prompt, self.critic)
         else:  # pragma: no cover - a new stage must be scripted on purpose

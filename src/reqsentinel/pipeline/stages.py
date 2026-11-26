@@ -31,6 +31,7 @@ from ..models import (
     Requirement,
     RequirementKind,
     RequirementReview,
+    ScopeCheck,
     SourceSpan,
     Status,
 )
@@ -42,6 +43,7 @@ from .prompts import (
     acceptance_prompt,
     inert_line,
     interface_prompt,
+    logic_followup_prompt,
     logic_prompt,
     review_prompt,
     set_review_prompt,
@@ -52,9 +54,11 @@ from .wire import (
     Aspect,
     Dimension,
     WireAcceptanceReview,
+    WireEvidence,
     WireInterfaceReview,
     WireLogicReview,
     WireReview,
+    WireSetFinding,
     WireSetReview,
 )
 
@@ -72,7 +76,7 @@ DIMENSION_RU = {
 ASPECT_RU = {
     Aspect.METHOD_SEMANTICS: "семантика метода", Aspect.PARAMETERS: "параметры", Aspect.RESPONSE_FIELDS: "поля ответа",
     Aspect.STATUS_CODES: "коды ответа", Aspect.ERRORS: "ошибки", Aspect.EXAMPLES: "примеры",
-    Aspect.INTEGRATION_FIT: "согласование с документом",
+    Aspect.INTEGRATION_FIT: "согласование с документом", Aspect.PRECONDITIONS: "предусловия бизнес-правил",
 }
 
 
@@ -82,6 +86,7 @@ class PassResult:
     candidates: list[Finding] = field(default_factory=list)
     assessments: list[CriterionAssessment] = field(default_factory=list)
     error: ReqSentinelError | None = None
+    scope_checks: list[ScopeCheck] = field(default_factory=list)
 
 
 def _context_blocks(document: Document, batch: list[Requirement]) -> list[Block] | None:
@@ -304,6 +309,24 @@ def logic_pass(client, document, requirements, model: RelationshipModel, facts, 
         return PassResult(record, error=error)
     given = {frozenset((edge.a, edge.b)) for edge in edges}
     answered = {frozenset((check.first.strip(), check.second.strip())) for check in wire.pairs}
+    missed = [edge for edge in edges if frozenset((edge.a, edge.b)) not in answered]
+    extra_findings = []
+    followup_error = None
+    if missed:  # one bounded second request, only for the listed pairs the first answer skipped
+        followup, followup_error = _run(client, "set_logic_followup",
+                                        logic_followup_prompt(document, requirements, [_pair_line(model, edge) for edge in missed]),
+                                        WireLogicReview, record)
+        if followup is None:
+            record.status = PassStatus.DONE  # the first answer stands; the follow-up failure is disclosed, not fatal
+            record.notes.append(f"Дозапрос по {len(missed)} парам без ответа не выполнен: {record.reason}")
+            record.reason = None
+        else:
+            before = len(given & answered)
+            wire.pairs.extend(followup.pairs)
+            extra_findings = followup.findings
+            answered = {frozenset((check.first.strip(), check.second.strip())) for check in wire.pairs}
+            record.notes.append(f"Пар без ответа в первом запросе: {len(missed)}; дозапрос подтвердил ещё "
+                                f"{len(given & answered) - before}.")
     record.units_checked = len(given & answered)
     record.unconfirmed = [f"пара {_label(model.nodes[edge.a].requirement)} ↔ {_label(model.nodes[edge.b].requirement)}"
                           for edge in edges if frozenset((edge.a, edge.b)) not in answered]
@@ -324,9 +347,9 @@ def logic_pass(client, document, requirements, model: RelationshipModel, facts, 
     if conflicts:
         record.notes.append(f"Пар с конфликтом или неясным взаимодействием: {conflicts}.")
     _coverage_note(record)
-    candidates = _set_candidates(document, wire.findings, requirements, owners, "set_logic")
+    candidates = _set_candidates(document, [*wire.findings, *extra_findings], requirements, owners, "set_logic")
     record.candidates = len(candidates)
-    return PassResult(record, candidates)
+    return PassResult(record, candidates, error=followup_error)
 
 
 def interface_pass(client, document, requirements, facts: DocumentFacts, owners,
@@ -407,7 +430,7 @@ def coverage_pass(client, document, requirements, model: RelationshipModel, unco
                   observations: list[str], owners, scope_items: list[str] | None = None) -> PassResult:
     title = "Полнота, прослеживаемость и критерии набора"
     criteria = [requirement for requirement in requirements if requirement.kind is RequirementKind.ACCEPTANCE]
-    hints = list(observations) + list(scope_items or [])
+    hints = list(observations)
     if criteria:
         checked = {RequirementKind.FUNCTIONAL, RequirementKind.DATA, RequirementKind.INTEGRATION, RequirementKind.INTERFACE}
         for requirement in requirements:
@@ -420,11 +443,15 @@ def coverage_pass(client, document, requirements, model: RelationshipModel, unco
     if scope_items:
         record.notes.append(f"Программа указала проходу места для проверки объёма: {len(scope_items)} (пункты чек-листа или "
                             "шаблона без ответа, описания процессов); нужна ли тема для этого документа, решает проверка.")
-    wire, error = _run(client, "set_review", set_review_prompt(document, requirements, hints), WireSetReview, record)
+    wire, error = _run(client, "set_review", set_review_prompt(document, requirements, hints, scope_items), WireSetReview,
+                       record)
     if wire is None:
         assessments = [CriterionAssessment(criterion=criterion, status=Status.UNCERTAIN, note=NOT_REVIEWED_NOTE)
                        for criterion in SET_IDS]
-        return PassResult(record, assessments=assessments, error=error)
+        checks = [ScopeCheck(block_id=block_id, location=_where(document, block_id), item=item, applicable="unclear",
+                             status="not_answered", note="Проход полноты не выполнен.")
+                  for block_id, item in _scope_places(scope_items)]
+        return PassResult(record, assessments=assessments, error=error, scope_checks=checks)
     proposed = {entry.criterion.value: entry for entry in wire.assessments}
     record.units_checked = len(proposed)
     missing = [criterion for criterion in SET_IDS if criterion not in proposed]
@@ -437,10 +464,73 @@ def coverage_pass(client, document, requirements, model: RelationshipModel, unco
                             note=(proposed[criterion].note.strip() or None) if criterion in proposed else NOT_REVIEWED_NOTE)
         for criterion in SET_IDS
     ]
+    checks, gaps = _scope_checks(document, scope_items, wire, record)
     _coverage_note(record)
-    candidates = _set_candidates(document, wire.findings, requirements, owners, "set_review")
+    candidates = _set_candidates(document, [*wire.findings, *gaps], requirements, owners, "set_review")
     record.candidates = len(candidates)
-    return PassResult(record, candidates, assessments)
+    return PassResult(record, candidates, assessments, scope_checks=checks)
+
+
+_SCOPE_LINE = re.compile(r"^\[(B\d{3,4})\]\s*(.*)$", re.S)
+
+
+def _scope_places(scope_items: list[str] | None) -> list[tuple[str, str]]:
+    places = []
+    for line in scope_items or []:
+        match = _SCOPE_LINE.match(line)
+        if match:
+            places.append((match.group(1), match.group(2).strip()))
+    return places
+
+
+def _where(document: Document, block_id: str) -> str:
+    block = document.block(block_id)
+    return block.location() if block is not None else block_id
+
+
+def _scope_quote(block: Block) -> str:
+    """A fragment of the place itself, as it appears in the source (the first named cell of a checklist row)."""
+    cells = block.cells if block.cells else [re.sub(r"^\s*\[[ xX]?\]\s*", "", block.text)]
+    named = [" ".join(cell.replace("**", "").split()) for cell in cells if cell.strip() and not _is_choice(cell)]
+    return shorten(named[0] if named else " ".join(block.text.split()), 150).rstrip("…").strip()
+
+
+def _scope_checks(document: Document, scope_items: list[str] | None, wire: WireSetReview,
+                  record: AnalysisPass) -> tuple[list[ScopeCheck], list[WireSetFinding]]:
+    """One record per place given to the pass; a needed but uncovered place without a finding of its own becomes an
+    omission candidate citing the place (it then goes through the critic like any other candidate)."""
+    places = _scope_places(scope_items)
+    if not places:
+        return [], []
+    answers = {item.block_id.strip().strip("[]"): item for item in wire.scope_items}
+    cited = {evidence.block_id.strip().strip("[]") for finding in wire.findings for evidence in finding.evidence}
+    checks, gaps, unanswered = [], [], []
+    for block_id, item in places:
+        answer = answers.get(block_id)
+        if answer is None:
+            unanswered.append(f"пункт объёма ({_where(document, block_id)}) без оценки")
+            checks.append(ScopeCheck(block_id=block_id, location=_where(document, block_id), item=item,
+                                     applicable="unclear", status="not_answered", note="Модель не дала оценку."))
+            continue
+        checks.append(ScopeCheck(block_id=block_id, location=_where(document, block_id), item=item,
+                                 applicable=answer.applicable.value, status=answer.status.value, note=answer.note.strip()))
+        block = document.block(block_id)
+        if answer.status.value == "gap" and answer.applicable.value != "no" and block_id not in cited and block is not None:
+            gaps.append(WireSetFinding(
+                criterion="set_complete", type="omission", severity="major",
+                title=f"Тема пункта не раскрыта в документе: «{shorten(_scope_quote(block), 90)}»",
+                explanation=(answer.note.strip() or "Проход полноты счёл тему нужной для объёма документа, но в документе "
+                             "она не раскрыта.") + " (Кандидат составлен программой по оценке пункта проходом полноты.)",
+                evidence=[WireEvidence(block_id=block_id, quote=_scope_quote(block))],
+                inspected_scope="весь документ (проверка полноты по пунктам чек-листа и описаниям процессов)",
+                confidence=0.6))
+    answered = len(places) - len(unanswered)
+    counts = {status: sum(check.status == status for check in checks) for status in ("covered", "gap", "not_needed")}
+    record.notes.append(f"Пункты объёма (чек-лист, шаблон, процессы): оценено {answered} из {len(places)}; раскрыто "
+                        f"{counts['covered']}, пробел {counts['gap']}, не требуется {counts['not_needed']}."
+                        + (f" Кандидатов-пропусков составлено программой: {len(gaps)}." if gaps else ""))
+    record.unconfirmed += unanswered
+    return checks, gaps
 
 
 def settle_statuses(reviews: list[RequirementReview], set_assessments: list[CriterionAssessment],

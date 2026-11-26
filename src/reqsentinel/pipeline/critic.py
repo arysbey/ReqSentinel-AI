@@ -143,6 +143,32 @@ def _outside_own_spans(document: Document, counter: SourceSpan, own: list[Source
 # --------------------------------------------------------------------------- grouping of related candidates
 
 
+PLACE_GAP = 2  # blocks of one section at most this far apart count as neighbouring places
+
+
+def place_index(document: Document) -> dict[str, tuple[int, str | None]]:
+    return {block.id: (number, block.section_id) for number, block in enumerate(document.blocks)}
+
+
+def near_places(a: Finding, b: Finding, places: dict[str, tuple[int, str | None]], any_distance: bool = False) -> bool:
+    """Code's side of a duplicate decision; the model decides whether the two items state the same problem.
+
+    Always allowed: a common verified block or a common requirement. Never allowed: both items are tied to requirements
+    and share none of them (and no block) — they are about different obligations of the document, and one model claim
+    must not remove either. Otherwise (at least one item is about the set, a table or a checklist rather than a
+    requirement): a neighbouring place of the same section, or — with `any_distance`, for the dedicated repeat check —
+    any place."""
+    first, second = _blocks(a), _blocks(b)
+    if first & second or set(a.requirement_ids) & set(b.requirement_ids):
+        return True
+    if a.requirement_ids and b.requirement_ids:
+        return False
+    if any_distance:
+        return True
+    return any(x in places and y in places and places[x][1] == places[y][1] and abs(places[x][0] - places[y][0]) <= PLACE_GAP
+               for x in first for y in second)
+
+
 def _blocks(finding: Finding) -> set[str]:
     return {span.block_id for span in finding.verified_spans}
 
@@ -241,6 +267,19 @@ def _not_checked(finding: Finding, note: str) -> None:
 _ACCEPTED_RU = {CriticVerdict.SUPPORTED: "подтвердил замечание", CriticVerdict.REQUIRES_CLARIFICATION: "счёл нужным уточнение"}
 
 
+RESIDUAL_NOTE = ("Критик не нашёл в документе подтверждения замечанию, но и прямого ответа документ не даёт: вывод "
+                 "критика опирается на толкование, а не на текст, поэтому решение остаётся за владельцем.")
+
+
+def _owner_question(finding: Finding, verdict) -> None:
+    if verdict.owner_question is not None:
+        finding.owner_question = OwnerQuestion(
+            question=verdict.owner_question.question.strip(),
+            options=[option.strip() for option in verdict.owner_question.options if option.strip()],
+            acceptance_scenario=(verdict.owner_question.acceptance_scenario or "").strip() or None,
+            why_it_matters=finding.impact)
+
+
 def _ungraded(finding: Finding, verdict: CriticVerdict, reasoning: str) -> None:
     """Accepted by the critic without the impact assessment: no severity can be computed, so it stays unverified, keeping
     the critic's own words for the reader and for the reconciliation step."""
@@ -311,8 +350,9 @@ def critique(client: StructuredClient, document: Document, requirements: list[Re
     if len(groups) < len(pending):
         outcome.notes.append(f"Похожие кандидаты (общие места и слова) сгруппированы программой: групп из двух и более — "
                              f"{sum(len(group) > 1 for group in groups)}; каждая группа проверялась критиком в одном пакете.")
-    _reconcile(client, document, requirements, pending, established, relations, index, batch_of, outcome)
-    _resolve_duplicates(pending, established, outcome, final=True)
+    places = place_index(document)
+    _reconcile(client, document, requirements, pending, established, relations, index, batch_of, outcome, places)
+    _resolve_duplicates(pending, established, outcome, final=True, places=places)
     outcome.checked = sum(finding.semantic is not None and finding.semantic.verdict is not SemanticVerdict.NOT_CHECKED
                           for finding in pending)
     return outcome
@@ -322,11 +362,13 @@ def _published_target(finding: Finding) -> bool:
     return finding.semantic is not None and finding.semantic.verdict in _ACCEPTED
 
 
-def _duplicate_target(finding: Finding, targets: dict[str, Finding], established: list[Finding]) -> Finding | None:
+def _duplicate_target(finding: Finding, targets: dict[str, Finding], established: list[Finding],
+                      places: dict[str, tuple[int, str | None]] | None = None) -> Finding | None:
     """The published item a claimed duplicate folds into: follows a chain of duplicate claims (no cycles); the end of the
     chain must be published (an established rule finding, SUPPORTED / REQUIRES_CLARIFICATION, or accepted by the critic
     without an impact assessment — published unverified) and share a verified block with the candidate. None when the
-    claim cannot be confirmed by code."""
+    claim cannot be confirmed by code. With `places`, a common requirement, or a neighbouring place of the same section
+    when the two are not about different requirements, is enough (see near_places)."""
     seen = {finding.candidate_id}
     target = targets.get((finding.semantic.duplicate_of or "").strip())
     while (target is not None and target.candidate_id not in seen and target.semantic is not None
@@ -335,7 +377,7 @@ def _duplicate_target(finding: Finding, targets: dict[str, Finding], established
         target = targets.get((target.semantic.duplicate_of or "").strip())
     if target is None or target.candidate_id in seen:
         return None
-    if not (_blocks(target) & _blocks(finding)):
+    if not (_blocks(target) & _blocks(finding) or (places is not None and near_places(target, finding, places))):
         return None
     if not (any(target is item for item in established) or _published_target(target) or _is_ungraded(target)):
         return None
@@ -343,7 +385,7 @@ def _duplicate_target(finding: Finding, targets: dict[str, Finding], established
 
 
 def _resolve_duplicates(pending: list[Finding], established: list[Finding], outcome: CriticOutcome,
-                        final: bool) -> list[Finding]:
+                        final: bool, places: dict[str, tuple[int, str | None]] | None = None) -> list[Finding]:
     """Duplicate claims are decided only after every batch (and the reconciliation) has been judged.
 
     final=False: returns the claims the code cannot confirm, so that they are reconciled; nothing is changed.
@@ -353,7 +395,7 @@ def _resolve_duplicates(pending: list[Finding], established: list[Finding], outc
     claimed = [finding for finding in pending
                if finding.semantic is not None and finding.semantic.verdict is SemanticVerdict.DUPLICATE]
     targets = {finding.candidate_id: finding for finding in [*pending, *established] if finding.candidate_id}
-    resolved = {finding.candidate_id: _duplicate_target(finding, targets, established) for finding in claimed}
+    resolved = {finding.candidate_id: _duplicate_target(finding, targets, established, places) for finding in claimed}
     unconfirmed = [finding for finding in claimed if resolved[finding.candidate_id] is None]
     if not final:
         return unconfirmed
@@ -411,11 +453,11 @@ def _leave_open(finding: Finding, others: list[Finding], why: str) -> None:
 
 def _reconcile(client: StructuredClient, document: Document, requirements: list[Requirement], pending: list[Finding],
                established: list[Finding], relations: list[Relation], index: BlockIndex, batch_of: dict[str, int],
-               outcome: CriticOutcome) -> None:
+               outcome: CriticOutcome, places: dict[str, tuple[int, str | None]] | None = None) -> None:
     if outcome.error is not None:
         return
     conflicts = _conflict_sets(pending, batch_of)
-    unconfirmed = _resolve_duplicates(pending, established, outcome, final=False)
+    unconfirmed = _resolve_duplicates(pending, established, outcome, final=False, places=places)
     by_id = {finding.candidate_id: finding for finding in pending}
     units: list[tuple[str, list[Finding]]] = [("conflict", members) for members in conflicts]
     for finding in unconfirmed:
@@ -526,6 +568,17 @@ def _apply(document: Document, batch: list[Finding], wire: WireCritique) -> None
             finding.impact_flags = merged
             if merged is None:
                 _ungraded(finding, verdict.verdict, reasoning)
+        elif verdict.verdict in (CriticVerdict.CONTRADICTED_BY_SOURCE, CriticVerdict.INSUFFICIENT_EVIDENCE) \
+                and verdict.residual_ambiguity:
+            # not refuted by the text, only by the critic's inference: a material uncertainty is the owner's decision
+            finding.semantic = SemanticCheck(
+                verdict=SemanticVerdict.REQUIRES_CLARIFICATION, method="llm_critic", counter_evidence=verified_counter,
+                reasoning=f"{RESIDUAL_NOTE} {reasoning}")
+            finding.category = Category.QUESTION
+            finding.impact_flags = merged
+            _owner_question(finding, verdict)
+            if merged is None:
+                _ungraded(finding, CriticVerdict.REQUIRES_CLARIFICATION, finding.semantic.reasoning)
         elif verdict.verdict is CriticVerdict.CONTRADICTED_BY_SOURCE and foreign_counter:
             finding.semantic = SemanticCheck(verdict=SemanticVerdict.CONTRADICTED_BY_SOURCE, method="llm_critic",
                                              reasoning=reasoning, counter_evidence=foreign_counter)
@@ -536,12 +589,7 @@ def _apply(document: Document, batch: list[Finding], wire: WireCritique) -> None
                                              reasoning=reasoning + note, counter_evidence=verified_counter)
             finding.category = Category.QUESTION
             finding.impact_flags = merged
-            if verdict.owner_question is not None:
-                finding.owner_question = OwnerQuestion(
-                    question=verdict.owner_question.question.strip(),
-                    options=[option.strip() for option in verdict.owner_question.options if option.strip()],
-                    acceptance_scenario=(verdict.owner_question.acceptance_scenario or "").strip() or None,
-                    why_it_matters=finding.impact)
+            _owner_question(finding, verdict)
             if merged is None:
                 _ungraded(finding, CriticVerdict.REQUIRES_CLARIFICATION, finding.semantic.reasoning or reasoning)
         elif verdict.verdict is CriticVerdict.INSUFFICIENT_EVIDENCE:

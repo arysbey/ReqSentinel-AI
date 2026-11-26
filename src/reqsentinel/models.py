@@ -233,6 +233,24 @@ class Impact(BaseModel):
         "The consequence hits the main scenario the specification exists for during ordinary use, not only an error "
         "branch, a rare boundary case, an integrator's handling of a response or the wording of a message. Absent "
         "(False) in results written before Stage E."))
+    boundary_only: bool = Field(default=False, description=(
+        "The consequence occurs only for inputs at a boundary (a period or day change, an exact limit value, a time-zone "
+        "edge) or in a rare combination of conditions. Absent (False) in results written before stage 5Д."))
+    non_behavioural: bool = Field(default=False, description=(
+        "The consequence concerns document metadata, layout or naming, or an environment or configuration value, and not "
+        "the behaviour of the system. Absent (False) in results written before stage 5Д."))
+
+
+class ScopeCheck(BaseModel):
+    """The completeness pass's explicit answer for one checklist or process place that code pointed it to."""
+
+    block_id: str
+    location: str
+    item: str
+    applicable: str = Field(description="yes / no / unclear: is the topic needed for the scope of this document")
+    status: str = Field(description="covered / gap / not_needed / not_answered")
+    note: str = ""
+    finding_ids: list[str] = Field(default_factory=list)
 
 
 class MergedCandidate(BaseModel):
@@ -555,6 +573,8 @@ class AnalysisRun(BaseModel):
     requirements: list[Requirement] = Field(default_factory=list)
     reviews: list[RequirementReview] = Field(default_factory=list)
     set_assessments: list[CriterionAssessment] = Field(default_factory=list)
+    scope_checks: list[ScopeCheck] = Field(default_factory=list, description=(
+        "Applicability and assessment of each checklist or process place given to the completeness pass."))
     findings: list[Finding] = Field(default_factory=list, description="Published items of every category, verified.")
     rejected_findings: list[Finding] = Field(default_factory=list)
     passes: list[AnalysisPass] = Field(default_factory=list)

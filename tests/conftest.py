@@ -135,6 +135,10 @@ def cashback_answers(stage: str, system: str, prompt: str) -> dict:
         return {"checks": [], "findings": []}
     if stage == "set_logic":
         return {"pairs": [], "dimensions": [dict(item) for item in ALL_DIMENSIONS], "findings": []}
+    if stage == "set_logic_followup":  # the follow-up for skipped pairs answers nothing either: they stay unconfirmed
+        return {"pairs": [], "dimensions": [], "findings": []}
+    if stage == "consolidate":  # no two accepted cashback findings are the same problem
+        return {"groups": []}
     if stage.startswith("critic_"):
         return supporting_critic(prompt)
     raise AssertionError(f"unexpected stage {stage}")

@@ -121,9 +121,29 @@ class WireSetFinding(BaseModel):
     confidence: float = Field(ge=0, le=1)
 
 
+class ScopeApplicable(str, Enum):
+    YES = "yes"
+    NO = "no"
+    UNCLEAR = "unclear"
+
+
+class ScopeStatus(str, Enum):
+    COVERED = "covered"
+    GAP = "gap"
+    NOT_NEEDED = "not_needed"
+
+
+class WireScopeItem(BaseModel):
+    block_id: Label
+    applicable: ScopeApplicable
+    status: ScopeStatus
+    note: Note = ""
+
+
 class WireSetReview(BaseModel):
     assessments: list[WireSetAssessment]
     findings: list[WireSetFinding] = Field(default_factory=list)
+    scope_items: list[WireScopeItem] = Field(default_factory=list)
 
 
 # --------------------------------------------------------------------------- focused set passes
@@ -189,6 +209,7 @@ class Aspect(str, Enum):
     ERRORS = "errors"
     EXAMPLES = "examples"
     INTEGRATION_FIT = "integration_fit"
+    PRECONDITIONS = "preconditions"
 
 
 class AspectStatus(str, Enum):
@@ -232,6 +253,8 @@ class WireImpact(BaseModel):
     customer_or_money_impact: bool = False
     local_wording_only: bool = False
     core_business_flow: bool = False
+    boundary_only: bool = False
+    non_behavioural: bool = False
 
 
 class WireVerdict(BaseModel):
@@ -243,6 +266,17 @@ class WireVerdict(BaseModel):
     duplicate_of: Label | None = None
     impact: WireImpact | None = None  # None = the critic did not assess impact; code never fills in "all False"
     owner_question: WireOwnerQuestion | None = None
+    residual_ambiguity: bool | None = None  # refuting verdicts only: the behaviour is still not stated explicitly
+
+
+class WireConsolidationGroup(BaseModel):
+    keep: Label
+    same: Annotated[list[Label], _clip(12)] = Field(min_length=1)
+    reasoning: Note = Field(min_length=5)
+
+
+class WireConsolidation(BaseModel):
+    groups: list[WireConsolidationGroup] = Field(default_factory=list)
 
 
 class WireCritique(BaseModel):

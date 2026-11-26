@@ -45,6 +45,7 @@ from ..models import (
 )
 from ..provenance import engine_fingerprint, loaded_engine_fingerprint
 from ..rubric import RUBRIC_VERSION, SET_IDS
+from .consolidate import consolidate
 from .critic import STOP_ERRORS, critique
 from .decide import decide, order_and_number, summarise
 from .extract import NORMATIVE, extract_requirements, uncovered_normative
@@ -276,6 +277,7 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
             passes.append(result.record)
             candidates.extend(result.candidates)
             run.set_assessments = result.assessments
+            run.scope_checks = result.scope_checks
             stop = stop or result.error
         else:
             passes.append(AnalysisPass(id="set_review", title="Полнота, прослеживаемость и критерии набора", method="llm",
@@ -337,16 +339,25 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
         refuted.append(finding)
     for finding in published:
         assign_severity(finding)
+    progress("Проверка повторов среди принятых замечаний…")
+    consolidation = consolidate(client, document, published, stop_before=stop is not None)
+    passes.append(consolidation.record)
+    stop = stop or consolidation.error
+    published = [finding for finding in published if not finding.duplicate]
     published, late_duplicates = deduplicate(published)
     not_checked = [finding for finding in published if finding.semantic.verdict is SemanticVerdict.NOT_CHECKED]
     if to_check and len(not_checked) / len(to_check) > MAX_NOT_CHECKED_SHARE:
         incomplete.append(f"Семантическая проверка не выполнена для {len(not_checked)} из {len(to_check)} кандидатов.")
 
     run.findings = order_and_number(document, published)
-    run.rejected_findings = [*rejected, *duplicates, *refuted, *late_duplicates]
+    run.rejected_findings = [*rejected, *duplicates, *refuted, *consolidation.merged, *late_duplicates]
     for number, finding in enumerate(run.rejected_findings, start=1):
         finding.id = f"X-{number:03d}"
+    _link_merged_duplicates(run)
     settle_statuses(run.reviews, run.set_assessments, run.findings)
+    for check in run.scope_checks:
+        check.finding_ids = [finding.id for finding in run.findings
+                             if any(span.block_id == check.block_id for span in finding.verified_spans)]
 
     for record in passes:
         if record.status in (PassStatus.FAILED, PassStatus.SKIPPED) and record.id != "critic":
@@ -379,3 +390,21 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
         progress(f"ВНИМАНИЕ: не записано файлов трассировки: {len(client.trace_problems)} ({'; '.join(client.trace_problems[:3])}). "
                  "Анализ выполнен, но такой прогон нельзя проверить по трассам и сдать как итоговый.")
     return run
+
+
+def _link_merged_duplicates(run: AnalysisRun) -> None:
+    """A candidate merged by the deterministic rule shares the fate of the item it was merged into: its note names that
+    item and says whether it was published or rejected (never "published" when it was not)."""
+    holders = {}
+    for item in [*run.findings, *run.rejected_findings]:
+        for merged in item.merged:
+            holders.setdefault((merged.title, merged.found_by), item)
+    published = {id(item) for item in run.findings}
+    for finding in run.rejected_findings:
+        if not finding.duplicate or (finding.semantic is not None and finding.semantic.verdict is SemanticVerdict.DUPLICATE):
+            continue
+        holder = holders.get((finding.title, finding.found_by))
+        if holder is None or holder is finding:
+            continue
+        outcome = "опубликовано" if id(holder) in published else "отклонено, причина указана у него"
+        finding.verification_notes.append(f"Объединён с {holder.id} ({outcome}).")

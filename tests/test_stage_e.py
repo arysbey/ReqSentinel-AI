@@ -320,7 +320,10 @@ def test_internal_block_and_candidate_ids_do_not_reach_the_report(tmp_path):
     finding = _published(run, "Срок кода")
     block = finding.verified_spans[0].block_id
     location = run.document.block(block).location()
-    assert block not in finding.explanation and location in finding.explanation
+    # stage 5D: the location takes the case its preposition needs («в строке 4», «со строкой 4»), never «в строка 4»
+    assert block not in finding.explanation and location not in finding.explanation
+    assert "в " + location.replace("строка", "строке") in finding.explanation
+    assert "со " + location.replace("строка", "строкой") in finding.explanation
     assert "C01" not in finding.explanation and finding.id in finding.explanation
     assert finding.verified_spans[0].quote in run.document.block(block).text  # quotations are cut from the source, untouched
 
