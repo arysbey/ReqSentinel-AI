@@ -57,6 +57,9 @@ class Settings:
     min_interval_s: float = 4.0
     review_batch_size: int = 12
     max_output_tokens: int = 32_000
+    # stage 5П: one whole-document reading as a further source of candidates. On for every real entry point
+    # (`load_settings`); a Settings object built in code (tests scripted before this pass) leaves it off.
+    whole_document: bool = False
     provider: str = "gemini"  # which service answers; Gemini stays the default, nothing switches it silently
     anthropic_api_key: str = field(default="", repr=False)
     anthropic_model: str | None = None  # no default: a paid model is always chosen explicitly
@@ -159,4 +162,5 @@ def load_settings(env_file: Path | None = None, model: str | None = None, provid
         min_interval_s=_number(values, "REQSENTINEL_MIN_INTERVAL_S", 4.0, float),
         review_batch_size=max(1, _number(values, "REQSENTINEL_REVIEW_BATCH", 12, int)),
         max_output_tokens=_number(values, "REQSENTINEL_MAX_OUTPUT_TOKENS", 32_000, int),
+        whole_document=(values.get("REQSENTINEL_WHOLE_DOCUMENT") or "1").strip().lower() not in ("0", "false", "no", "off"),
     )

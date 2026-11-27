@@ -198,12 +198,14 @@ def test_related_candidates_far_apart_are_judged_in_one_batch():
 # --------------------------------------------------------------------------- 3. severity follows business consequence
 
 
-def _proven(impact: dict, places: int = 1, material: bool = True) -> Finding:
+def _proven(impact: dict, places: int = 1, material: bool = True, conflict: bool = False) -> Finding:
     """A supported finding with the given impact facts. Stage 5Н: by default it also carries an established, blocking
     materiality record with a quotation found in the source — what a critical item needs besides the facts."""
     from reqsentinel.models import Materiality
 
     finding = _finding("B010", "Лимит перевода 100 000 тенге", "Лимит")
+    if conflict:  # stage 5П: only a conflict of two obligations can be critical
+        finding.type = FindingType.CONTRADICTION
     if material:
         needed = SourceSpan(block_id="B010", quote="Лимит перевода 100 000 тенге", location="строка 1")
         finding.materiality = Materiality(
@@ -224,7 +226,7 @@ def test_critical_requires_the_consequence_to_hit_the_core_business_flow():
     edge = _proven({**CORE, "core_business_flow": False})
     assign_severity(edge)
     assert edge.severity is Severity.MAJOR and "частным сценарием" in edge.severity_basis
-    core = _proven(CORE)  # stage 5Н: the helper also gives the item an established materiality record
+    core = _proven(CORE, conflict=True)  # an established materiality record and a conflict of obligations
     assign_severity(core)
     assert core.severity is Severity.CRITICAL and "основной бизнес-сценарий" in core.severity_basis
 
@@ -238,7 +240,7 @@ def test_impact_facts_alone_do_not_make_an_item_critical_the_source_has_to_show_
     # stage 5Н: the number of places is neither sufficient nor necessary — the same facts with two unrelated places and
     # no materiality record are major; with a record whose dependent place is quoted from the source, one place is enough
     bare_one, bare_two = _proven(CORE, places=1, material=False), _proven(CORE, places=2, material=False)
-    shown = _proven(CORE, places=1)
+    shown = _proven(CORE, places=2, conflict=True)  # stage 5П: a conflict
     for item in (bare_one, bare_two, shown):
         assign_severity(item)
     assert shown.severity is Severity.CRITICAL

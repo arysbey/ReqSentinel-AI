@@ -144,7 +144,7 @@ def _source(finding: Finding) -> str:
     if finding.rule_id:
         return f"правило {finding.rule_id}"
     return {"review_each": "проверка требования", "set_acceptance": "проход «критерии приёмки»", "set_logic": "проход «согласованность»",
-            "set_interface": "проход «интерфейс»", "set_review": "проход «полнота набора»"}.get(finding.found_by or "", "модель")
+            "set_interface": "проход «интерфейс»", "set_review": "проход «полнота набора»", "whole_document": "целостное чтение документа"}.get(finding.found_by or "", "модель")
 
 
 def _ref(finding: Finding) -> str:

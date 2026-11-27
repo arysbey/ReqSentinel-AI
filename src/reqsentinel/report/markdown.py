@@ -293,7 +293,7 @@ def defect_count_line(summary) -> str:
 
 
 SOURCE_RU = {"review_each": "проверка требования", "set_acceptance": "проход «критерии приёмки»", "set_logic": "проход «согласованность»",
-             "set_interface": "проход «интерфейс»", "set_review": "проход «полнота набора»"}
+             "set_interface": "проход «интерфейс»", "set_review": "проход «полнота набора»", "whole_document": "целостное чтение документа"}
 
 
 def _source(finding: Finding) -> str:

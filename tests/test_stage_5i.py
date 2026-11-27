@@ -96,10 +96,11 @@ def test_control_without_a_refuted_part_the_same_item_is_a_confirmed_critical_de
     difference below is caused by the refuted part alone."""
     run = _mixed(tmp_path, restate=False)
     finding = _published(run, TITLE)
-    assert finding.assurance is Assurance.CRITIC_SUPPORTED and finding.severity is Severity.CRITICAL
+    # stage 5П: a gap or an ambiguity is at most major — only a demonstrated conflict is critical
+    assert finding.assurance is Assurance.CRITIC_SUPPORTED and finding.severity is Severity.MAJOR
     assert scope_kind(finding) == "confirmed"
-    assert run.readiness.verdict is Readiness.NOT_READY
-    assert any("Подтверждено критичных дефектов: 1" in reason for reason in run.readiness.reasons)
+    assert run.readiness.verdict is Readiness.READY_WITH_CONDITIONS
+    assert any("подтверждено существенных: 1" in reason for reason in run.readiness.reasons)
     statuses = {item.criterion: item.status for item in run.set_assessments if finding.id in item.finding_ids}
     assert statuses == {"set_complete": Status.FAIL}
     prediction = next(item for item in _run_eval().pipeline_prediction(run, "dev", "x")["predictions"]
@@ -163,7 +164,7 @@ def test_A_assurance_ignores_no_unconfirmed_part(tmp_path):
 def test_B_an_unconfirmed_part_never_justifies_critical_severity(tmp_path):
     document = _document(tmp_path, 1)
     finding = _supported(_item(document, 1), document=document)
-    assert finding.severity is Severity.CRITICAL
+    assert finding.severity is Severity.MAJOR  # stage 5П: a gap or an ambiguity is at most major — only a demonstrated conflict is critical
     finding.unconfirmed_parts = ["для поля field_1"]
     assign_severity(finding)
     assert finding.severity is Severity.MAJOR and PARTIAL_CAP in finding.severity_basis
@@ -335,7 +336,7 @@ def test_F_a_code_cut_in_the_repeat_check_recomputes_severity_without_new_flags(
     document = _document(tmp_path, 2)
     first = _supported(_item(document, 1, title="Формат поля field_1 и отмена не определены",
                              explanation=f"{distinct}. Также {shared}."), document=document)
-    assert first.severity is Severity.CRITICAL
+    assert first.severity is Severity.MAJOR  # stage 5П: a gap is at most major; the stale cap is still printed below
     cover = _item(document, 2, block=1, title="Отмена операции не описана", explanation=f"В документе {shared}.")
 
     def decide(stage, ids, prompt):

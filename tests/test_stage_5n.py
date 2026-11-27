@@ -86,13 +86,13 @@ def test_a_record_without_an_obligation_scope_or_concrete_consequence_is_not_mat
 # --------------------------------------------------------------------------- what stays a defect
 
 
-def test_a_materially_blocking_omission_stays_a_defect_and_is_critical_at_one_place(tmp_path):
+def test_a_materially_blocking_omission_stays_a_defect_at_one_place_and_is_major(tmp_path):
     document, finding = _judged(tmp_path, FindingType.OMISSION, _record())
     record = finding.materiality
     assert finding.category is Category.DEFECT and record.established and record.blocking
     source = next(block.text for block in document.blocks if "FR-1." in block.text)
     assert len(record.depends_on) == 1 and record.depends_on[0].span.quote in source  # cut from the source
-    assert finding.severity is Severity.CRITICAL and len(finding.primary_spans) == 1
+    assert finding.severity is Severity.MAJOR and len(finding.primary_spans) == 1  # stage 5П: a gap or an ambiguity is at most major — only a demonstrated conflict is critical
 
 
 def test_a_genuine_ambiguity_is_a_defect_by_two_diverging_readings_and_critical_only_with_a_blocker(tmp_path):
@@ -261,4 +261,11 @@ def test_readiness_follows_material_findings_in_both_directions(tmp_path):
     assert clean.verdict is Readiness.READY  # optional improvements are not conditions
     _, blocker = _judged(tmp_path, FindingType.OMISSION, _record())
     blocker.id = "F-002"
+    assert decide(_decision_run(blocker, optional)).verdict is Readiness.READY_WITH_CONDITIONS  # stage 5П: a gap or an ambiguity is at most major — only a demonstrated conflict is critical
+    from reqsentinel.models import Impact
+
+    blocker.type = FindingType.CONTRADICTION  # the same established record on a conflict of two obligations
+    blocker.impact_flags = Impact(conflicting_obligations=True, customer_or_money_impact=True, core_business_flow=True)
+    assign_severity(blocker)
+    assert blocker.severity is Severity.CRITICAL
     assert decide(_decision_run(blocker, optional)).verdict is Readiness.NOT_READY

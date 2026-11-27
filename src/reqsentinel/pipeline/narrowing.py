@@ -609,7 +609,7 @@ def narrow(finding: Finding, restatement: WireRestatement, by: str, note: str) -
                                       f"{note} Переформулировку модели программа не приняла ({refused_text}); из "
                                       "исходной формулировки вырезаны только части, названные проверкой.")
     consistent(finding)
-    recheck_materiality(finding)
+    recheck_materiality(finding, relocated=by == RELOCATED_BY)
     return None
 
 
@@ -618,9 +618,12 @@ STALE_RECORD = ("запись существенности относилась 
 STALE_DEMOTED_NOTE = ("То, что осталось после сужения, существенным не показано, поэтому замечание опубликовано как "
                       "необязательное улучшение: не как дефект и не как вопрос владельцу.")
 SHOWN_BY_QUOTATIONS = (FindingType.CONTRADICTION, FindingType.INCONSISTENCY)
+RELOCATED_BY = "проверка повторов"
+RELOCATED_NOTE = ("Убранная при проверке повторов часть не опровергнута, а описана в другом замечании, поэтому категория "
+                  "замечания сохранена.")
 
 
-def recheck_materiality(finding: Finding) -> bool:
+def recheck_materiality(finding: Finding, relocated: bool = False) -> bool:
     """Stage 5О: after a narrowing the materiality record is kept only if it does not speak about the removed part —
     in its obligation, consequence, readings or the place it quotes as dependent. Otherwise it is invalidated (not
     rewritten: code cannot re-judge it): the item stays published with what is left, but can no longer be critical or
@@ -639,7 +642,14 @@ def recheck_materiality(finding: Finding) -> bool:
         return False
     record.established, record.blocking, record.reason = False, False, STALE_RECORD
     finding.verification_notes.append(f"Существенность после сужения не подтверждена: {STALE_RECORD}.")
-    if finding.type not in SHOWN_BY_QUOTATIONS and finding.category is not Category.RECOMMENDATION:
+    if finding.type in SHOWN_BY_QUOTATIONS or finding.category is Category.RECOMMENDATION:
+        return True
+    if relocated and not (finding.category is Category.QUESTION and finding.owner_question is None):
+        # stage 5П: the repeat check moved the common part to another published item — it was not refuted. The claim the
+        # critic confirmed keeps its category; only its record no longer counts as shown.
+        finding.verification_notes.append(RELOCATED_NOTE)
+        return True
+    if True:
         finding.category = Category.RECOMMENDATION
         if finding.owner_question is not None:
             finding.verification_notes.append(

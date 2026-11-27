@@ -55,6 +55,8 @@ from .refs import humanize_references
 from .severity import assign_severity
 from .stages import (
     NOT_REVIEWED_NOTE,
+    WHOLE_ID,
+    WHOLE_TITLE,
     acceptance_pass,
     coverage_pass,
     interface_pass,
@@ -62,6 +64,7 @@ from .stages import (
     review_requirements,
     scope_observations,
     settle_statuses,
+    whole_document_pass,
 )
 from .verify import block_owners, deduplicate, rule_finding, settle_single_place
 
@@ -293,6 +296,16 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
                                        reason=f"Не выполнялся: обращения к модели остановлены ({stop.code})."))
             run.set_assessments = [CriterionAssessment(criterion=criterion, status=Status.UNCERTAIN, note=NOT_REVIEWED_NOTE)
                                    for criterion in SET_IDS]
+        if settings.whole_document:  # stage 5П: one coherent reading of the whole document
+            if stop is None:
+                progress("Целостное чтение документа: дополнительные кандидаты…")
+                result = whole_document_pass(client, document, run.requirements, owners)
+                passes.append(result.record)
+                candidates.extend(result.candidates)
+                stop = stop or result.error
+            else:
+                passes.append(AnalysisPass(id=WHOLE_ID, title=WHOLE_TITLE, method="llm", status=PassStatus.SKIPPED,
+                                           reason=f"Не выполнялся: обращения к модели остановлены ({stop.code})."))
 
     # deterministic rules: every candidate goes through the same anchor verification
     rule_findings = []

@@ -379,8 +379,8 @@ def test_a_consequence_only_at_a_boundary_is_not_critical():
     control = _proven({"blocks_testing": True, "customer_or_money_impact": True, "core_business_flow": True}, places=2)
     assign_severity(control)
     assert control.severity is Severity.MAJOR and "не показано самим документом" in control.severity_basis
-    blocked = _proven({"blocks_implementation": True, "blocks_testing": True, "customer_or_money_impact": True,
-                       "core_business_flow": True}, places=2)
+    blocked = _proven({"conflicting_obligations": True, "blocks_testing": True, "customer_or_money_impact": True,
+                       "core_business_flow": True}, places=2, conflict=True)  # stage 5П: a conflict, not a gap
     assign_severity(blocked)
     assert blocked.severity is Severity.CRITICAL
 

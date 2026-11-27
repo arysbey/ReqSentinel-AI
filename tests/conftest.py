@@ -213,6 +213,8 @@ def isolated_environment(monkeypatch, request, _session_ledgers):
         if name.startswith(("GEMINI_", "REQSENTINEL_", "GOOGLE_", "ANTHROPIC_")):
             monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("REQSENTINEL_NO_DOTENV", "1")
+    # stage 5П: scripted answers written before the whole-document pass do not include it; its own tests turn it on
+    monkeypatch.setenv("REQSENTINEL_WHOLE_DOCUMENT", "0")
 
     def refuse(self, request):
         raise AssertionError(f"unit tests must not open network connections (attempted {request.url.host})")

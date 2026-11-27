@@ -39,6 +39,7 @@ from .test_stage_5zh import _block, _decision_run, _document, _item
 ROOT = Path(__file__).parents[1]
 GENERIC = {"blocks_implementation": True, "blocks_testing": True, "customer_or_money_impact": True,
            "core_business_flow": True}
+CONFLICT = {"conflicting_obligations": True, "customer_or_money_impact": True, "core_business_flow": True}
 
 
 def _own(document, finding, number: int):
@@ -81,9 +82,10 @@ def test_a_blocking_omission_or_ambiguity_with_a_quoted_dependent_place_is_criti
     """Stage 5Н: one place is enough when the materiality record shows what depends on the missing decision; two
     unrelated places without such a record are not (the 5М place count is gone)."""
     document = _document(tmp_path, 3)
-    for kind in (FindingType.OMISSION, FindingType.AMBIGUITY, FindingType.INCOMPLETE):  # not reserved for contradictions
+    for kind in (FindingType.OMISSION, FindingType.AMBIGUITY, FindingType.INCOMPLETE):
         blocker = _graded(_item(document, 1), kind=kind, material=True)
-        assert blocker.severity is Severity.CRITICAL, kind
+        # stage 5П: a gap or an ambiguity is at most major — only a demonstrated conflict is critical (the «blocking» of a gap is the critic's own judgement; gate 2 of stage 5О showed it is inflated)
+        assert blocker.severity is Severity.MAJOR and UNDEMONSTRATED_CAP in blocker.severity_basis, kind
     unrelated = _graded(_own(document, _item(document, 1), 2))  # two places, every flag, no materiality record
     assert unrelated.severity is Severity.MAJOR and UNDEMONSTRATED_CAP in unrelated.severity_basis
     facts = {"conflicting_obligations": True, "customer_or_money_impact": True, "core_business_flow": True}
@@ -104,8 +106,8 @@ def test_untestable_only_harm_only_or_off_core_is_not_critical_even_at_two_place
 
 def test_an_item_its_own_finder_rates_at_the_threshold_is_not_critical(tmp_path):
     document = _document(tmp_path, 3)
-    unsure = _graded(_item(document, 1), material=True)
-    assert unsure.severity is Severity.CRITICAL  # confidence 0.9, and the blocker is shown by the source
+    unsure = _graded(_item(document, 1), kind=FindingType.CONTRADICTION, flags=CONFLICT, material=True)
+    assert unsure.severity is Severity.CRITICAL  # confidence 0.9, and the conflict is shown by the source
     unsure.confidence = 0.5
     assign_severity(unsure)
     assert unsure.severity is Severity.MAJOR and "низкую уверенность" in unsure.severity_basis  # confidence only lowers
@@ -144,7 +146,7 @@ def test_a_document_with_only_single_place_gaps_is_not_declared_not_ready(tmp_pa
 
 def test_a_document_with_a_demonstrated_blocker_is_still_not_ready(tmp_path):
     document = _document(tmp_path, 4)
-    blocker = _graded(_item(document, 1), material=True)
+    blocker = _graded(_item(document, 1), kind=FindingType.CONTRADICTION, flags=CONFLICT, material=True)
     gap = _graded(_item(document, 3))
     decision = decide(_decision_run(*_numbered(blocker, gap)))
     assert blocker.severity is Severity.CRITICAL and decision.verdict is Readiness.NOT_READY
