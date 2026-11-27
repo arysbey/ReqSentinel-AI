@@ -9,8 +9,8 @@ The archive `review-bundle/reqsentinel-audit-<stage>-<commit>.zip` holds:
 - `evidence/` — the given files or directories inside the project (never traces, caches or the environment file).
 
 Every text entry is sanitized (absolute paths of the project and of the user's home folder become `<project>` and
-`<home>`) and then scanned: a credential-shaped string or an e-mail address outside a short allow-list stops the build,
-and only the entry name is printed. Nothing is uploaded; earlier archives are kept.
+`<home>`) and then scanned: a credential-shaped string or an e-mail address (other than the commit trailer, the local
+author and RFC 2606 placeholder domains) stops the build, and only the entry name is printed. Nothing is uploaded; earlier archives are kept.
 """
 from __future__ import annotations
 
@@ -32,7 +32,12 @@ FORBIDDEN_PARTS = {".env", ".venv", "venv", "node_modules", "__pycache__", ".cac
 TEXT_SUFFIXES = {".md", ".json", ".jsonl", ".txt", ".py", ".ts", ".tsx", ".css", ".toml", ".lock", ".yml", ".yaml",
                  ".html", ".js", ".cfg", ".ini", ".csv", ".log", ""}
 ALLOWED_EMAILS = {"noreply@anthropic.com", "reqsentinel@localhost"}
+RESERVED_DOMAIN = re.compile(r"@(?:[\w.-]+\.)?(?:invalid|test|example|localhost)$|@example\.(?:com|org|net)$")  # RFC 2606
 EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+def _personal_emails(text: str) -> list[str]:
+    return [m for m in EMAIL.findall(text) if m.lower() not in ALLOWED_EMAILS and not RESERVED_DOMAIN.search(m.lower())]
 HOME = re.compile(r"[A-Za-z]:(?:\\\\|\\|/)+Users(?:\\\\|\\|/)+[^\\/\s\"'<>]+", re.IGNORECASE)
 HELDOUT_LIST = re.compile(r"(?ms)^Heldout:\n(?:- `heldout/[^\n]*\n)+")
 
@@ -102,14 +107,14 @@ def main() -> int:
             text = sanitize(data.decode("utf-8", "replace"))
             if guard.find_secret(text):
                 raise SystemExit(f"refusing to bundle {name}: it contains a credential-shaped string")
-            if any(match.lower() not in ALLOWED_EMAILS for match in EMAIL.findall(text)):
+            if _personal_emails(text):
                 raise SystemExit(f"refusing to bundle {name}: it contains an e-mail address")
             if HOME.search(text):
                 raise SystemExit(f"refusing to bundle {name}: a home-folder path survived sanitizing")
             data = text.encode("utf-8")
         clean[name] = data
     summary = sanitize(args.summary.read_text(encoding="utf-8"))
-    if guard.find_secret(summary) or any(m.lower() not in ALLOWED_EMAILS for m in EMAIL.findall(summary)):
+    if guard.find_secret(summary) or _personal_emails(summary):
         raise SystemExit("refusing to bundle AUDIT_SUMMARY.md: it contains a credential-shaped string or an e-mail")
     sums = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in sorted(clean.items()))
     sums += f"{hashlib.sha256(summary.encode('utf-8')).hexdigest()}  AUDIT_SUMMARY.md\n"

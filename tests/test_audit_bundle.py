@@ -59,3 +59,10 @@ def test_project_and_home_paths_are_replaced():
         cleaned = audit.sanitize(sample)
         assert "Users" not in cleaned, sample
         assert cleaned.startswith(("<project>", "<home>")), cleaned
+
+
+def test_only_placeholder_and_project_addresses_pass_the_e_mail_scan():
+    assert audit._personal_emails("t@example.invalid a@example.com noreply@anthropic.com b@x.test") == []
+    real, lookalike = "someone" + "@" + "realmail.com", "x" + "@" + "example.com.evil.org"  # kept out of this file's text
+    assert audit._personal_emails(real) == [real]
+    assert audit._personal_emails(lookalike) == [lookalike]
