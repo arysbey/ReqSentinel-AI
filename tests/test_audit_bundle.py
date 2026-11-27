@@ -66,3 +66,67 @@ def test_only_placeholder_and_project_addresses_pass_the_e_mail_scan():
     real, lookalike = "someone" + "@" + "realmail.com", "x" + "@" + "example.com.evil.org"  # kept out of this file's text
     assert audit._personal_emails(real) == [real]
     assert audit._personal_emails(lookalike) == [lookalike]
+
+
+def test_organizer_files_come_from_the_allowlist_and_are_hash_checked(tmp_path, monkeypatch):
+    """Stage 5З: the organizer materials return to the archive, but only allowlisted and only byte-identical."""
+    entries = audit.organizer_entries()
+    assert set(entries) == {"organizer/official/README.md", "organizer/official/docs/requirements.md",
+                            "organizer/official/.gitignore"}
+    text = audit.exclusions_text()
+    for name in ("inputs/official/.env.example", "inputs/kickoff-transcript.txt", "inputs/chatgpt-work/**",
+                 "eval/labels/heldout/**"):
+        assert name in text, name
+    (tmp_path / ".claude" / "hooks").mkdir(parents=True)
+    for name in audit.ORGANIZER_ALLOWLIST:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_bytes(b"changed")
+    import json
+
+    (tmp_path / ".claude" / "hooks" / "official_hashes.json").write_text(json.dumps(
+        {name: "0" * 64 for name in audit.ORGANIZER_ALLOWLIST}), encoding="utf-8")
+    monkeypatch.setattr(audit, "ROOT", tmp_path)
+    try:
+        audit.organizer_entries()
+    except SystemExit as stop:
+        assert "differs from its recorded hash" in str(stop)
+    else:
+        raise AssertionError("a changed organizer file must stop the build")
+
+
+def test_traces_of_held_out_runs_or_with_held_out_text_are_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(audit, "ROOT", tmp_path)
+    clean = tmp_path / "artifacts" / "runs" / "r1"
+    clean.mkdir(parents=True)
+    (clean / "01.json").write_text('{"prompt": "dev text"}', encoding="utf-8")
+    assert set(audit.trace_entries(clean, ["# Held-out heading of a document"])) == {"traces/runs/r1/01.json"}
+    (clean / "02.json").write_text('{"prompt": "# Held-out heading of a document"}', encoding="utf-8")
+    held = tmp_path / "artifacts" / "eval" / "20261127-heldout-live" / "traces"
+    held.mkdir(parents=True)
+    (held / "01.json").write_text("{}", encoding="utf-8")
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    for folder, message in ((clean, "carries the text of a held-out document"), (held, "held-out run"),
+                            (outside, "under artifacts/")):
+        try:
+            audit.trace_entries(folder, ["# Held-out heading of a document"])
+        except SystemExit as stop:
+            assert message in str(stop), (folder, stop)
+        else:
+            raise AssertionError(f"{folder} must stop the build")
+
+
+def test_the_spend_summary_holds_totals_without_request_identifiers(tmp_path):
+    import json
+
+    ledger = tmp_path / "ledger.jsonl"
+    rows = [{"event": "reserve", "id": "a1b2c3d4e5", "run_id": "run-1", "model": "m", "reserved_usd": 0.5},
+            {"event": "settle", "id": "a1b2c3d4e5", "outcome": "answer:end_turn", "charged_usd": 0.25,
+             "usage": {"input_tokens": 1000, "output_tokens": 10}},
+            {"event": "reserve", "id": "f6g7h8i9j0", "run_id": "run-1", "model": "m", "reserved_usd": 0.5}]
+    ledger.write_text("\n".join(json.dumps(row) for row in rows) + "\n", encoding="utf-8")
+    text = audit.spend_summary(ledger).decode("utf-8")
+    summary = json.loads(text)
+    assert summary["charged_usd"] == 0.25 and summary["open_reservations"] == 1
+    assert summary["by_run"]["run-1"] == {"requests": 1, "charged_usd": 0.25, "input_tokens": 1000, "output_tokens": 10}
+    assert "a1b2c3d4e5" not in text and "f6g7h8i9j0" not in text

@@ -90,6 +90,24 @@ def test_a_report_quotation_absent_from_the_result_is_an_error(tmp_path):
     assert any("Платёж всегда проходит без подтверждения" in error for error in tool.audit(data, source, report).errors)
 
 
+def test_a_report_quotation_escaped_by_the_renderer_still_matches_and_a_forged_one_does_not(tmp_path):
+    """Found by the stage 5З live dev run: the report writes «<token>» as «&lt;token>», and the audit called the
+    quotation missing. Only the renderer's own escapes are undone; a changed word is still an error."""
+    from reqsentinel.report.markdown import _text
+
+    tool = _tool()
+    data, source, report = _clean(tmp_path)
+    span = next(item for finding in data["findings"] for item in finding["evidence"] if item.get("verified"))
+    span["span"]["quote"] += " Authorization: Bearer <token> ![x](y)"
+    shown = _text("Authorization: Bearer <token> ![x](y)")
+    assert "&lt;token>" in shown and "!\\[x]\\(y)" in shown
+    escaped = report + f"\n- «{shown}» — строка 3\n"
+    assert [e for e in tool.audit(data, source, escaped).errors if e.startswith("в отчёте цитата")] == []
+    forged = escaped + f"\n- «{_text('Authorization: Bearer <forged> ![x](y)')}» — строка 3\n"
+    errors = [e for e in tool.audit(data, source, forged).errors if e.startswith("в отчёте цитата")]
+    assert len(errors) == 1 and "forged" in errors[0]
+
+
 def test_a_quotation_that_does_not_establish_the_claim_is_only_a_warning(tmp_path):
     """Semantic correctness is not decided by code: a real quotation under an unrelated claim is flagged for a person,
     and integrity still passes (the two are reported apart)."""

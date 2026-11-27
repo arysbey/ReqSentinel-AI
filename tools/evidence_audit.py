@@ -32,6 +32,16 @@ _MARKUP = re.compile(r"[*_`#|>]")
 _BULLET = re.compile(r"^\s*(?:[-+]|\d+[.)])\s+")
 _WORD = re.compile(r"[A-Za-zА-Яа-яЁё]{4,}|\d+(?:[.,]\d+)*")
 _REPORT_QUOTE = re.compile(r"«([^»\n]{4,})»\s+—\s+(?:строк|стр\.)")
+# report/markdown.py::_text writes «<» as «&lt;» and escapes link syntax; a shown quotation is compared after undoing
+# exactly these replacements (stage 5З: found by the live dev run, where a quoted «<token>» was reported as missing)
+_RENDERED = (("&lt;", "<"), ("!\\[", "!["), ("]\\(", "]("))
+
+
+def unrender(text: str) -> str:
+    """A quotation as the Markdown report shows it, back in the source characters (only the renderer's own escapes)."""
+    for shown, source in _RENDERED:
+        text = text.replace(shown, source)
+    return text
 
 
 def norm(text: str) -> str:
@@ -167,7 +177,7 @@ def audit(run: dict, source: Path, report: str | None = None) -> Audit:
         result.count("цитаты в Markdown-отчёте", len(shown))
         known = [norm(quote) for quote in quotes]
         for text in shown:
-            head = norm(text.rstrip("…").rstrip())
+            head = norm(unrender(text.rstrip("…").rstrip()))
             if not any(head in quote for quote in known):
                 result.errors.append(f"в отчёте цитата «{text[:60]}», которой нет среди цитат результата")
             result.count("цитаты в Markdown-отчёте", 0, 1)
