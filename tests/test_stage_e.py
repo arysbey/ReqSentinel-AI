@@ -78,7 +78,8 @@ def _rejected(run, title):
 def _pair(document):
     first = _block_with(document, "PM-1")
     return [
-        _set_finding("Код не описан", "set_complete", "ambiguity", [(first, "Платёж подтверждается одноразовым кодом из SMS")]),
+        # stage 5Р: both are «a missing element» — only the same kind of defect can be a repeat (test_stage_5r.py)
+        _set_finding("Код не описан", "set_complete", "omission", [(first, "Платёж подтверждается одноразовым кодом из SMS")]),
         _set_finding("Тип кода не задан", "set_complete", "incomplete", [(first, "одноразовым кодом из SMS")]),
     ]
 

@@ -51,8 +51,9 @@ PARTIAL_CAP = ("часть утверждения критик счёл опро
 STALE_CAP = ("формулировку сократила программа, а признаки последствий относятся к формулировке до сокращения и не "
              "перепроверялись — оставшаяся часть может не обосновывать критичность")
 UNDEMONSTRATED_CAP = ("блокирующее последствие названо критиком, но не показано самим документом: критичной считается "
-                      "только противоречие обязательств, подтверждённое двумя местами документа; пробел или "
-                      "неоднозначность оцениваются не выше существенной")
+                      "противоречие обязательств, подтверждённое двумя местами документа, либо пробел или неоднозначность, "
+                      "которые критичными независимо назвали и целостное чтение документа, и критик с цитатой зависящего "
+                      "места")
 
 LOW_CONFIDENCE = 0.5
 _FLAG_RU = {
@@ -94,11 +95,13 @@ def demonstrated_blocker(finding: Finding, impact: Impact) -> bool:
     if impact.conflicting_obligations and finding.type in CONFLICT_TYPES and (
             mechanical or (record is not None and record.established)):
         return True
-    # stage 5П: a gap or an ambiguity is never critical. Its «blocking» is the critic's own unverifiable judgement: on
-    # the prospective defective document three such items became critical, one of them outside the labels, and the
-    # record offers no structural sign that tells them apart (docs/STATUS.md, stage 5О, gate 2). It stays major: the
-    # owner has to decide before the affected requirements are built, but the document does not contradict itself.
-    return False
+    # stage 5П found that the critic's «blocking» alone is inflated (three gaps became critical on a prospective
+    # document, one of them outside the labels). Stage 5Р: a gap or an ambiguity is critical when two independent
+    # judgements agree — the whole-document reading itself rated the item critical, and the critic established the
+    # record, marked it blocking and quoted the place that cannot be built without the missing decision.
+    agreed = finding.found_by == "whole_document" and finding.model_severity is Severity.CRITICAL
+    return bool(agreed and record is not None and record.established and record.blocking and record.depends_on
+                and record.disposition == "confirmed_defect" and impact.blocks_implementation)
 
 
 def assign_severity(finding: Finding) -> None:

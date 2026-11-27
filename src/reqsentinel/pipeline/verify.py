@@ -33,6 +33,27 @@ from .extract import span_for
 from .wire import WireEvidence, WireFinding, WireOwnerQuestion, WireSetFinding
 
 PAIR_TYPES = {FindingType.CONTRADICTION, FindingType.INCONSISTENCY}
+
+# Stage 5Р. Two findings are one problem only when the same edit of the document fixes both. Code cannot judge that in
+# general, but it can refuse the cases that are never one edit: a wording that cannot be measured is fixed by rewriting
+# the requirement, a missing element by adding it, a conflict by choosing one of two statements. A common requirement,
+# a common place or common words do not make such findings repeats of each other.
+_KINDS = {
+    "vague": (FindingType.AMBIGUITY, FindingType.UNVERIFIABLE),
+    "missing": (FindingType.OMISSION, FindingType.INCOMPLETE, FindingType.TRACEABILITY_GAP),
+    "conflict": (FindingType.CONTRADICTION, FindingType.INCONSISTENCY, FindingType.INCORRECT, FindingType.NONCONFORMING,
+                 FindingType.INFEASIBLE),
+}
+KIND_RU = {"vague": "неясная или непроверяемая формулировка", "missing": "отсутствующий элемент",
+           "conflict": "конфликт утверждений", "form": "оформление требования"}
+
+
+def kind_of(finding_type: FindingType) -> str:
+    return next((name for name, types in _KINDS.items() if finding_type in types), "form")
+
+
+def same_kind(first: Finding, second: Finding) -> bool:
+    return kind_of(first.type) == kind_of(second.type)
 MIN_QUOTE = 6  # normalised characters; shorter quotes are accepted only as a whole block or table cell
 MIN_FALLBACK_QUOTE = 12  # normalised characters needed before a quote may be re-attached to another block
 RUN_WORDS = 5  # stage 5К: words in a row of an inexact quote that must occur verbatim in the cited block

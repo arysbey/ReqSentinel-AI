@@ -51,7 +51,7 @@ from .critic import STOP_ERRORS, _inert, candidate_links, near_places, place_ind
 from .narrowing import NOTHING_LEFT, keys, narrow, without_labels, words
 from .prompts import SYSTEM, consolidate_prompt, restate_prompt
 from .severity import assign_severity
-from .verify import absorb
+from .verify import absorb, same_kind
 from .wire import WireConsolidation, WireRestatements
 
 BATCH_ITEMS = 48  # items per decision request (32 until stage 5К: recommendations are now compared too, and the 33
@@ -623,6 +623,7 @@ def _restate(client: StructuredClient, document: Document, pending: list[tuple[F
             if failure is not None and (restatement.nothing_distinct or failure == NOTHING_LEFT):
                 target = next((other for other in cover if near_places(other, item, places_index or {}, any_distance=True)
                                and not different_subjects(other, item) and not keeps_distinct_values(item, other, known)
+                               and same_kind(other, item)  # stage 5Р: different kinds of defect are not one problem
                                and _rank(other, "")[:2] <= _rank(item, "")[:2] and not other.duplicate), None)
                 if target is not None:
                     why = ("модель указала, что собственной части нет" if restatement.nothing_distinct

@@ -53,7 +53,7 @@ from ..models import (
 from ..textnorm import shorten
 from .narrowing import TWO_PLACES, flag_disputed, flag_unconfirmed, narrow, without_labels
 from .prompts import CRITIC_SYSTEM, _inert, critic_prompt, inert_line, reconcile_prompt
-from .verify import PAIR_TYPES, absorb, verify_evidence
+from .verify import KIND_RU, PAIR_TYPES, absorb, kind_of, same_kind, verify_evidence
 from .wire import CriticVerdict, Disposition, WireCritique, WireMateriality
 
 CRITIC_BATCH = 12
@@ -546,15 +546,48 @@ def _resolve_duplicates(pending: list[Finding], established: list[Finding], outc
     unconfirmed = [finding for finding in claimed if resolved[finding.candidate_id] is None]
     if not final:
         return unconfirmed
+    apart: dict[tuple[str, str], Finding] = {}
     for finding in claimed:
         target = resolved[finding.candidate_id]
         if target is None:
             _not_checked(finding, UNCONFIRMED_DUPLICATE_NOTE)
             continue
+        if not same_kind(finding, target):
+            _keep_apart(finding, target, apart, outcome)
+            continue
         finding.semantic.duplicate_of = target.candidate_id
         absorb(target, finding, f"критик: то же замечание ({_inert(shorten(finding.semantic.reasoning or '', 200))})")
         outcome.merged += 1
     return unconfirmed
+
+
+KEPT_APART_NOTE = ("Критик счёл это замечание повтором замечания «{title}», но это дефекты разного вида ({own} и {other}): "
+                   "исправление одного не устраняет другой. Замечание опубликовано отдельно и связано с тем замечанием.")
+
+
+def _keep_apart(finding: Finding, target: Finding, apart: dict[tuple[str, str], Finding], outcome: CriticOutcome) -> None:
+    """Stage 5Р: a claimed repeat of a different kind of defect is not folded into its target (on the prospective document
+    of stage 5П an unmeasurable requirement disappeared inside «no acceptance criterion», and the labelled defect was
+    lost). The critic did not refute the claim — it called it part of an accepted item — so the claim is published on
+    its own, linked to that item. Claims of one kind about the same item are still one finding. An editorial claim, or a
+    claim whose target is itself only an improvement, is published as an improvement."""
+    own = kind_of(finding.type)
+    first = apart.get((target.candidate_id, own))
+    if first is not None:
+        finding.semantic.duplicate_of = first.candidate_id
+        absorb(first, finding, "критик: то же замечание (тот же вид дефекта о том же месте)")
+        outcome.merged += 1
+        return
+    apart[(target.candidate_id, own)] = finding
+    note = KEPT_APART_NOTE.format(title=shorten(target.title, 90), own=KIND_RU[own], other=KIND_RU[kind_of(target.type)])
+    finding.semantic = SemanticCheck(verdict=SemanticVerdict.SUPPORTED, method="llm_critic",
+                                     reasoning=f"{finding.semantic.reasoning or ''} {note}".strip())
+    finding.verification_notes.append(note)
+    if own == "form" or target.category is not Category.DEFECT:
+        finding.category = Category.RECOMMENDATION
+        finding.owner_question = None
+    else:
+        finding.category = Category.DEFECT
 
 
 def _conflict_sets(pending: list[Finding], batch_of: dict[str, int]) -> list[list[Finding]]:

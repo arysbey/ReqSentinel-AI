@@ -172,4 +172,5 @@ def test_the_run_executes_the_whole_document_pass_between_the_set_review_and_the
     record = next(item for item in on.passes if item.id == WHOLE_ID)
     assert record.status is PassStatus.DONE and record.candidates == 0 and record.units_checked == 1
     assert on.passport.mode is RunMode.MOCK and on.passport.status == off.passport.status
-    assert [finding.title for finding in on.findings] == [finding.title for finding in off.findings]
+    # stage 5Р: with the reading on, the per-requirement candidates are not published (tests/test_stage_5r.py)
+    assert not any(finding.found_by == "review_each" for finding in on.findings)

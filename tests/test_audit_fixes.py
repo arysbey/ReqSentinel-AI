@@ -67,7 +67,8 @@ def _three(document):
     first, second = _block_with(document, "PM-1"), _block_with(document, "PM-2")
     return [
         _set_finding("Замечание А", "set_complete", "ambiguity", [(first, "Платёж подтверждается одноразовым кодом из SMS")]),
-        _set_finding("Замечание Б", "set_complete", "incomplete", [(first, "одноразовым кодом из SMS")]),
+        # stage 5Р: the same kind of defect as «Замечание А» — only such a claim can be its repeat
+        _set_finding("Замечание Б", "set_complete", "unverifiable", [(first, "одноразовым кодом из SMS")]),
         _set_finding("Замечание В", "set_complete", "unverifiable", [(second, "Одноразовый код действует 3 минуты")]),
     ]
 
@@ -139,7 +140,8 @@ def _booking_findings(document):
     first, second = _block_with(document, "BK-1"), _block_with(document, "выбирает специалиста")
     return [
         _set_finding("Про дату", "set_complete", "ambiguity", [(first, "Клиент выбирает дату визита")]),
-        _set_finding("Про специалиста", "set_complete", "ambiguity", [(second, "Клиент выбирает специалиста")]),
+        # stage 5Р: «a missing element», like the rule finding it is claimed to repeat
+        _set_finding("Про специалиста", "set_complete", "incomplete", [(second, "Клиент выбирает специалиста")]),
     ]
 
 
