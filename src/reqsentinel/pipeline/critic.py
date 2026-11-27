@@ -45,6 +45,7 @@ from ..models import (
     Origin,
     OwnerQuestion,
     Requirement,
+    RunMode,
     SemanticCheck,
     SemanticVerdict,
     SourceSpan,
@@ -275,11 +276,15 @@ NARROWED_NOTE = ("Формулировка сокращена по итогам 
 RULE_KEPT_NOTE = ("Замечание составлено детерминированным правилом по тексту документа. Критик счёл его недоказанным, но не "
                   "привёл текста из другого места документа, который бы его опровергал, поэтому оно не отклонено, а "
                   "передано владельцу документа как вопрос.")
-# Stage 5Н, the materiality protocol. Types whose violation is shown by the quoted text itself: no dependent place and
-# no pair of readings is asked of them (a contradiction is its two statements; a non-singular requirement is itself).
-DIRECT_TYPES = (FindingType.CONTRADICTION, FindingType.INCONSISTENCY, FindingType.INCORRECT, FindingType.INFEASIBLE,
-                FindingType.NONCONFORMING, FindingType.NOT_SINGULAR, FindingType.REDUNDANCY, FindingType.TERMINOLOGY,
-                FindingType.DESIGN_CONSTRAINT, FindingType.UNNECESSARY)
+# Stage 5О: the only claim shown by its own quotations is a conflict — two statements the pipeline already requires
+# at two places. Every other type the model may choose (terminology, redundancy, design constraint, formatting, …) and
+# every heuristic rule candidate has to show what depends on it, like a claim of absence: a type label is not evidence.
+DIRECT_TYPES = (FindingType.CONTRADICTION, FindingType.INCONSISTENCY)
+MATERIALITY_MISSING_NOTE = ("Критик принял замечание, но не привёл записи существенности (обязательство, область, последствие, "
+                            "зависящее место) ни в основном ответе, ни в дозапросе. Без неё замечание не считается "
+                            "подтверждённым: оно опубликовано как непроверенный кандидат для просмотра человеком.")
+NO_QUESTION_NOTE = ("Критик назвал это вопросом владельцу, но самого вопроса не сформулировал: опубликовано как необязательное "
+                    "улучшение.")
 NOT_MATERIAL_NOTE = ("Существенность не показана ({reason}). То, что детали в документе нет или формулировку можно уточнить, "
                      "само по себе не дефект требований: замечание опубликовано как необязательное улучшение.")
 OPTIONAL_NOTE = "По решению критика это необязательное улучшение: реализация и проверка заявленных обязательств от него не зависят."
@@ -312,10 +317,9 @@ def settle_materiality(document: Document, finding: Finding, wire: WireMateriali
                                          counter_evidence=finding.semantic.counter_evidence if finding.semantic else [])
         return
     if wire.disposition is Disposition.OPTIONAL_IMPROVEMENT:
-        finding.category = Category.RECOMMENDATION
-        finding.verification_notes.append(OPTIONAL_NOTE)
+        _as_improvement(finding, OPTIONAL_NOTE)
         return
-    direct = finding.origin is Origin.RULE or finding.type in DIRECT_TYPES
+    direct = finding.type in DIRECT_TYPES
     missing: list[str] = []
     if len(record.obligation) < 8:
         missing.append("не названо обязательство, которого касается замечание")
@@ -327,10 +331,26 @@ def settle_materiality(document: Document, finding: Finding, wire: WireMateriali
         missing.append("последствие не показано ни цитатой места, которое зависит от решения, ни двумя расходящимися прочтениями")
     record.established, record.reason = not missing, "; ".join(missing) or None
     if missing:
-        finding.category = Category.RECOMMENDATION
-        finding.verification_notes.append(NOT_MATERIAL_NOTE.format(reason=record.reason))
+        _as_improvement(finding, NOT_MATERIAL_NOTE.format(reason=record.reason))
     elif wire.disposition is Disposition.MATERIAL_QUESTION:
-        finding.category = Category.QUESTION
+        if finding.owner_question is None or len(finding.owner_question.question.strip()) < 10:
+            record.established, record.reason = False, "вопрос владельцу не сформулирован"
+            _as_improvement(finding, NO_QUESTION_NOTE)  # a question nobody can answer is not an owner question
+        else:
+            finding.category = Category.QUESTION
+    # a confirmed defect keeps the category its verdict set: the record never upgrades a recommendation to a defect
+
+
+def _as_improvement(finding: Finding, note: str) -> None:
+    """Stage 5О: an optional improvement states no requirement failure and asks the owner nothing — the fields that would
+    say otherwise leave with the category (the question is kept in the notes for the audit trail)."""
+    finding.category = Category.RECOMMENDATION
+    if finding.materiality is not None:
+        finding.materiality.blocking = False
+    if finding.owner_question is not None:
+        finding.verification_notes.append(f"Вопрос владельцу снят вместе с категорией: «{finding.owner_question.question}».")
+        finding.owner_question = None
+    finding.verification_notes.append(note)
 
 
 RETYPED_NOTE = ("Тип замечания изменён на «неоднозначность»: критик не подтвердил, что требования несовместимы, и "
@@ -427,7 +447,7 @@ def critique(client: StructuredClient, document: Document, requirements: list[Re
             for finding in batch:
                 _not_checked(finding, "Ответ критика по этой группе не получен или не прошёл проверку схемы.")
             continue
-        _apply(document, batch, wire)
+        _apply(document, batch, wire, strict=requires_record(client), final=False)
         for finding in batch:
             if finding.semantic is None:
                 _not_checked(finding, "Критик не вернул вердикт по этому кандидату.")
@@ -474,7 +494,7 @@ def _ask_omitted(client: StructuredClient, document: Document, requirements: lis
             continue
         for finding in chunk:
             finding.semantic = None
-        _apply(document, chunk, wire)
+        _apply(document, chunk, wire, strict=requires_record(client), final=True)
         for finding in chunk:
             if finding.semantic is None:
                 finding.semantic = saved[id(finding)]
@@ -643,7 +663,7 @@ def _reconcile(client: StructuredClient, document: Document, requirements: list[
     earlier = {member.candidate_id: member.semantic for member in members}
     for member in members:
         member.semantic = None
-    _apply(document, members, wire)
+    _apply(document, members, wire, strict=requires_record(client), final=True)
     missing = [member for member in members if member.semantic is None]
     unanswered = {member.candidate_id for member in missing}
     for member in missing:  # no new verdict: the earlier one stands, but a disagreement is not settled by silence
@@ -673,11 +693,26 @@ def _flags(prior: Impact | None, given: Impact | None, union: bool) -> Impact | 
     return Impact(**{name: bool(getattr(prior, name) or getattr(given, name)) for name in Impact.model_fields})
 
 
-def _apply(document: Document, batch: list[Finding], wire: WireCritique) -> None:
+def requires_record(client: StructuredClient) -> bool:
+    """Stage 5О: a live answer (and a replay of one) has to carry the materiality record of every accepted candidate.
+    Scripted answers of the offline provider (tests written before the protocol) are read as before."""
+    return getattr(client.provider, "mode", None) is not RunMode.MOCK
+
+
+def _apply(document: Document, batch: list[Finding], wire: WireCritique, strict: bool = False, final: bool = True) -> None:
     by_id = {finding.candidate_id: finding for finding in batch}
     for verdict in wire.verdicts:
         finding = by_id.get(verdict.candidate_id.strip())
         if finding is None or finding.semantic is not None:
+            continue
+        accepting = verdict.verdict in (CriticVerdict.SUPPORTED, CriticVerdict.REQUIRES_CLARIFICATION) or (
+            verdict.verdict in (CriticVerdict.CONTRADICTED_BY_SOURCE, CriticVerdict.INSUFFICIENT_EVIDENCE)
+            and bool(verdict.residual_ambiguity))
+        if strict and accepting and verdict.materiality is None:
+            # stage 5О: neither published as confirmed nor discarded. In the first answer the candidate is left without
+            # a verdict, so the existing bounded follow-up asks for it once more; after that it stays unverified.
+            if final:
+                _not_checked(finding, MATERIALITY_MISSING_NOTE)
             continue
         counter: list[Evidence] = [verify_evidence(document, item) for item in verdict.counter_evidence]
         verified_counter = [item for item in counter if item.verified]
@@ -735,6 +770,8 @@ def _apply(document: Document, batch: list[Finding], wire: WireCritique) -> None
             finding.semantic = SemanticCheck(verdict=SemanticVerdict.DUPLICATE, method="llm_critic", reasoning=reasoning,
                                              duplicate_of=(verdict.duplicate_of or "").strip() or None)
         if verdict.materiality is not None and finding.semantic.verdict in _ACCEPTED_SEMANTIC:
+            if finding.owner_question is None:  # the critic's question, when the candidate brought none of its own
+                _owner_question(finding, verdict)
             settle_materiality(document, finding, verdict.materiality, reasoning)
         if verdict.restatement is not None and finding.semantic.verdict in KEPT:
             restatement = without_labels(verdict.restatement, set(by_id))

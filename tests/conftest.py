@@ -172,8 +172,18 @@ def supporting_critic(prompt: str, verdicts: dict[str, dict] | None = None) -> d
     for candidate_id, heading in critic_candidates(prompt):
         answer = {"candidate_id": candidate_id, "verdict": "SUPPORTED", "category": "defect",
                   "reasoning": "Цитаты подтверждают утверждение; опровержения в документе нет.",
-                  "counter_evidence": [], "duplicate_of": None, "impact": CRITIC_IMPACT.get(heading, {}), "owner_question": None}
-        answer.update((verdicts or {}).get(heading, {}))
+                  "counter_evidence": [], "duplicate_of": None, "impact": CRITIC_IMPACT.get(heading, {}), "owner_question": None,
+                  # stage 5О: the scripted critic also shows why the claim is material (two diverging readings); a test
+                  # about the protocol itself overrides this record
+                  "materiality": {"obligation": "Обязательство процитированного требования",
+                                  "consequence": "Реализация и проверка процитированного требования дают разный наблюдаемый результат.",
+                                  "interpretations": ["Первое прочтение процитированного требования",
+                                                      "Второе прочтение процитированного требования"],
+                                  "blocking": False, "disposition": "confirmed_defect"}}
+        override = (verdicts or {}).get(heading, {})
+        answer.update(override)
+        if answer["verdict"] not in ("SUPPORTED", "REQUIRES_CLARIFICATION") and "materiality" not in override:
+            answer["materiality"] = None  # a refuting or duplicate verdict carries no materiality record
         answers.append(answer)
     return {"verdicts": answers}
 

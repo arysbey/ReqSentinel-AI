@@ -85,10 +85,14 @@ def demonstrated_blocker(finding: Finding, impact: Impact) -> bool:
     - a blocker: the materiality record is established, the critic marks it blocking, and the place of the document
       that cannot be implemented or verified without the missing decision is quoted and found in the source (one place
       is enough: it may be the very requirement the item is about).
-    An item without a materiality record (a result written before 5Н) can be critical only as a conflict."""
+    An item without a materiality record is never critical, unless a mechanical rule proved a conflict (stage 5О)."""
     record = finding.materiality
-    if impact.conflicting_obligations and finding.type in CONFLICT_TYPES and (record is None or record.established
-                                                                              or finding.origin is Origin.RULE):
+    # stage 5О: a missing record or a rule's origin does not stand in for the demonstration. A conflict the critic
+    # judged needs its established record; a conflict a mechanical rule proved from the text (no critic involved) is
+    # established by that rule.
+    mechanical = finding.origin is Origin.RULE and finding.semantic is not None and finding.semantic.method == "rule"
+    if impact.conflicting_obligations and finding.type in CONFLICT_TYPES and (
+            mechanical or (record is not None and record.established)):
         return True
     return bool(record is not None and record.established and record.blocking and record.depends_on
                 and record.disposition == "confirmed_defect" and impact.blocks_implementation)

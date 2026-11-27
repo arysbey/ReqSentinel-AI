@@ -23,7 +23,7 @@ OWN = "field_1"  # the quotation of the fixture requirement FR-1
 
 
 def _judged(tmp_path, kind: FindingType, materiality: dict | None, verdict: str = "SUPPORTED", impact: dict | None = None,
-            rule: bool = False):
+            rule: bool = False, owner_question: dict | None = None, strict: bool = False, final: bool = True):
     document = _document(tmp_path, 3)
     finding = _item(document, 1, title="Замечание к полю field_1", explanation="Для поля field_1 не указано нужное.")
     finding.type, finding.semantic = kind, None
@@ -33,8 +33,10 @@ def _judged(tmp_path, kind: FindingType, materiality: dict | None, verdict: str 
              "impact": impact or FACTS}
     if materiality is not None:
         entry["materiality"] = materiality
-    critic._apply(document, [finding], WireCritique.model_validate({"verdicts": [entry]}))
-    if finding.semantic.verdict in critic.KEPT:
+    if owner_question is not None:
+        entry["owner_question"] = owner_question
+    critic._apply(document, [finding], WireCritique.model_validate({"verdicts": [entry]}), strict=strict, final=final)
+    if finding.semantic is not None and finding.semantic.verdict in critic.KEPT:
         assign_severity(finding)
     return document, finding
 
@@ -112,10 +114,16 @@ def test_a_contradiction_needs_neither_a_dependent_place_nor_two_readings(tmp_pa
 
 
 def test_a_material_question_stays_a_question_only_when_its_basis_is_shown(tmp_path):
-    _, shown = _judged(tmp_path, FindingType.AMBIGUITY, _record(disposition="material_question", blocking=False))
+    question = {"question": "В каком формате хранится значение поля field_1?", "options": ["Целое число", "Строка"]}
+    _, shown = _judged(tmp_path, FindingType.AMBIGUITY, _record(disposition="material_question", blocking=False),
+                       owner_question=question)
     assert shown.category is Category.QUESTION and shown.materiality.established
-    _, bare = _judged(tmp_path, FindingType.AMBIGUITY, _record(disposition="material_question", depends_on=[], blocking=False))
-    assert bare.category is Category.RECOMMENDATION  # an unnecessary question is not published as a question
+    assert shown.owner_question.question == question["question"]
+    _, bare = _judged(tmp_path, FindingType.AMBIGUITY, _record(disposition="material_question", depends_on=[], blocking=False),
+                      owner_question=question)
+    assert bare.category is Category.RECOMMENDATION and bare.owner_question is None  # no basis: not a question either
+    _, unasked = _judged(tmp_path, FindingType.AMBIGUITY, _record(disposition="material_question", blocking=False))
+    assert unasked.category is Category.RECOMMENDATION  # stage 5О: a question nobody formulated is not an owner question
 
 
 # --------------------------------------------------------------------------- what is not published as a finding
@@ -126,6 +134,86 @@ def test_an_intentional_decision_or_a_refuted_claim_is_not_published(tmp_path, d
     _, finding = _judged(tmp_path, FindingType.INCONSISTENCY, _record(disposition=disposition))
     assert finding.semantic.verdict is SemanticVerdict.INSUFFICIENT_EVIDENCE  # rejected, with the critic's reason kept
     assert finding.semantic.reasoning.endswith("Проверено по документу.")
+
+
+def test_a_live_answer_that_accepts_without_the_record_is_asked_again_and_then_stays_unverified(tmp_path):
+    """Stage 5О: no bypass through a missing record. In the first answer the candidate is left without a verdict (the
+    existing bounded follow-up asks once more); after the follow-up it is published as an unverified candidate — neither
+    a confirmed defect nor discarded."""
+    _, first = _judged(tmp_path, FindingType.OMISSION, None, strict=True, final=False)
+    assert first.semantic is None  # goes to the follow-up request
+    _, last = _judged(tmp_path, FindingType.OMISSION, None, strict=True, final=True)
+    assert last.semantic.verdict is SemanticVerdict.NOT_CHECKED and "записи существенности" in last.semantic.reasoning
+    assert last.assurance.value == "unverified" and last.severity is not Severity.CRITICAL
+    _, refuted = _judged(tmp_path, FindingType.OMISSION, None, verdict="INSUFFICIENT_EVIDENCE", strict=True)
+    assert refuted.semantic.verdict is SemanticVerdict.INSUFFICIENT_EVIDENCE  # a refuting verdict needs no record
+
+
+@pytest.mark.parametrize("kind", [FindingType.TERMINOLOGY, FindingType.REDUNDANCY, FindingType.NOT_SINGULAR,
+                                  FindingType.NONCONFORMING, FindingType.DESIGN_CONSTRAINT, FindingType.INCORRECT])
+def test_a_type_label_does_not_exempt_a_claim_from_showing_what_depends_on_it(tmp_path, kind):
+    _, bare = _judged(tmp_path, kind, _record(depends_on=[], interpretations=[]))
+    assert bare.category is Category.RECOMMENDATION and not bare.materiality.established
+    _, shown = _judged(tmp_path, kind, _record(blocking=False))
+    assert shown.category is Category.DEFECT and shown.materiality.established
+
+
+def test_a_heuristic_rule_candidate_needs_the_basis_too_and_a_mechanical_rule_conflict_stays_critical(tmp_path):
+    from reqsentinel.models import Impact, SemanticCheck
+
+    _, heuristic = _judged(tmp_path, FindingType.AMBIGUITY, _record(depends_on=[], interpretations=[]), rule=True)
+    assert heuristic.category is Category.RECOMMENDATION  # the rule's origin is not a demonstration
+    document = _document(tmp_path, 3)
+    proven = _item(document, 1)
+    proven.type, proven.origin, proven.rule_id = FindingType.CONTRADICTION, Origin.RULE, "state.transition_conflict"
+    proven.semantic = SemanticCheck(verdict=SemanticVerdict.SUPPORTED, method="rule")
+    proven.impact_flags = Impact(conflicting_obligations=True, customer_or_money_impact=True, core_business_flow=True)
+    assign_severity(proven)
+    assert proven.severity is Severity.CRITICAL  # a conflict a mechanical rule proved from the text, no critic involved
+    proven.semantic = SemanticCheck(verdict=SemanticVerdict.SUPPORTED, method="llm_critic")
+    assign_severity(proven)
+    assert proven.severity is Severity.MAJOR  # judged by the critic without a record: the origin alone is not enough
+
+
+def test_an_optional_improvement_carries_no_owner_question_and_no_blocker(tmp_path):
+    question = {"question": "Нужно ли описывать формат поля field_1?", "options": ["Да", "Нет"]}
+    _, finding = _judged(tmp_path, FindingType.OMISSION, _record(disposition="optional_improvement"), owner_question=question)
+    assert finding.category is Category.RECOMMENDATION and finding.owner_question is None
+    assert not finding.materiality.blocking and finding.severity is Severity.INFO
+    assert any("Вопрос владельцу снят" in note for note in finding.verification_notes)  # kept for the audit trail
+
+
+def test_a_narrowing_that_removes_what_the_record_spoke_about_invalidates_the_record(tmp_path):
+    from reqsentinel.pipeline.narrowing import STALE_RECORD, narrow
+    from reqsentinel.pipeline.wire import WireRestatement
+
+    record = _record(obligation="Система хранит значение поля field_1 и уведомляет по e-mail",
+                     consequence="Без канала e-mail уведомление о поле field_1 нельзя отправить и проверить.")
+    document = _document(tmp_path, 3)
+    finding = _item(document, 1, title="Формат поля и канал уведомления не заданы",
+                    explanation="Не указан формат хранения значения поля field_1. Не указан канал e-mail уведомления.")
+    finding.type, finding.semantic = FindingType.OMISSION, None
+    entry = {"candidate_id": "C001", "verdict": "SUPPORTED", "category": "defect", "reasoning": "Часть про e-mail не доказана.",
+             "impact": FACTS, "materiality": record,
+             "restatement": {"title": "Формат поля не задан",
+                             "explanation": "Не указан формат хранения значения поля field_1.",
+                             "removed": ["Не указан канал e-mail уведомления."]}}
+    critic._apply(document, [finding], WireCritique.model_validate({"verdicts": [entry]}))
+    assign_severity(finding)
+    assert finding.explanation == "Не указан формат хранения значения поля field_1."  # the supported part is kept
+    assert not finding.materiality.established and not finding.materiality.blocking
+    assert finding.materiality.reason == STALE_RECORD and finding.severity is not Severity.CRITICAL
+    kept = _item(document, 2, title="Формат поля и канал уведомления не заданы",
+                 explanation="Не указан формат хранения значения поля field_2. Не указан канал e-mail уведомления.")
+    kept.type = FindingType.OMISSION
+    from reqsentinel.models import Materiality
+
+    kept.materiality = Materiality(obligation="Система хранит значение поля field_2",
+                                   consequence="Без формата значение поля нельзя сохранить и сравнить.",
+                                   disposition="confirmed_defect", established=True, blocking=True)
+    assert narrow(kept, WireRestatement(explanation="Не указан формат хранения значения поля field_2.",
+                                        removed=["Не указан канал e-mail уведомления."]), "критик", "Заметка.") is None
+    assert kept.materiality.established and kept.materiality.blocking  # the record never spoke about the removed part
 
 
 def test_a_rule_candidate_is_not_removed_by_a_disposition_without_a_quotation(tmp_path):

@@ -609,7 +609,30 @@ def narrow(finding: Finding, restatement: WireRestatement, by: str, note: str) -
                                       f"{note} Переформулировку модели программа не приняла ({refused_text}); из "
                                       "исходной формулировки вырезаны только части, названные проверкой.")
     consistent(finding)
+    recheck_materiality(finding)
     return None
+
+
+STALE_RECORD = ("запись существенности относилась к части формулировки, убранной при сужении; оставшаяся часть "
+                "существенной не показана")
+
+
+def recheck_materiality(finding: Finding) -> bool:
+    """Stage 5О: after a narrowing the materiality record is kept only if it does not speak about the removed part —
+    in its obligation, consequence, readings or the place it quotes as dependent. Otherwise it is invalidated (not
+    rewritten: code cannot re-judge it): the item stays published with what is left, but can no longer be critical or
+    count as shown-material. Returns whether the record was invalidated. One bounded check, no further model request."""
+    record, wording = finding.materiality, finding.original_wording
+    if record is None or wording is None or not wording.removed:
+        return False
+    kept = f"{finding.title} {finding.explanation}"
+    stated = " ".join([record.obligation, record.consequence, *record.interpretations])
+    quoted = " ".join(item.span.quote for item in record.depends_on if item.span is not None)
+    if not any(mentions(stated, part, kept) or mentions(quoted, part, kept) for part in wording.removed):
+        return False
+    record.established, record.blocking, record.reason = False, False, STALE_RECORD
+    finding.verification_notes.append(f"Существенность после сужения не подтверждена: {STALE_RECORD}.")
+    return True
 
 
 def flag_unconfirmed(finding: Finding, restatement: WireRestatement, reason: str) -> list[str]:

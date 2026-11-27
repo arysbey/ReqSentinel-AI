@@ -86,9 +86,11 @@ def test_a_blocking_omission_or_ambiguity_with_a_quoted_dependent_place_is_criti
         assert blocker.severity is Severity.CRITICAL, kind
     unrelated = _graded(_own(document, _item(document, 1), 2))  # two places, every flag, no materiality record
     assert unrelated.severity is Severity.MAJOR and UNDEMONSTRATED_CAP in unrelated.severity_basis
-    conflict = _graded(_item(document, 1), kind=FindingType.CONTRADICTION,
-                       flags={"conflicting_obligations": True, "customer_or_money_impact": True, "core_business_flow": True})
-    assert conflict.severity is Severity.CRITICAL  # a contradiction is shown by its own quotations
+    facts = {"conflicting_obligations": True, "customer_or_money_impact": True, "core_business_flow": True}
+    conflict = _graded(_item(document, 1), kind=FindingType.CONTRADICTION, flags=facts, material=True)
+    assert conflict.severity is Severity.CRITICAL  # a contradiction with an established record: shown by its quotations
+    unjudged = _graded(_item(document, 2), kind=FindingType.CONTRADICTION, flags=facts)
+    assert unjudged.severity is Severity.MAJOR  # stage 5О: the type label and the flags alone do not make it critical
 
 
 def test_untestable_only_harm_only_or_off_core_is_not_critical_even_at_two_places(tmp_path):
