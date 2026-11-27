@@ -343,8 +343,16 @@ def test_an_item_wholly_stated_by_another_is_merged_into_it(tmp_path):
     assert run.summary.candidates_merged == 1
 
 
+def _three_of_one_kind(document):
+    """`_three` with the last two items of one kind of defect: stage 5Р never lets a different kind cover an item, so the
+    guard this test is about (different requirements) is reached only by items of the same kind."""
+    items = _three(document)
+    items[2]["type"] = items[1]["type"]
+    return items
+
+
 def test_an_overlap_never_merges_items_about_different_requirements(tmp_path):
-    run = _review(tmp_path, _three, answer=lambda ids, places, prompt: {"overlaps": [
+    run = _review(tmp_path, _three_of_one_kind, answer=lambda ids, places, prompt: {"overlaps": [
         {"item": ids[C], "covered_by": [ids[B]], "remainder": None, "reasoning": "Оба про отклонение платежа."}]})
     assert _published(run, B) is not None and _published(run, C) is not None
     record = next(record for record in run.passes if record.id == "consolidate")
