@@ -57,13 +57,14 @@ def _run_eval():
 
 
 def _supported(finding, flags=CRITICAL_FLAGS, document=None):
-    if document is not None:  # a second place of the item's own: the heading block of the fixture document
-        from reqsentinel.models import Evidence, SourceSpan
+    if document is not None:  # stage 5Н: an established, blocking materiality record with a quotation of the source
+        from reqsentinel.models import Evidence, Materiality
 
-        heading = document.blocks[0]
-        span = SourceSpan(block_id=heading.id, quote=heading.text, location=heading.location(),
-                          line_start=heading.line_start, line_end=heading.line_end)
-        finding.evidence.append(Evidence(block_id=heading.id, claimed_quote=heading.text, verified=True, span=span))
+        own = finding.evidence[0]
+        finding.materiality = Materiality(
+            obligation="Формат хранения значения поля", consequence="Без формата значение нельзя ни сохранить, ни проверить.",
+            depends_on=[Evidence(block_id=own.block_id, claimed_quote=own.span.quote, verified=True, span=own.span)],
+            blocking=True, disposition="confirmed_defect", established=True)
     finding.semantic = SemanticCheck(verdict=SemanticVerdict.SUPPORTED, method="llm_critic", reasoning="Подтверждено.")
     finding.impact_flags = Impact(**flags)
     assign_severity(finding)
@@ -78,7 +79,12 @@ def _mixed(tmp_path, restate: bool):
     e-mail part is refuted, in a restatement code cannot accept (a new proposition) nor cut (the «поэтому…» clause
     depends on it), so the refuted part stays inseparably in the text."""
     verdict = {"reasoning": "Часть про e-mail опровергнута: PM-1 называет SMS. Исход платежа после истечения кода не задан.",
-               "impact": CRITICAL_FLAGS}
+               "impact": CRITICAL_FLAGS,
+               # stage 5Н: the critic's materiality record; the dependent place is found in the source by its text
+               "materiality": {"obligation": "Исход платежа после истечения кода",
+                               "consequence": "Платёж с истёкшим кодом нельзя ни провести, ни отклонить по тексту документа.",
+                               "depends_on": [{"block_id": "B999", "quote": "Платёж подтверждается одноразовым кодом из SMS"}],
+                               "blocking": True, "disposition": "confirmed_defect"}}
     if restate:
         verdict["restatement"] = {"title": "Канал кода", "explanation": "Код приходит только на номер владельца карты.",
                                   "removed": [WRONG]}

@@ -471,6 +471,11 @@ def _finding_card(run: AnalysisRun, finding: Finding) -> list[str]:
         "- **Доказательства из документа:**",
     ]
     lines += [f"  - {_quote(span)}" for span in finding.primary_spans]
+    record = finding.materiality
+    if record is not None and record.established:  # stage 5Н: why the item is material, as the critic showed and code checked
+        lines.append(f"- **Существенность:** обязательство — {_text(record.obligation)}; последствие — {_text(record.consequence)}")
+        lines += [f"  - зависит от решения: {_quote(item.span)}" for item in record.depends_on if item.span]
+        lines += [f"  - прочтение: {_text(reading)}" for reading in record.interpretations]
     if finding.inherited_spans:  # stage 5М: provenance of merged duplicates, shown apart from the proof of this claim
         lines.append("- **Места объединённых повторов** (перенесены для истории; утверждение этого замечания они не доказывают): "
                      + "; ".join(dict.fromkeys(span.location for span in finding.inherited_spans)))

@@ -28,22 +28,22 @@ Rule (also printed in the report):
 - stage 5И: neither is an item whose wording keeps a part the critic refuted or did not prove (`unconfirmed_parts`),
   nor one that code shortened itself after its impact facts were given: those facts describe the wording before the
   cut, and code does not re-judge them (no flag is invented or dropped). The cap is stated in the severity basis.
-Stage 5М (stage D: five of nine critical items were not defects by the annotation, and a control document without
-labelled defects was declared not ready). The impact facts are assertions of the critic; alone they no longer make an
-item critical. Critical needs a consequence the SOURCE demonstrates (`demonstrated_blocker`):
-- a conflict: the critic states conflicting obligations AND the item's own quotations stand at two different places; or
-- a blocker: the critic states that BOTH implementation and testing are blocked AND the item's own quotations stand at
-  two different places — the place where something is missing or unclear and another place of the document that
-  depends on it. A gap or an unclear word shown at one place only says that this place is incomplete, not that the
-  rest of the document cannot be built or verified without it: it is major at most, and the reason is printed.
+Stage 5Н (after stage D: five of nine critical items were not defects by the annotation, and a control document
+without labelled defects was declared not ready; the place count tried in 5М was neither sufficient nor necessary).
+The impact facts are assertions of the critic; alone they never make an item critical, and neither does a confidence
+value. Critical needs a consequence the SOURCE demonstrates (`demonstrated_blocker`):
+- a conflict: a contradiction or inconsistency whose own quotations are the conflicting statements, with the critic's
+  fact «conflicting obligations»; or
+- a blocker: an established materiality record (`models.Materiality`, filled by the critic and checked by code) that is
+  marked blocking and quotes the place of the document that cannot be implemented or verified without the missing
+  decision — one place is enough, and it may be the requirement the item is about.
 Customer or money impact and the core flow stay necessary, as before; they are never sufficient. The finder's own
-confidence has to be above the threshold (0.5), not at it. Quotations carried
-over from merged duplicates (`Finding.primary_spans`) do not count as a second place. Critical is not reserved for
-contradictions: an omission or an ambiguity that another place of the document depends on can be critical.
+confidence can only lower a severity (at or below 0.5), never establish one. Critical is not reserved for
+contradictions: an omission or an ambiguity with a demonstrated blocker is critical.
 """
 from __future__ import annotations
 
-from ..models import Category, Finding, Impact, SemanticVerdict, Severity, Verification
+from ..models import Category, Finding, FindingType, Impact, Origin, SemanticVerdict, Severity, Verification
 
 PROGRAM_CUT_MARK = "сокращено программой"  # narrowing.PROGRAM_CUT, without importing the narrowing module
 PARTIAL_CAP = ("часть утверждения критик счёл опровергнутой или не доказанной, а отделить её от формулировки не удалось "
@@ -51,8 +51,8 @@ PARTIAL_CAP = ("часть утверждения критик счёл опро
 STALE_CAP = ("формулировку сократила программа, а признаки последствий относятся к формулировке до сокращения и не "
              "перепроверялись — оставшаяся часть может не обосновывать критичность")
 UNDEMONSTRATED_CAP = ("блокирующее последствие названо критиком, но не показано самим документом: критичной считается "
-                      "проблема, у которой конфликт обязательств или блокировка и реализации, и проверки видны в двух "
-                      "разных местах документа (место пробела и место, которое от него зависит)")
+                      "либо противоречие обязательств, либо проблема, для которой критик процитировал место документа, "
+                      "которое нельзя реализовать или проверить без недостающего решения")
 
 LOW_CONFIDENCE = 0.5
 _FLAG_RU = {
@@ -73,28 +73,25 @@ def serious_consequence(impact: Impact) -> bool:
     return impact.customer_or_money_impact and (impact.conflicting_obligations or impact.blocks_implementation)
 
 
-def own_places(finding: Finding) -> int:
-    """Different places among the item's own quotations: different blocks, or line ranges of one block that do not
-    overlap (the definition of `verify.places` and of the independent audit; repeated here to keep this module free of
-    the verification module)."""
-    kept = []
-    for span in finding.primary_spans:
-        def same(other, span=span) -> bool:
-            if other.block_id != span.block_id:
-                return False
-            lines = (span.line_start, span.line_end, other.line_start, other.line_end)
-            return None in lines or not (span.line_end < other.line_start or other.line_end < span.line_start)
-
-        if not any(same(other) for other in kept):
-            kept.append(span)
-    return len(kept)
+CONFLICT_TYPES = (FindingType.CONTRADICTION, FindingType.INCONSISTENCY)
 
 
 def demonstrated_blocker(finding: Finding, impact: Impact) -> bool:
-    """Stage 5М: whether the source itself shows the blocking consequence (see the module text)."""
-    if own_places(finding) < 2:
-        return False
-    return bool(impact.conflicting_obligations or (impact.blocks_implementation and impact.blocks_testing))
+    """Stage 5Н (replaces the place count of 5М: two places are neither sufficient nor necessary). A consequence is
+    demonstrated in one of two ways, and never by impact flags or a confidence value alone:
+    - a conflict: the item is a contradiction or inconsistency — its own quotations are the conflicting statements,
+      wherever they stand — the critic states conflicting obligations, and the materiality record, when there is one,
+      does not withdraw it;
+    - a blocker: the materiality record is established, the critic marks it blocking, and the place of the document
+      that cannot be implemented or verified without the missing decision is quoted and found in the source (one place
+      is enough: it may be the very requirement the item is about).
+    An item without a materiality record (a result written before 5Н) can be critical only as a conflict."""
+    record = finding.materiality
+    if impact.conflicting_obligations and finding.type in CONFLICT_TYPES and (record is None or record.established
+                                                                              or finding.origin is Origin.RULE):
+        return True
+    return bool(record is not None and record.established and record.blocking and record.depends_on
+                and record.disposition == "confirmed_defect" and impact.blocks_implementation)
 
 
 def assign_severity(finding: Finding) -> None:

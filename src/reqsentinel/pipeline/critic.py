@@ -41,6 +41,7 @@ from ..models import (
     Finding,
     FindingType,
     Impact,
+    Materiality,
     Origin,
     OwnerQuestion,
     Requirement,
@@ -52,7 +53,7 @@ from ..textnorm import shorten
 from .narrowing import TWO_PLACES, flag_disputed, flag_unconfirmed, narrow, without_labels
 from .prompts import CRITIC_SYSTEM, _inert, critic_prompt, inert_line, reconcile_prompt
 from .verify import PAIR_TYPES, absorb, verify_evidence
-from .wire import CriticVerdict, WireCritique
+from .wire import CriticVerdict, Disposition, WireCritique, WireMateriality
 
 CRITIC_BATCH = 12
 RECONCILE_LIMIT = 16  # candidates in the single reconciliation call; the rest is settled conservatively and disclosed
@@ -274,6 +275,64 @@ NARROWED_NOTE = ("Формулировка сокращена по итогам 
 RULE_KEPT_NOTE = ("Замечание составлено детерминированным правилом по тексту документа. Критик счёл его недоказанным, но не "
                   "привёл текста из другого места документа, который бы его опровергал, поэтому оно не отклонено, а "
                   "передано владельцу документа как вопрос.")
+# Stage 5Н, the materiality protocol. Types whose violation is shown by the quoted text itself: no dependent place and
+# no pair of readings is asked of them (a contradiction is its two statements; a non-singular requirement is itself).
+DIRECT_TYPES = (FindingType.CONTRADICTION, FindingType.INCONSISTENCY, FindingType.INCORRECT, FindingType.INFEASIBLE,
+                FindingType.NONCONFORMING, FindingType.NOT_SINGULAR, FindingType.REDUNDANCY, FindingType.TERMINOLOGY,
+                FindingType.DESIGN_CONSTRAINT, FindingType.UNNECESSARY)
+NOT_MATERIAL_NOTE = ("Существенность не показана ({reason}). То, что детали в документе нет или формулировку можно уточнить, "
+                     "само по себе не дефект требований: замечание опубликовано как необязательное улучшение.")
+OPTIONAL_NOTE = "По решению критика это необязательное улучшение: реализация и проверка заявленных обязательств от него не зависят."
+WITHDRAWN_NOTE = {
+    Disposition.VALID_DESIGN_DECISION: "Критик установил, что это намеренное и допустимое решение документа:",
+    Disposition.REFUTED: "Проверка существенности: утверждение опровергнуто документом:",
+    Disposition.INSUFFICIENT_EVIDENCE: "Проверка существенности: цитаты не показывают нарушенного обязательства:",
+}
+
+
+def settle_materiality(document: Document, finding: Finding, wire: WireMateriality, reasoning: str) -> None:
+    """Stage 5Н: apply the critic's materiality record to a candidate its verdict accepted. Code keeps only what it can
+    check: the dependent place has to be a quotation of the document, and a claim of absence or vagueness is a defect
+    (or a material question) only when the record names the obligation, is in scope, states a concrete consequence and
+    shows it — by the place of the document that depends on the missing decision, or by two readings that diverge.
+    Anything less is an optional improvement, not a question: an unnecessary question is noise too."""
+    depends = [verify_evidence(document, item) for item in wire.depends_on]
+    readings = list(dict.fromkeys(" ".join(item.split()) for item in wire.interpretations if len(item.split()) >= 2))
+    record = Materiality(obligation=" ".join(wire.obligation.split()), in_scope=wire.in_scope,
+                         consequence=" ".join(wire.consequence.split()), depends_on=[item for item in depends if item.verified],
+                         interpretations=readings, blocking=wire.blocking, disposition=wire.disposition.value)
+    finding.materiality = record
+    if wire.disposition in WITHDRAWN_NOTE:
+        if finding.origin is Origin.RULE:  # a rule matched the text: only a quotation removes it (stage 5М)
+            finding.category = Category.QUESTION
+            record.reason = "критик считает замечание правила несущественным, но контрдоказательства не привёл"
+            return
+        finding.semantic = SemanticCheck(verdict=SemanticVerdict.INSUFFICIENT_EVIDENCE, method="llm_critic",
+                                         reasoning=f"{WITHDRAWN_NOTE[wire.disposition]} {reasoning}",
+                                         counter_evidence=finding.semantic.counter_evidence if finding.semantic else [])
+        return
+    if wire.disposition is Disposition.OPTIONAL_IMPROVEMENT:
+        finding.category = Category.RECOMMENDATION
+        finding.verification_notes.append(OPTIONAL_NOTE)
+        return
+    direct = finding.origin is Origin.RULE or finding.type in DIRECT_TYPES
+    missing: list[str] = []
+    if len(record.obligation) < 8:
+        missing.append("не названо обязательство, которого касается замечание")
+    if not record.in_scope:
+        missing.append("вопрос лежит вне заявленной области документа")
+    if len(record.consequence) < 15:
+        missing.append("не названо конкретное последствие")
+    if not direct and not record.depends_on and len(record.interpretations) < 2:
+        missing.append("последствие не показано ни цитатой места, которое зависит от решения, ни двумя расходящимися прочтениями")
+    record.established, record.reason = not missing, "; ".join(missing) or None
+    if missing:
+        finding.category = Category.RECOMMENDATION
+        finding.verification_notes.append(NOT_MATERIAL_NOTE.format(reason=record.reason))
+    elif wire.disposition is Disposition.MATERIAL_QUESTION:
+        finding.category = Category.QUESTION
+
+
 RETYPED_NOTE = ("Тип замечания изменён на «неоднозначность»: критик не подтвердил, что требования несовместимы, и "
                 "сократил формулировку; остаётся вопрос о том, как эти требования сочетаются.")
 REFUSED_NOTE = ("Критик счёл часть утверждения опровергнутой или не доказанной, но его переформулировку программа не "
@@ -675,6 +734,8 @@ def _apply(document: Document, batch: list[Finding], wire: WireCritique) -> None
         else:  # DUPLICATE: tentative until _resolve_duplicates has seen every batch
             finding.semantic = SemanticCheck(verdict=SemanticVerdict.DUPLICATE, method="llm_critic", reasoning=reasoning,
                                              duplicate_of=(verdict.duplicate_of or "").strip() or None)
+        if verdict.materiality is not None and finding.semantic.verdict in _ACCEPTED_SEMANTIC:
+            settle_materiality(document, finding, verdict.materiality, reasoning)
         if verdict.restatement is not None and finding.semantic.verdict in KEPT:
             restatement = without_labels(verdict.restatement, set(by_id))
             refused = narrow(finding, restatement, "критик", NARROWED_NOTE)  # the reasoning is no source of facts (5З)
@@ -692,3 +753,4 @@ def _apply(document: Document, batch: list[Finding], wire: WireCritique) -> None
 
 
 KEPT = (SemanticVerdict.SUPPORTED, SemanticVerdict.REQUIRES_CLARIFICATION, SemanticVerdict.NOT_CHECKED)
+_ACCEPTED_SEMANTIC = (SemanticVerdict.SUPPORTED, SemanticVerdict.REQUIRES_CLARIFICATION)

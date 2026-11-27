@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 
 from reqsentinel.llm.mock import MockProvider
-from reqsentinel.models import AnalysisRun, Category, Severity
+from reqsentinel.models import AnalysisRun, Category, FindingType, Severity
 from reqsentinel.pipeline.decide import consequence_weight
 from reqsentinel.pipeline.run import analyse
 from reqsentinel.pipeline.severity import assign_severity
@@ -237,7 +237,8 @@ def test_a_scope_link_to_an_unknown_place_or_item_is_ignored(tmp_path):
 def test_an_edge_condition_does_not_lower_serious_harm():
     """Before (5Д): a conflict that sends a customer the wrong amount was major because it 'occurs only at a threshold'."""
     serious = _proven({"conflicting_obligations": True, "customer_or_money_impact": True, "core_business_flow": True,
-                       "boundary_only": True}, places=2)  # stage 5М: a conflict is shown by two places
+                       "boundary_only": True}, places=2)
+    serious.type = FindingType.CONTRADICTION  # stage 5Н: a conflict is critical as a conflict, not by its flags alone
     assign_severity(serious)
     assert serious.severity is Severity.CRITICAL
     untestable = _proven({"blocks_testing": True, "customer_or_money_impact": True, "core_business_flow": True,

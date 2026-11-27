@@ -50,8 +50,16 @@ def _own(document, finding, number: int):
     return finding
 
 
-def _graded(finding, flags=GENERIC, kind: FindingType = FindingType.OMISSION):
+def _graded(finding, flags=GENERIC, kind: FindingType = FindingType.OMISSION, material: bool = False):
     finding.type = kind
+    if material:  # stage 5Н: an established, blocking materiality record whose dependent place is a quotation of the source
+        from reqsentinel.models import Materiality
+
+        own = finding.evidence[0]
+        finding.materiality = Materiality(
+            obligation="Формат хранения значения поля", consequence="Без формата значение нельзя ни сохранить, ни проверить.",
+            depends_on=[Evidence(block_id=own.block_id, claimed_quote=own.span.quote, verified=True, span=own.span)],
+            blocking=True, disposition="confirmed_defect", established=True)
     finding.semantic = SemanticCheck(verdict=SemanticVerdict.SUPPORTED, method="llm_critic", reasoning="Подтверждено.")
     finding.impact_flags = Impact(**flags)
     finding.confidence = 0.9
@@ -69,37 +77,41 @@ def test_generic_impact_facts_do_not_make_a_gap_shown_at_one_place_critical(tmp_
     assert gap.impact_flags == Impact(**GENERIC)  # no fact is dropped or invented: only the rule changed
 
 
-def test_a_blocking_omission_or_ambiguity_shown_at_two_places_is_still_critical(tmp_path):
+def test_a_blocking_omission_or_ambiguity_with_a_quoted_dependent_place_is_critical_at_one_place(tmp_path):
+    """Stage 5Н: one place is enough when the materiality record shows what depends on the missing decision; two
+    unrelated places without such a record are not (the 5М place count is gone)."""
     document = _document(tmp_path, 3)
     for kind in (FindingType.OMISSION, FindingType.AMBIGUITY, FindingType.INCOMPLETE):  # not reserved for contradictions
-        blocker = _graded(_own(document, _item(document, 1), 2), kind=kind)
+        blocker = _graded(_item(document, 1), kind=kind, material=True)
         assert blocker.severity is Severity.CRITICAL, kind
-    conflict = _graded(_own(document, _item(document, 1), 2), kind=FindingType.CONTRADICTION,
+    unrelated = _graded(_own(document, _item(document, 1), 2))  # two places, every flag, no materiality record
+    assert unrelated.severity is Severity.MAJOR and UNDEMONSTRATED_CAP in unrelated.severity_basis
+    conflict = _graded(_item(document, 1), kind=FindingType.CONTRADICTION,
                        flags={"conflicting_obligations": True, "customer_or_money_impact": True, "core_business_flow": True})
-    assert conflict.severity is Severity.CRITICAL
+    assert conflict.severity is Severity.CRITICAL  # a contradiction is shown by its own quotations
 
 
 def test_untestable_only_harm_only_or_off_core_is_not_critical_even_at_two_places(tmp_path):
     document = _document(tmp_path, 3)
     for flags in ({"blocks_testing": True, "customer_or_money_impact": True, "core_business_flow": True},
-                  {"blocks_implementation": True, "customer_or_money_impact": True, "core_business_flow": True},
                   {"customer_or_money_impact": True, "core_business_flow": True},
                   {"blocks_implementation": True, "blocks_testing": True, "customer_or_money_impact": True}):
-        item = _graded(_own(document, _item(document, 1), 2), flags=flags)
+        item = _graded(_own(document, _item(document, 1), 2), flags=flags, material=True)
         assert item.severity is not Severity.CRITICAL, flags
 
 
 def test_an_item_its_own_finder_rates_at_the_threshold_is_not_critical(tmp_path):
     document = _document(tmp_path, 3)
-    unsure = _own(document, _item(document, 1), 2)
-    _graded(unsure)
-    assert unsure.severity is Severity.CRITICAL  # confidence 0.9
+    unsure = _graded(_item(document, 1), material=True)
+    assert unsure.severity is Severity.CRITICAL  # confidence 0.9, and the blocker is shown by the source
     unsure.confidence = 0.5
     assign_severity(unsure)
-    assert unsure.severity is Severity.MAJOR and "низкую уверенность" in unsure.severity_basis
-    unsure.confidence = 0.51
-    assign_severity(unsure)
-    assert unsure.severity is Severity.CRITICAL
+    assert unsure.severity is Severity.MAJOR and "низкую уверенность" in unsure.severity_basis  # confidence only lowers
+    bare = _graded(_item(document, 2))  # stage 5Н: neither 0.99 nor a missing confidence stands in for evidence
+    for value in (0.99, None):
+        bare.confidence = value
+        assign_severity(bare)
+        assert bare.severity is Severity.MAJOR, value
 
 
 def test_a_quotation_inherited_from_a_merged_duplicate_is_not_a_second_place(tmp_path):
@@ -130,7 +142,7 @@ def test_a_document_with_only_single_place_gaps_is_not_declared_not_ready(tmp_pa
 
 def test_a_document_with_a_demonstrated_blocker_is_still_not_ready(tmp_path):
     document = _document(tmp_path, 4)
-    blocker = _graded(_own(document, _item(document, 1), 2))
+    blocker = _graded(_item(document, 1), material=True)
     gap = _graded(_item(document, 3))
     decision = decide(_decision_run(*_numbered(blocker, gap)))
     assert blocker.severity is Severity.CRITICAL and decision.verdict is Readiness.NOT_READY

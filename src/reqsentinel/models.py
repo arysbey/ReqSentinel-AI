@@ -292,6 +292,22 @@ class Evidence(BaseModel):
                                   "of a duplicate, not proof of the published claim; None for the item's own quotations.")
 
 
+class Materiality(BaseModel):
+    """Stage 5Н: the critic's materiality record of an accepted claim, as code checked it. `depends_on` holds only
+    quotations found in the source; `established` is code's decision that the record contains what the protocol
+    requires (an obligation, the scope, a concrete consequence and — for a claim of absence or vagueness — the place
+    that depends on it or two diverging readings); `reason` says what is missing otherwise."""
+    obligation: str = ""
+    in_scope: bool = True
+    consequence: str = ""
+    depends_on: list[Evidence] = Field(default_factory=list)
+    interpretations: list[str] = Field(default_factory=list)
+    blocking: bool = False
+    disposition: str = ""
+    established: bool = False
+    reason: str | None = None
+
+
 class OwnerQuestion(BaseModel):
     question: str
     why_it_matters: str | None = None
@@ -344,6 +360,7 @@ class Finding(BaseModel):
     origin: Origin = Origin.LLM
     verification: Verification = Verification.REJECTED
     verification_notes: list[str] = Field(default_factory=list)
+    materiality: Materiality | None = None  # stage 5Н: None — not assessed (rule findings, results written before 5Н)
     duplicate: bool = Field(default=False, description="Rejected only because the same claim is already published.")
     category: Category = Category.DEFECT
     semantic: SemanticCheck | None = None
@@ -378,8 +395,9 @@ class Finding(BaseModel):
         """Stage 5М: the quotations that prove the published claim — the item's own. Quotations carried over from merged
         duplicates (`Evidence.inherited_from`) stay in the result as provenance but are not shown or counted as proof:
         accumulated, they made one claim cite four unrelated places (stage D, the only miss of the pipeline)."""
-        own = [item.span for item in self.evidence if item.verified and item.span and item.inherited_from is None]
-        return own or self.verified_spans
+        # stage 5Н: no fallback to inherited quotations — an item whose own quotations are gone shows none as proof.
+        # Results written before 5М have no `inherited_from` at all, so every quotation of theirs is the item's own.
+        return [item.span for item in self.evidence if item.verified and item.span and item.inherited_from is None]
 
     @property
     def inherited_spans(self) -> list[SourceSpan]:
