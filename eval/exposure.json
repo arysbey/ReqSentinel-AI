@@ -1,0 +1,11 @@
+{
+  "note": "Stage 5З classification (eval/EXPOSURE.md, item 6). Read by eval/protocol_v2.py; contains no label content.",
+  "potentially_exposed": [
+    {"document": "heldout/bill-payments-en", "reason": "sent to the model in stage D (EXPOSURE.md, item 1); archives with its labels were uploaded to an external reviewer (item 6)"},
+    {"document": "heldout/card-lifecycle", "reason": "archives with its labels were uploaded to an external reviewer; inspection of the labels cannot be ruled out (EXPOSURE.md, item 6)"},
+    {"document": "heldout/deposit-interest", "reason": "archives with its labels were uploaded to an external reviewer; inspection of the labels cannot be ruled out (EXPOSURE.md, item 6)"},
+    {"document": "heldout/kyc-onboarding", "reason": "archives with its labels were uploaded to an external reviewer; inspection of the labels cannot be ruled out (EXPOSURE.md, item 6)"},
+    {"document": "heldout/qr-acquiring", "reason": "archives with its labels were uploaded to an external reviewer; inspection of the labels cannot be ruled out (EXPOSURE.md, item 6)"},
+    {"document": "heldout/warehouse-shipments", "reason": "archives with its labels were uploaded to an external reviewer; inspection of the labels cannot be ruled out (EXPOSURE.md, item 6)"}
+  ]
+}

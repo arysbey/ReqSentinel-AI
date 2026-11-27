@@ -48,7 +48,7 @@ from ..models import (
     SourceSpan,
 )
 from ..textnorm import shorten
-from .narrowing import narrow, without_labels
+from .narrowing import flag_unconfirmed, narrow, without_labels
 from .prompts import CRITIC_SYSTEM, _inert, critic_prompt, inert_line, reconcile_prompt
 from .verify import PAIR_TYPES, absorb, verify_evidence
 from .wire import CriticVerdict, WireCritique
@@ -271,7 +271,9 @@ NARROWED_NOTE = ("Формулировка сокращена по итогам 
                  "утверждения убрана (что именно — в строке семантической проверки; исходная формулировка сохранена в "
                  "JSON-результате, поле original_wording).")
 REFUSED_NOTE = ("Критик счёл часть утверждения опровергнутой или не доказанной, но его переформулировку программа не "
-                "приняла ({reason}); опубликована исходная формулировка — что именно критик оспорил, сказано в строке "
+                "приняла ({reason}) и не нашла в формулировке дословно названной убранной части, поэтому не может ни "
+                "вырезать, ни пометить её: опубликована исходная формулировка целиком, включая оспоренную часть. "
+                "Подтверждённой критиком эту часть считать нельзя — что именно он оспорил, сказано в строке "
                 "семантической проверки.")
 
 
@@ -658,9 +660,9 @@ def _apply(document: Document, batch: list[Finding], wire: WireCritique) -> None
             finding.semantic = SemanticCheck(verdict=SemanticVerdict.DUPLICATE, method="llm_critic", reasoning=reasoning,
                                              duplicate_of=(verdict.duplicate_of or "").strip() or None)
         if verdict.restatement is not None and finding.semantic.verdict in KEPT:
-            context = " ".join([reasoning, *(item.span.quote for item in verified_counter if item.span is not None)])
-            refused = narrow(finding, without_labels(verdict.restatement, set(by_id)), "критик", NARROWED_NOTE, context)
-            if refused:
+            restatement = without_labels(verdict.restatement, set(by_id))
+            refused = narrow(finding, restatement, "критик", NARROWED_NOTE)  # the reasoning is no source of facts (5З)
+            if refused and not flag_unconfirmed(finding, restatement, refused):
                 finding.verification_notes.append(REFUSED_NOTE.format(reason=refused))
 
 

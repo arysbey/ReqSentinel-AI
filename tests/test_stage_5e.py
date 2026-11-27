@@ -84,6 +84,9 @@ WRONG = "Код приходит по e-mail, а не по SMS"
 EXPIRY = ("Не указано, что происходит с платежом после истечения кода. " + WRONG
           + ", поэтому подтверждение невозможно проверить.")
 KEPT = "Не указано, что происходит с платежом после истечения кода."
+# Stage 5З: a restated title is accepted only as a deletion of the current title or claim (the 5Е fixture paraphrased
+# it as «Исход платежа после истечения кода не определён»; see test_stage_5z for what happens to a paraphrase).
+NARROWED_TITLE = "Истечение кода не определено"
 
 
 def _expiry(document):
@@ -100,10 +103,10 @@ def test_the_critic_narrows_a_claim_whose_part_the_document_refutes(tmp_path):
         "Истечение кода и канал SMS не определены": {
             "reasoning": "Часть про e-mail опровергнута: PM-1 называет SMS. Исход платежа после истечения кода не задан.",
             "impact": {"blocks_testing": True},
-            "restatement": {"title": "Исход платежа после истечения кода не определён", "explanation": KEPT}}})
+            "restatement": {"title": NARROWED_TITLE, "explanation": KEPT}}})
     assert "consequence: Последствие." in seen["critic_01"]  # the critic sees the consequence it may have to restate
     assert "restatement" in seen["critic_01"]
-    finding = _published(run, "Исход платежа после истечения кода не определён")
+    finding = _published(run, NARROWED_TITLE)
     assert finding is not None and finding.explanation == KEPT
     assert finding.original_wording is not None and finding.original_wording.explanation == EXPIRY
     assert finding.original_wording.title == "Истечение кода и канал SMS не определены"
@@ -297,6 +300,7 @@ def test_a_rejected_candidate_stays_in_the_rejection_list(tmp_path):
 # --------------------------------------------------------------------------- 5. partial overlaps
 
 DISTINCT = "Не сказано, с какого момента считаются 3 минуты."
+DISTINCT_TITLE = "Срок кода не согласован"  # a deletion of the title (5Е fixture: «Начало срока действия кода не определено»)
 COMBINED = DISTINCT[:-1] + ", и не сказано, что происходит с платежом после истечения кода."
 
 
@@ -315,9 +319,9 @@ def test_an_item_that_repeats_part_of_another_keeps_only_its_distinct_part(tmp_p
     seen: dict = {}
     run = _review(tmp_path, _three_full, seen=seen, answer=lambda ids, places, prompt: {"overlaps": [
         {"item": ids[A], "covered_by": [ids[B]], "reasoning": "Исход после истечения кода описан во втором замечании.",
-         "remainder": {"title": "Начало срока действия кода не определено", "explanation": DISTINCT,
+         "remainder": {"title": DISTINCT_TITLE, "explanation": DISTINCT,
                        "removed": ["не сказано, что происходит с платежом после истечения кода"]}}]})
-    narrowed, cover = _published(run, "Начало срока действия кода не определено"), _published(run, B)
+    narrowed, cover = _published(run, DISTINCT_TITLE), _published(run, B)
     assert narrowed is not None and cover is not None and narrowed.explanation == DISTINCT
     assert "covered_by" in seen["consolidate_restate"] and "<document>" not in seen["consolidate_restate"]
     assert narrowed.original_wording.title == A and narrowed.original_wording.narrowed_by == ["проверка повторов"]
@@ -362,10 +366,10 @@ def test_an_overlap_never_folds_a_defect_into_a_question(tmp_path):
 def test_a_shared_part_is_never_removed_from_both_items(tmp_path):
     run = _review(tmp_path, _three_full, answer=lambda ids, places, prompt: {"overlaps": [
         {"item": ids[A], "covered_by": [ids[B]], "reasoning": "Общая часть — истечение кода.",
-         "remainder": {"title": "Начало срока действия кода не определено", "explanation": DISTINCT}},
+         "remainder": {"title": DISTINCT_TITLE, "explanation": DISTINCT}},
         {"item": ids[B], "covered_by": [ids[A]], "reasoning": "Общая часть — истечение кода.",
          "remainder": {"title": "Повторная отправка кода не описана",
                        "explanation": "Не описана повторная отправка кода."}}]})
     cover = _published(run, B)
     assert cover is not None and cover.original_wording is None  # it states the shared part, so it stays whole
-    assert _published(run, "Начало срока действия кода не определено") is not None
+    assert _published(run, DISTINCT_TITLE) is not None

@@ -10,6 +10,11 @@ predictions, otherwise no score is written. A run whose manifest does not record
 cannot establish a paired comparison and is refused too.
 
 Scoring itself is `score.score_run` unchanged: this entry point only refuses or delegates.
+
+Superseded by protocol v2 (`eval/protocol_v2.py`, stage 5З), which also requires the declared document set and
+reports every (system, document) cell with explicit denominators. Kept unchanged so that 5Ж results can be
+reproduced; its `score.json` carries no protocol stamp, and `eval/export_summary.py` does not accept it for a new
+comparative claim.
 """
 from __future__ import annotations
 
@@ -51,6 +56,7 @@ def main() -> int:
         print(__doc__)
         return 2
     folder = Path(sys.argv[1])
+    print("ВНИМАНИЕ: eval/paired.py — исторический вход этапа 5Ж; для новых оценок — eval/protocol_v2.py.", file=sys.stderr)
     result = score_paired(folder)
     (folder / "score.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     (folder / "score.md").write_text(score.render(result, folder), encoding="utf-8")

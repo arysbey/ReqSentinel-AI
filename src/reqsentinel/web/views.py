@@ -46,6 +46,8 @@ def graph_view(run: AnalysisRun) -> dict:
     edges, groups = [], []
     for rejected, findings in ((False, run.findings), (True, run.rejected_findings)):
         for finding in findings:
+            if finding.hypothesis_of is not None:  # an unverified hypothesis is not a relation between requirements
+                continue
             named = [requirement_id for requirement_id in dict.fromkeys(finding.requirement_ids) if requirement_id in requirement_ids]
             if len(named) == 2:
                 edges.append(_edge_from_finding(finding, named[0], named[1], rejected))

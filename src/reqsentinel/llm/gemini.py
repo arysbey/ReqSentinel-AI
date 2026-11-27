@@ -22,12 +22,13 @@ from ..errors import (
     LLMAccessLost,
     LLMError,
     LLMOutputError,
+    LLMOutputTruncated,
     LLMQuotaError,
     LLMUnavailable,
     ReqSentinelError,
 )
 from ..models import RunMode
-from .base import RawResponse
+from .base import RawResponse, answer_shape
 from .budget import AttemptLog, Budget, estimate_tokens
 
 API_ROOT = "https://generativelanguage.googleapis.com/v1beta"
@@ -192,10 +193,15 @@ class GeminiProvider:
         parts = (candidate.get("content") or {}).get("parts") or []
         text = "".join(part.get("text", "") for part in parts if not part.get("thought"))
         if finish == "MAX_TOKENS":
-            raise LLMOutputError(
-                f"Ответ модели на этапе «{stage}» обрезан по лимиту длины.",
-                "Увеличьте REQSENTINEL_MAX_OUTPUT_TOKENS или уменьшите REQSENTINEL_REVIEW_BATCH.",
+            limit = getattr(self, "_limit", self._settings.max_output_tokens)
+            error = LLMOutputTruncated(
+                f"Ответ модели на этапе «{stage}» обрезан по лимиту длины (maxOutputTokens {limit}; в лимит входят и "
+                "размышления модели).",
+                "Форма обрезанного ответа записана в diagnostics вызова (без текста ответа). Этапы со своим лимитом "
+                "делят работу на части сами; для остальных — REQSENTINEL_MAX_OUTPUT_TOKENS или REQSENTINEL_REVIEW_BATCH.",
             )
+            error.diagnostics = _cut_diagnostics(data, text, limit)  # type: ignore[attr-defined]
+            raise error
         if finish not in (None, "STOP") and not text:
             raise LLMError(f"Модель завершила ответ с причиной {finish} на этапе «{stage}».", "Повторите запуск.")
         usage = data.get("usageMetadata") or {}
@@ -276,3 +282,19 @@ def _retry_delay(details: list) -> float | None:
             if match:
                 return float(match.group(1))
     return None
+
+
+def _count(value) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _cut_diagnostics(data: dict, text: str, limit: int) -> dict:
+    """The same safe keys the Anthropic adapter records for a cut answer (stage 5З): no answer or thinking text, only the
+    normalised stop reason, the limit, the provider's usage and the answer's shape. Output tokens include thinking, as
+    the limit does."""
+    usage = data.get("usageMetadata") or {}
+    candidates, thoughts = _count(usage.get("candidatesTokenCount")), _count(usage.get("thoughtsTokenCount"))
+    output = None if candidates is None and thoughts is None else (candidates or 0) + (thoughts or 0)
+    return {"stop_reason": "max_tokens", "provider_reason": "MAX_TOKENS", "max_tokens": limit,
+            "input_tokens": _count(usage.get("promptTokenCount")), "output_tokens": output, "thinking_tokens": thoughts,
+            "answer": answer_shape(text)}

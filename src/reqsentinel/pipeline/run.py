@@ -34,6 +34,7 @@ from ..models import (
     CostSummary,
     CriterionAssessment,
     Document,
+    Finding,
     PassStatus,
     RunMode,
     RunPassport,
@@ -365,6 +366,7 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
                                           f"{swept} (поля, повторявшие убранную часть, убраны).")
     run.findings = order_and_number(document, published)
     run.rejected_findings = [*rejected, *duplicates, *refuted, *consolidation.merged, *late_duplicates]
+    run.rejected_findings += hypotheses([*run.findings, *run.rejected_findings])
     for number, finding in enumerate(run.rejected_findings, start=1):
         finding.id = f"X-{number:03d}"
     _link_merged_duplicates(run)
@@ -406,6 +408,32 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
         progress(f"ВНИМАНИЕ: не записано файлов трассировки: {len(client.trace_problems)} ({'; '.join(client.trace_problems[:3])}). "
                  "Анализ выполнен, но такой прогон нельзя проверить по трассам и сдать как итоговый.")
     return run
+
+
+HYPOTHESIS_NOTE = ("Гипотеза проверки, не опубликована: новое утверждение, которого нет в формулировке замечания "
+                   "{source}, — проверка написала его, сокращая это замечание. Как часть замечания программа его не "
+                   "приняла, отдельной семантической проверки оно не проходило; цитаты — те же, что у замечания {source}, "
+                   "с них начинается проверка человеком.")
+
+
+def hypotheses(findings: list[Finding]) -> list[Finding]:
+    """Stage 5З: a new proposition a check wrote while restating a finding (`proposed_claims`) is never published as
+    part of it. Each one is listed among the rejected candidates as an unverified hypothesis: its own entry, the source
+    finding's verified quotations as the place to start, and no consequence, proposal or owner question of its own. It
+    is not a candidate, a defect or a prediction (`Finding.hypothesis_of`; `summarise` counts it apart)."""
+    entries = []
+    for source in findings:
+        for claim in source.proposed_claims:
+            entries.append(source.model_copy(deep=True, update={
+                "id": "", "candidate_id": "", "hypothesis_of": source.candidate_id or source.id,
+                "title": f"Гипотеза проверки: {claim if len(claim) <= 120 else claim[:119].rstrip() + '…'}",
+                "explanation": claim, "impact": None, "suggestion": None, "owner_question": None,
+                "severity_basis": None, "original_wording": None, "merged": [], "unconfirmed_parts": [],
+                "proposed_claims": [], "duplicate": False, "confidence": None,
+                "evidence": [item.model_copy(deep=True) for item in source.evidence if item.verified],
+                "semantic": SemanticCheck(verdict=SemanticVerdict.NOT_CHECKED, method="hypothesis"),
+                "verification_notes": [HYPOTHESIS_NOTE.format(source=source.candidate_id or source.id)]}))
+    return entries
 
 
 def _link_merged_duplicates(run: AnalysisRun) -> None:

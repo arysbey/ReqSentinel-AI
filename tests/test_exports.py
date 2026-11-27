@@ -140,11 +140,31 @@ def test_benchmark_summary_copies_scores_from_the_scorer_and_never_computes_its_
                                                    "excluded": [], "bootstrap": []}), encoding="utf-8")
     monkeypatch.setattr(export_summary, "RUNS", tmp_path)
     summary = export_summary.build()
-    assert summary["status"] == "complete"
+    # Stage 5З (was: "complete"): a v1 score.json is historical — its numbers are copied, but it supports neither a
+    # comparison nor the final status; only a protocol v2 score can (eval/PROTOCOL.md).
+    assert summary["status"] == "partial"
     scored = summary["runs"][0]
+    assert scored["paired_valid"] is False and scored["protocol"].startswith("v1")
+    assert any("историческому протоколу v1" in note for note in scored["notes"])
     assert scored["scores"]["pipeline"]["strict"]["precision"] == 0.123
     assert scored["scores"]["pipeline"]["lenient"]["f1"] == 0.545
     assert scored["system_pairs"] == 1 and scored["attempts"] == 7 and scored["tokens"] == 200
+    v2 = {"protocol": export_summary.PROTOCOL, "claim": "complete", "comparison": True, "blind": True, "exposed": [],
+          "denominators": {"declared": 1, "paired": 1, "excluded": 0, "cells": 2, "cells_completed": 2},
+          "summary": {"pipeline": {"heldout": row}}, "paired": ["heldout/d1"], "excluded": [], "bootstrap": []}
+    (folder / "score_v2.json").write_text(json.dumps(v2), encoding="utf-8")
+    final = export_summary.build()  # the same numbers under v2, complete grid, no exposed document: the evaluation
+    assert final["status"] == "complete" and final["runs"][0]["paired_valid"] is True
+    assert final["runs"][0]["scores"]["pipeline"]["strict"]["precision"] == 0.123
+    assert final["runs"][0]["system_pairs"] == 1
+    exposed = {**v2, "blind": False, "exposed": [{"document": "heldout/d1", "reason": "archive shown outside"}]}
+    (folder / "score_v2.json").write_text(json.dumps(exposed), encoding="utf-8")
+    shown = export_summary.build()
+    assert shown["status"] == "partial", "потенциально раскрытый документ не даёт итоговой оценки"
+    assert any("Не слепой результат" in note for note in shown["runs"][0]["notes"])
+    (folder / "score_v2.json").write_text(json.dumps({**v2, "claim": "partial"}), encoding="utf-8")
+    assert export_summary.build()["status"] == "partial"
+    (folder / "score_v2.json").unlink()
     (folder / "baseline" / "heldout__d1.prediction.json").unlink()  # a requested system without predictions
     unpaired = export_summary.build()
     assert unpaired["status"] == "partial" and unpaired["runs"][0]["paired_valid"] is False

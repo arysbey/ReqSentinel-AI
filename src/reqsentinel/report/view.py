@@ -31,6 +31,7 @@ from .markdown import (
     STATUS_MARK,
     STATUS_RU,
     TYPE_RU,
+    UNCONFIRMED_LABEL,
     VERDICT_RU,
     VERIFICATION_RU,
     _usage_rows,
@@ -45,6 +46,7 @@ from .markdown import (
     rejected_rows,
     repeat_step,
     scope_rows,
+    unconfirmed_text,
 )
 
 _MARKUP = re.compile(r"\*\*|`")
@@ -180,6 +182,8 @@ def finding_card(run: AnalysisRun, finding: Finding) -> Card:
           if merged_text(finding) else []),
         ("В чём суть", finding.explanation),
     ]
+    if finding.unconfirmed_parts:
+        fields.append((UNCONFIRMED_LABEL, unconfirmed_text(finding)))
     if finding.inspected_scope:
         fields.append(("Где искали недостающее", finding.inspected_scope))
     if finding.impact:

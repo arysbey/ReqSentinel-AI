@@ -36,7 +36,8 @@ SEMANTIC_RU = {
     SemanticVerdict.DUPLICATE: "дубликат", SemanticVerdict.NOT_CHECKED: "не проверялось",
 }
 METHOD_RU = {"llm_critic": "независимый критик (LLM)", "rule": "программная проверка", "arithmetic": "арифметическая проверка",
-             "not_run": "не выполнялась", "llm_consolidate": "проверка повторов (LLM) и сверка мест программой"}
+             "not_run": "не выполнялась", "llm_consolidate": "проверка повторов (LLM) и сверка мест программой",
+             "hypothesis": "гипотеза, не проверялась"}
 SCOPE_APPLICABLE_RU = {"yes": "нужна", "no": "не нужна", "unclear": "неясно"}
 SCOPE_STATUS_RU = {"covered": "раскрыта", "gap": "пробел", "not_needed": "не требуется", "not_answered": "без оценки"}
 SCOPE_OUTCOME_RU = {
@@ -110,7 +111,10 @@ def appendix_d_intro(run: AnalysisRun) -> str:
             f"{summary.candidates_rejected} (Г.1). Объединено как повторы: {summary.candidates_merged} (Г.2) — это не "
             "отказ: та же проблема показана один раз в итоговом замечании, цитаты перенесены туда. Отклонённые кандидаты "
             "не считаются дефектами и приведены для прозрачности: цитата не найдена в исходнике, текст документа "
-            "опровергает утверждение или доказательств недостаточно.")
+            "опровергает утверждение или доказательств недостаточно."
+            + (f" Кроме того, в Г.1 перечислены гипотезы проверок: {summary.hypotheses_total} — новые утверждения, "
+               "которые проверка написала, сокращая замечание; они не кандидаты, не опубликованы и не проверялись."
+               if summary.hypotheses_total else ""))
 
 
 def rejected_rows(run: AnalysisRun, source=None) -> list[list[str]]:
@@ -397,6 +401,15 @@ def completion_text(run: AnalysisRun) -> str:
     return "прогон завершён полностью"
 
 
+UNCONFIRMED_LABEL = "Не подтверждено, выводом отчёта не является"
+
+
+def unconfirmed_text(finding: Finding) -> str:
+    parts = "; ".join(f"«{part}»" for part in finding.unconfirmed_parts)
+    return (f"{parts} — критик счёл эту часть опровергнутой или не доказанной, а отделить её от остального "
+            "утверждения без изменения смысла программа не смогла")
+
+
 def _semantic_line(finding: Finding) -> list[str]:
     if finding.semantic is None:
         return []
@@ -424,6 +437,8 @@ def _finding_card(run: AnalysisRun, finding: Finding) -> list[str]:
     if merged_text(finding):
         lines.append(f"- **Та же проблема найдена также как:** {_text(merged_text(finding))} — объединено, цитаты перенесены")
     lines.append(f"- **В чём суть:** {_text(finding.explanation)}")
+    if finding.unconfirmed_parts:
+        lines.append(f"- **{UNCONFIRMED_LABEL}:** {_text(unconfirmed_text(finding))}")
     if finding.inspected_scope:
         lines.append(f"- **Где искали недостающее:** {_text(finding.inspected_scope)}")
     if finding.impact:

@@ -160,15 +160,56 @@ def test_hundreds_of_items_are_bounded_and_the_uncompared_rest_makes_the_pass_in
 
 
 def test_a_planned_split_of_linked_items_is_disclosed_as_incomplete(tmp_path, monkeypatch):
+    """Stage 5З: a split the bounded bridge requests cannot cover (12 linked items, 4 per request: 48 split pairs, two
+    bridges of 4 compare at most 12 pairs) leaves the pass incomplete and names the uncompared pairs."""
     monkeypatch.setattr(consolidation, "BATCH_ITEMS", 4)
-    document = _document(tmp_path, 6)
-    items = [_item(document, number, block=1) for number in range(1, 7)]  # all six cite one block: one linked group
+    document = _document(tmp_path, 12)
+    items = [_item(document, number, block=1) for number in range(1, 13)]  # all twelve cite one block: one group
     batches, left = plan_batches(items, consolidation.link_pairs(items, {}))
-    assert [len(batch) for batch in batches] == [4, 2] and left == []
-    client, _ = _client(Script())
+    assert [len(batch) for batch in batches] == [4, 4, 4] and left == []
+    client, provider = _client(Script())
     outcome = consolidate(client, document, items)
+    stages = [stage for stage, _, _ in provider.calls]
+    assert stages == ["consolidate_01", "consolidate_02", "consolidate_03", "consolidate_bridge_01", "consolidate_bridge_02"]
     assert outcome.record.status is PassStatus.FAILED
     assert "пар замечаний, которые могут описывать одну проблему" in outcome.record.reason
+    accounting = next(note for note in outcome.record.notes if note.startswith("Пары замечаний"))
+    assert "66; сравнены в одном запросе — 26; не сравнены — 40 (в разных запросах — 40" in accounting
+
+
+def test_linked_pairs_split_across_requests_are_compared_in_bounded_bridge_requests(tmp_path, monkeypatch):
+    """Before (5Ж): a linked group larger than one request was cut, and the pairs across the cut were never compared
+    (the pass was only marked incomplete). Stage 5З compares them in at most two extra requests."""
+    monkeypatch.setattr(consolidation, "BATCH_ITEMS", 4)
+    document = _document(tmp_path, 6)
+    items = [_item(document, number, block=1) for number in range(1, 7)]
+    pairs = consolidation.link_pairs(items, {})
+    batches, _ = plan_batches(items, pairs)
+    by_id = {item.candidate_id: item for item in items}
+    bridges = consolidation.plan_bridges(batches, pairs, by_id)
+    assert len(bridges) == 2 and all(len(bridge) <= 4 for bridge in bridges)
+    compared = {tuple(sorted((a.candidate_id, b.candidate_id))) for group in [*batches, *bridges]
+                for index, a in enumerate(group) for b in group[index + 1:]}
+    assert pairs <= compared  # every linked pair is in one request
+    client, provider = _client(Script())
+    outcome = consolidate(client, document, items)
+    assert [stage for stage, _, _ in provider.calls] == ["consolidate_01", "consolidate_02", "consolidate_bridge_01",
+                                                         "consolidate_bridge_02"]
+    assert outcome.record.status is PassStatus.DONE
+    accounting = next(note for note in outcome.record.notes if note.startswith("Пары замечаний"))
+    assert "15; сравнены в одном запросе — 15; не сравнены — 0" in accounting
+
+
+def test_a_failed_bridge_request_leaves_its_pairs_uncompared_and_the_pass_incomplete(tmp_path, monkeypatch):
+    monkeypatch.setattr(consolidation, "BATCH_ITEMS", 4)
+    document = _document(tmp_path, 6)
+    items = [_item(document, number, block=1) for number in range(1, 7)]
+    client, _ = _client(Script(lambda stage, ids, prompt: {"groups": "broken"} if "bridge" in stage else {}))
+    outcome = consolidate(client, document, items)
+    assert outcome.record.status is PassStatus.FAILED
+    assert "Не выполнено сравнение связанных пар из разных запросов" in outcome.record.reason
+    assert "Не сравнивались между собой" in outcome.record.reason
+    assert outcome.record.units_failed == 0  # every item was compared in its own request: only pairs are lost
 
 
 # --------------------------------------------------------------------------- 2. cut, malformed and refused answers

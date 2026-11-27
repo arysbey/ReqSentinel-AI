@@ -31,7 +31,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, field
 
-from ..errors import LLMError, LLMOutputError, ReqSentinelError
+from ..errors import LLMError, LLMOutputError, LLMOutputTruncated, ReqSentinelError
 from ..llm.base import StructuredClient
 from ..models import (
     AnalysisPass,
@@ -48,7 +48,7 @@ from ..models import (
 )
 from ..textnorm import shorten
 from .critic import STOP_ERRORS, _inert, candidate_links, near_places, place_index
-from .narrowing import keys, narrow, without_labels, words
+from .narrowing import NOTHING_LEFT, keys, narrow, without_labels, words
 from .prompts import SYSTEM, consolidate_prompt, restate_prompt
 from .severity import assign_severity
 from .verify import absorb
@@ -56,6 +56,7 @@ from .wire import WireConsolidation, WireRestatements
 
 BATCH_ITEMS = 32  # items per decision request
 MAX_BATCHES = 6  # decision requests per run (before recovery); items beyond are not compared and the pass says so
+MAX_BRIDGES = 2  # extra requests that compare linked pairs a large group left in different requests (stage 5З)
 RESTATE_BATCH = 6  # partial repeats per restatement request
 SAME_QUESTION = 0.6  # word overlap above which a restated item's owner question repeats its cover's question
 TITLE = "Проверка повторов среди принятых замечаний"
@@ -148,6 +149,17 @@ def _linked(first: Finding, second: Finding) -> bool:
     return bool(_blocks(first) & _blocks(second) or set(first.requirement_ids) & set(second.requirement_ids))
 
 
+def _claim_keys(finding: Finding) -> set[str]:
+    return keys(f"{finding.title} {finding.explanation}")
+
+
+def keeps_distinct_values(item: Finding, keeper: Finding) -> bool:
+    """Stage 5З guard: folding `item` into `keeper` would drop numbers or identifiers only `item` names (another field,
+    value or code) — then it is not wholly the same problem, whatever the model says, and it is restated as a partial
+    repeat instead of merged."""
+    return bool(_claim_keys(item) - _claim_keys(keeper))
+
+
 def different_subjects(first: Finding, second: Finding) -> bool:
     """Code's guard for distinct obligations worded alike: no common block or requirement, and each item names its own
     fields or values (identifiers, numbers) with none in common — two problems, whatever the model says."""
@@ -204,6 +216,26 @@ def plan_batches(items: list[Finding], pairs: set[tuple[str, str]]) -> tuple[lis
     return kept, left
 
 
+def plan_bridges(batches: list[list[Finding]], pairs: set[tuple[str, str]], by_id: dict[str, Finding]) -> list[list[Finding]]:
+    """Stage 5З: linked pairs a large group left in different requests are compared in at most MAX_BRIDGES extra
+    requests of at most BATCH_ITEMS items (pairs in report order, both items of a pair in one bridge). Pairs that do not
+    fit stay uncompared and the pass says so — no exhaustive comparison is attempted."""
+    where = {item.candidate_id: number for number, batch in enumerate(batches) for item in batch}
+    split = sorted(pair for pair in pairs if pair[0] in where and pair[1] in where and where[pair[0]] != where[pair[1]])
+    bridges: list[list[str]] = []
+    for a, b in split:
+        if any(a in bridge and b in bridge for bridge in bridges):
+            continue
+        target = next((bridge for bridge in bridges if len(bridge) + (a not in bridge) + (b not in bridge) <= BATCH_ITEMS), None)
+        if target is None:
+            if len(bridges) == MAX_BRIDGES:
+                continue
+            bridges.append([])
+            target = bridges[-1]
+        target += [name for name in (a, b) if name not in target]
+    return [[by_id[name] for name in bridge] for bridge in bridges]
+
+
 def _halves(batch: list[Finding], pairs: set[tuple[str, str]]) -> tuple[list[Finding], list[Finding]]:
     """Two halves of a request, cut where the fewest linked pairs are separated."""
     best, cut = None, len(batch) // 2
@@ -219,6 +251,10 @@ def _halves(batch: list[Finding], pairs: set[tuple[str, str]]) -> tuple[list[Fin
 
 
 def truncated(error: Exception) -> bool:
+    """A cut answer, whichever provider produced it (stage 5З: the type, not one provider's diagnostic field; the
+    diagnostic form is still recognised for errors built before it)."""
+    if isinstance(error, LLMOutputTruncated):
+        return True
     diagnostics = getattr(error, "diagnostics", None)
     return isinstance(error, LLMOutputError) and isinstance(diagnostics, dict) and diagnostics.get("stop_reason") == "max_tokens"
 
@@ -343,12 +379,19 @@ def consolidate(client: StructuredClient, document: Document, published: list[Fi
     pairs = link_pairs(eligible, place_index(document))
     batches, left = plan_batches(eligible, pairs)
     failures: list[tuple[list[Finding], str]] = []
+    bridge_failures: list[tuple[list[Finding], str]] = []  # their items were compared elsewhere: only pairs are lost
     answers: list[_Answer] = []
     problems: list[str] = []
     try:
         for number, batch in enumerate(batches, start=1):
             stage = "consolidate" if len(batches) == 1 else f"consolidate_{number:02d}"
             answers += _decide(client, document, batch, places, stage, pairs, outcome, failures)
+        bridges = plan_bridges([answer.items for answer in answers], pairs, {item.candidate_id: item for item in eligible})
+        for number, bridge in enumerate(bridges, start=1):
+            outcome.recovered.append(f"consolidate_bridge_{number:02d}: связанные пары из разных запросов сравниваются "
+                                     f"отдельно ({len(bridge)} замечаний)")
+            answers += _decide(client, document, bridge, [], f"consolidate_bridge_{number:02d}", pairs, outcome,
+                               bridge_failures)
     except STOP_ERRORS as exc:
         outcome.error = exc
         problems.append(f"Обращение к модели не выполнено ({exc.code}): {exc.message}")
@@ -357,12 +400,13 @@ def consolidate(client: StructuredClient, document: Document, published: list[Fi
     together = {tuple(sorted((a.candidate_id, b.candidate_id))) for answer in answers
                 for index, a in enumerate(answer.items) for b in answer.items[index + 1:]}
     record.units_checked = len(compared)
-    record.units_failed = len({item.candidate_id for batch, _ in failures for item in batch} - compared)
+    failed_items = {item.candidate_id for batch, _ in failures for item in batch} - compared
+    record.units_failed = len(failed_items)
     record.units_excluded = len(left)
     places_index = place_index(document)
     used: set[str] = set()
     keeper_of: dict[str, str] = {}
-    refused = weaker = distinct = 0
+    refused = weaker = distinct = kept_values = 0
     pending: list[tuple[Finding, list[Finding], str]] = []
     changed: set[str] = set()
     anchors: set[str] = set()
@@ -381,6 +425,13 @@ def consolidate(client: StructuredClient, document: Document, published: list[Fi
                     continue
                 if different_subjects(keeper, other):
                     distinct += 1
+                    continue
+                if keeps_distinct_values(other, keeper):  # not wholly the same: its own values must survive
+                    pending.append((other, [keeper], reason))
+                    changed.add(other.candidate_id)
+                    anchors.add(keeper.candidate_id)
+                    used.add(other.candidate_id)
+                    kept_values += 1
                     continue
                 _merge(keeper, other, reason, f"Проверка повторов: та же проблема, что в замечании {keeper.candidate_id}, — "
                                               f"объединено, цитаты перенесены туда. {reason}", outcome)
@@ -409,6 +460,12 @@ def consolidate(client: StructuredClient, document: Document, published: list[Fi
                     refused += not allowed
                     weaker += bool(allowed)
                     continue
+                if keeps_distinct_values(item, target):  # «whole» per the model, but it names its own values
+                    pending.append((item, cover, reason))
+                    anchors.update(other.candidate_id for other in cover)
+                    changed.add(name)
+                    kept_values += 1
+                    continue
                 _merge(target, item, reason, f"Проверка повторов: всё сказанное в замечании уже есть в замечаниях {names} — "
                                              f"объединено с {target.candidate_id}, цитаты перенесены туда. {reason}", outcome)
                 keeper_of[name] = target.candidate_id
@@ -428,7 +485,7 @@ def consolidate(client: StructuredClient, document: Document, published: list[Fi
     groups_merged = len(outcome.merged)
     if pending and outcome.error is None:
         try:
-            _restate(client, document, pending, outcome, problems)
+            _restate(client, document, pending, outcome, problems, places_index)
         except STOP_ERRORS as exc:
             outcome.error = exc
             problems.append(f"Сокращение частичных повторов не выполнено ({exc.code}): {exc.message}")
@@ -441,9 +498,19 @@ def consolidate(client: StructuredClient, document: Document, published: list[Fi
         problems.append(f"Не сравнивались на повторы {len(left)} замечаний сверх предела {MAX_BATCHES} запросов по "
                         f"{BATCH_ITEMS} замечаний.")
     lost = sorted(pair for pair in pairs if pair not in together and pair[0] in compared and pair[1] in compared)
+    unreached = sum(pair not in together and not (pair[0] in compared and pair[1] in compared) for pair in pairs)
+    record.notes.append(f"Пары замечаний, которые могут описывать одну проблему (общее место, требование или слова): "
+                        f"{len(pairs)}; сравнены в одном запросе — {len(pairs) - len(lost) - unreached}; не сравнены — "
+                        f"{len(lost) + unreached} (в разных запросах — {len(lost)}, замечание вне запросов из-за сбоя "
+                        f"или предела — {unreached}). Охват по замечаниям и охват по парам считаются отдельно.")
+    for batch, message in bridge_failures:
+        problems.append(f"Не выполнено сравнение связанных пар из разных запросов ({len(batch)} замечаний): ответ не "
+                        f"получен или не прошёл проверку — {message}")
     if lost:
         problems.append(f"Не сравнивались между собой {len(lost)} пар замечаний, которые могут описывать одну проблему "
-                        f"(общее место, требование или слова), — они оказались в разных запросах.")
+                        f"(общее место, требование или слова), — они оказались в разных запросах, и дополнительных "
+                        f"запросов (не более {MAX_BRIDGES}) не хватило или они не выполнены: "
+                        + ", ".join(f"{a}–{b}" for a, b in lost[:8]) + ("…" if len(lost) > 8 else "") + ".")
     record.notes.append(f"Запросов к модели: {outcome.requests} (решения — по номерам замечаний; лимит длины ответа — свой у "
                         f"каждого запроса). Сравнивались в одном запросе: {len(compared)} из {len(eligible)} замечаний.")
     record.notes += [f"Восстановление: {event}." for event in outcome.recovered]
@@ -458,6 +525,9 @@ def consolidate(client: StructuredClient, document: Document, published: list[Fi
     if distinct:
         record.notes.append(f"Не объединено по решению программы: {distinct} (замечания называют разные поля или значения "
                             "и не имеют общего места).")
+    if kept_values:
+        record.notes.append(f"Не объединено целиком по решению программы: {kept_values} (замечание называет значения или "
+                            "поля, которых нет в оставшемся, — сокращается как частичный повтор).")
     if weaker:
         record.notes.append(f"Не объединено по решению программы: {weaker} (оставшееся замечание было бы слабее: вопрос "
                             "вместо дефекта или непроверенное вместо проверенного).")
@@ -506,12 +576,13 @@ def _restatements(client: StructuredClient, document: Document, chunk: list[tupl
 
 
 def _restate(client: StructuredClient, document: Document, pending: list[tuple[Finding, list[Finding], str]],
-             outcome: ConsolidationOutcome, problems: list[str]) -> None:
+             outcome: ConsolidationOutcome, problems: list[str], places_index: dict | None = None) -> None:
     """Restate the items that partly repeat others, RESTATE_BATCH per request; code accepts each restatement only
     through `narrow`. An item without an answer leaves the pass incomplete; an item whose restatement code refuses stays
     published in full with a note (a decision about quality, not a gap in coverage)."""
     chunks = [pending[start:start + RESTATE_BATCH] for start in range(0, len(pending), RESTATE_BATCH)]
     refused: list[str] = []
+    whole = 0
     for number, chunk in enumerate(chunks, start=1):
         stage = "consolidate_restate" if len(chunks) == 1 else f"consolidate_restate_{number:02d}"
         answers = _restatements(client, document, chunk, stage, outcome, problems)
@@ -521,15 +592,34 @@ def _restate(client: StructuredClient, document: Document, pending: list[tuple[F
             names = ", ".join(other.candidate_id for other in cover)
             if entry is None:
                 continue  # already reported as a problem of the pass
-            failure = narrow(item, without_labels(entry.restatement, labels), "проверка повторов",
-                             f"Проверка повторов: общая часть с замечаниями {names} описана там, здесь оставлено только "
-                             f"отличие (исходная формулировка — в JSON-результате, поле original_wording). {reason}")
+            restatement = without_labels(entry.restatement, labels)
+            failure = "" if restatement.nothing_distinct else narrow(
+                item, restatement, "проверка повторов",
+                f"Проверка повторов: общая часть с замечаниями {names} описана там, здесь оставлено только "
+                f"отличие (исходная формулировка — в JSON-результате, поле original_wording). {reason}")
+            if failure is not None and (restatement.nothing_distinct or failure == NOTHING_LEFT):
+                target = next((other for other in cover if near_places(other, item, places_index or {}, any_distance=True)
+                               and not different_subjects(other, item) and not keeps_distinct_values(item, other)
+                               and _rank(other, "")[:2] <= _rank(item, "")[:2] and not other.duplicate), None)
+                if target is not None:
+                    why = ("модель указала, что собственной части нет" if restatement.nothing_distinct
+                           else "после удаления общей части собственного утверждения не осталось")
+                    _merge(target, item, reason, f"Проверка повторов: всё сказанное в замечании уже есть в замечаниях "
+                                                 f"{names} ({why}) — объединено с {target.candidate_id}, цитаты "
+                                                 f"перенесены туда. {reason}", outcome)
+                    for linked in outcome.scope_links.values():
+                        linked[:] = list(dict.fromkeys(target.candidate_id if name == item.candidate_id else name
+                                                       for name in linked))
+                    whole += 1
+                    continue
+                failure = failure or "модель указала, что собственной части нет, но объединение не позволено правилами"
             if failure:
                 refused.append(f"{item.candidate_id} — {failure}")
                 item.verification_notes.append(f"Проверка повторов: замечание частично повторяет {names}, но "
                                                f"переформулировку программа не приняла ({failure}); опубликовано целиком.")
                 continue
-            if entry.impact is not None:
+            by_model = item.original_wording is not None and not item.original_wording.narrowed_by[-1].endswith("программой)")
+            if entry.impact is not None and by_model:  # the flags describe the model's text, not code's own cut
                 item.impact_flags = Impact(**entry.impact.model_dump())
                 assign_severity(item)
             question = item.owner_question
@@ -543,4 +633,7 @@ def _restate(client: StructuredClient, document: Document, pending: list[tuple[F
             outcome.narrowed.append(item)
     if refused:
         outcome.record.notes.append("Частичные повторы, переформулировку которых программа не приняла (замечание "
-                                    "опубликовано целиком): " + "; ".join(refused) + ".")
+                                    "опубликовано целиком, повтор общей части остаётся): " + "; ".join(refused) + ".")
+    if whole:
+        outcome.record.notes.append(f"Частичные повторы, оказавшиеся полными после проверки переформулировки: {whole} "
+                                    "(объединены с покрывающим замечанием).")

@@ -171,8 +171,8 @@ def settle_scope(run: AnalysisRun, links: dict[str, list[str]] | None = None) ->
         unique = sorted({id(finding): finding for finding in found}.values(), key=lambda finding: order[id(finding)])
         check.finding_ids = [finding.id for finding in unique]
         check.finding_kinds = {finding.id: scope_kind(finding) for finding in unique}
-        check.rejected_ids = [finding.id for finding in run.rejected_findings
-                              if not finding.duplicate and check.block_id in _blocks_of(finding, claimed=True)]
+        check.rejected_ids = [finding.id for finding in run.rejected_findings if not finding.duplicate
+                              and finding.hypothesis_of is None and check.block_id in _blocks_of(finding, claimed=True)]
         check.outcome = scope_outcome(check)
 
 
@@ -204,7 +204,7 @@ def defects(run: AnalysisRun) -> list[Finding]:
 
 def summarise(run: AnalysisRun) -> Summary:
     found = defects(run)
-    candidates = [*run.findings, *run.rejected_findings]
+    candidates = [finding for finding in [*run.findings, *run.rejected_findings] if finding.hypothesis_of is None]
     with_violations = {req_id for finding in found
                        for req_id in [*finding.requirement_ids, *(rid for item in finding.merged for rid in item.requirement_ids)]}
     tokens = [record.total_tokens for record in run.llm_calls if not record.failed]
@@ -223,7 +223,8 @@ def summarise(run: AnalysisRun) -> Summary:
         findings_set_scope=sum(finding.scope is Scope.SET for finding in found),
         critical_finding_ids=[finding.id for finding in found if finding.severity is Severity.CRITICAL],
         candidates_total=len(candidates),
-        candidates_rejected=sum(not finding.duplicate for finding in run.rejected_findings),
+        candidates_rejected=sum(not finding.duplicate and finding.hypothesis_of is None for finding in run.rejected_findings),
+        hypotheses_total=sum(finding.hypothesis_of is not None for finding in run.rejected_findings),
         candidates_merged=sum(finding.duplicate for finding in run.rejected_findings),
         evidence_total=sum(len(finding.evidence) for finding in candidates),
         evidence_verified=sum(len(finding.verified_spans) for finding in candidates),

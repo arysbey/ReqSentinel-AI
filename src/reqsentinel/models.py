@@ -353,6 +353,16 @@ class Finding(BaseModel):
     original_wording: OriginalWording | None = Field(default=None, description=(
         "Set when the critic or the repeat check narrowed the published claim to its supported or distinct part; the "
         "wording before that. Absent in results written before stage 5Е."))
+    unconfirmed_parts: list[str] = Field(default_factory=list, description=(
+        "Parts of the wording the critic found refuted or unproven that code could not separate from the claim without "
+        "changing its meaning: they stay in the text, are shown as not confirmed and are not a finding of the report. "
+        "Absent before stage 5З."))
+    proposed_claims: list[str] = Field(default_factory=list, description=(
+        "New propositions a check wrote while restating this finding that are not in its wording; never published as "
+        "part of it (they become hypothesis entries among the rejected candidates). Absent before stage 5З."))
+    hypothesis_of: str | None = Field(default=None, description=(
+        "Set on a hypothesis entry: the candidate id whose restatement proposed this claim. Such an entry is not a "
+        "candidate, defect or prediction and was not semantically checked. Absent before stage 5З."))
 
     @property
     def verified_spans(self) -> list[SourceSpan]:
@@ -614,6 +624,9 @@ class Summary(BaseModel):
         "counted separately in candidates_merged; before it they were included here."))
     candidates_merged: int = Field(default=0, description=(
         "Candidates folded into another item as the same problem (not a rejection). Absent before stage 5Е."))
+    hypotheses_total: int = Field(default=0, description=(
+        "New claims checks proposed while restating findings, kept unpublished and unverified (not candidates). "
+        "Absent before stage 5З."))
     evidence_total: int = 0
     evidence_verified: int = 0
     blocks_total: int = 0

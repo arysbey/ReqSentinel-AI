@@ -93,6 +93,15 @@ class LLMOutputError(LLMError):
     code = "LLM_INVALID_OUTPUT"
 
 
+class LLMOutputTruncated(LLMOutputError):
+    """The answer stopped at the output limit (Anthropic `stop_reason: max_tokens`, Gemini `finishReason: MAX_TOKENS`).
+
+    Provider-neutral since stage 5З: the orchestration (bounded retry and split of the repeat check) recognises a cut
+    answer by this type, not by one provider's diagnostic field. `diagnostics` carries the same safe keys for every
+    provider: stop_reason ("max_tokens"), provider_reason, max_tokens, input_tokens, output_tokens, and the answer
+    shape without its text. The code stays LLM_INVALID_OUTPUT, as before."""
+
+
 class BudgetExceeded(LLMError):
     code = "LLM_BUDGET_EXHAUSTED"
 

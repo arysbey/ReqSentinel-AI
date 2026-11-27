@@ -33,6 +33,7 @@ from ..errors import (
     LLMAccessLost,
     LLMError,
     LLMOutputError,
+    LLMOutputTruncated,
     LLMQuotaError,
     LLMUnavailable,
     ReqSentinelError,
@@ -342,7 +343,7 @@ class AnthropicProvider:
                 + (f", категория {category}" if category else "") + "). Ответ не использован.",
                 "Повтор того же запроса, скорее всего, даст тот же отказ; см. docs/LIVE_EVAL_PLAN.md, этап B.")
         if reason == "max_tokens":
-            raise LLMOutputError(
+            raise LLMOutputTruncated(
                 f"Ответ модели на этапе «{stage}» обрезан по лимиту длины (max_tokens {limit}; в лимит входят и "
                 "размышления модели).",
                 "Форма обрезанного ответа записана в diagnostics вызова (без текста ответа). Этапы со своим лимитом "
@@ -516,7 +517,8 @@ def _apply_message(result: _Attempt, message) -> None:
 
 def _diagnostics(result: _Attempt, usage: TokenUsage, limit: int, seconds: float) -> dict:
     """Safe facts about a refused or cut answer: no answer text and no thinking text, only sizes and structure."""
-    return {"stop_reason": result.stop_reason, "max_tokens": limit, "seconds": seconds,
+    return {"stop_reason": result.stop_reason, "provider_reason": result.stop_reason, "max_tokens": limit,
+            "seconds": seconds,
             "input_tokens": usage.prompt_total if result.final_usage else None,
             "output_tokens": usage.output_tokens if result.final_usage else None,
             "thinking_chars": result.thinking_chars, "blocks": dict(result.block_types),

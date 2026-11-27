@@ -4,9 +4,11 @@ Usage (from the project root; the quota-budget skill applies before any live run
     .venv/Scripts/python eval/run_eval.py --split heldout --docs qr-acquiring,deposit-interest --systems pipeline,baseline \
         --mode live --max-total-requests 30
     .venv/Scripts/python eval/run_eval.py --mode replay --replay-from artifacts/eval/<earlier run> ...
-    .venv/Scripts/python -I eval/score.py artifacts/eval/<run>
+    .venv/Scripts/python -I eval/protocol_v2.py artifacts/eval/<run>   # scoring protocol v2 (stage 5З)
 
-This runner NEVER reads eval/labels: scoring is a separate step (eval/score.py) after all runs have finished.
+This runner NEVER reads eval/labels: scoring is a separate step (eval/protocol_v2.py, which uses the frozen matching
+of eval/score.py unchanged) after all runs have finished. The manifest declares the requested systems and the
+document set before any document is run, so a score can always state its denominators.
 One evaluation run = one provider and one model for every system and document (`--provider`, default gemini), so the
 pipeline and the baseline are always compared on the same configuration; another provider is a separate run with its
 own folder and its own row in the summary. A paid provider needs --allow-paid and --max-cost-usd: that limit is shared
@@ -48,7 +50,7 @@ def _lines(spans) -> list[list[int]]:
 
 
 def pipeline_prediction(run: AnalysisRun, split: str, name: str) -> dict:
-    candidates = [*run.findings, *run.rejected_findings]
+    candidates = [finding for finding in [*run.findings, *run.rejected_findings] if finding.hypothesis_of is None]
     usage = run.passport.usage
     verdicts: dict[str, int] = {}
     for finding in candidates:
@@ -134,7 +136,10 @@ def evaluate(documents: list[tuple[str, str]], systems: list[str], make_provider
     observed: dict[str, list[int]] = {}
     # "systems": what the run was asked to evaluate (stage 5Ж) — eval/paired.py refuses a paired score when one of them
     # left no prediction, which eval/score.py (frozen) cannot tell from the predictions alone
+    # "declared_documents" (stage 5З): the document set the run was meant to cover, written before any run, so that
+    # protocol v2 reports every (system, document) cell — a document never started is MISSING, not silently absent
     manifest = {"started_at": datetime.now().astimezone().isoformat(timespec="seconds"), "systems": list(systems),
+                "declared_documents": [f"{split}/{name}" for split, name in documents],
                 "documents": [], "stopped": None, **(extra or {})}
     try:
         for split, name in documents:
@@ -280,7 +285,7 @@ def main() -> int:
 
     evaluate([(args.split, name) for name in names], systems, make_provider, settings, out, args.max_total_requests,
              trace_root=out / "traces", extra=extra, on_finish=add_cost)
-    print(f"Предсказания записаны в {out}. Подсчёт: .venv/Scripts/python -I eval/paired.py {out}")
+    print(f"Предсказания записаны в {out}. Подсчёт (протокол v2): .venv/Scripts/python -I eval/protocol_v2.py {out}")
     return 0
 
 

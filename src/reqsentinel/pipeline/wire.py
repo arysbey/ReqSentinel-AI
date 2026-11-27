@@ -266,6 +266,7 @@ class WireRestatement(BaseModel):
     suggestion: Note | None = None
     owner_question: WireOwnerQuestion | None = None
     removed: Annotated[list[Note], _clip(6)] = Field(default_factory=list)
+    nothing_distinct: bool | None = None  # repeat check only: the item's own wording states nothing its cover does not
 
 
 class WireVerdict(BaseModel):
