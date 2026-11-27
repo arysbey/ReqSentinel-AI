@@ -35,6 +35,8 @@ from .wire import WireEvidence, WireFinding, WireOwnerQuestion, WireSetFinding
 PAIR_TYPES = {FindingType.CONTRADICTION, FindingType.INCONSISTENCY}
 MIN_QUOTE = 6  # normalised characters; shorter quotes are accepted only as a whole block or table cell
 MIN_FALLBACK_QUOTE = 12  # normalised characters needed before a quote may be re-attached to another block
+RUN_WORDS = 5  # stage 5К: words in a row of an inexact quote that must occur verbatim in the cited block
+RUN_SHARE = 0.6  # ... and the share of the quote's words that this run must cover
 LOW_CONFIDENCE = 0.5
 
 
@@ -51,6 +53,23 @@ def _published_span(document: Document, block: Block, found: tuple[int, int]) ->
     start, end = expand_to_sentence(block.text, *found)
     start, end = expand_to_markup(block.text, start, end)
     return span_for(document, block, start, end)
+
+
+def _verbatim_run(text: str, quote: str) -> tuple[int, int] | None:
+    """Stage 5К: the place of the longest run of consecutive words of `quote` that occurs verbatim in `text`, when the
+    run has at least RUN_WORDS words and covers RUN_SHARE of the quote. A model that retells the edges of a sentence
+    («передаёт в push последние четыре цифры карты…» for «…→ push: передать последние четыре цифры карты…») still points
+    at a real place; nothing of its own wording is printed — the published quotation is cut from the source around the
+    run. A fabricated fragment has no such run and is rejected as before."""
+    tokens = quote.split()
+    for size in range(len(tokens) - 1, RUN_WORDS - 1, -1):
+        if size < RUN_SHARE * len(tokens):
+            break
+        for start in range(len(tokens) - size + 1):
+            found = locate(text, " ".join(tokens[start:start + size]))
+            if found:
+                return found
+    return None
 
 
 def verify_evidence(document: Document, item: WireEvidence) -> Evidence:
@@ -76,6 +95,13 @@ def verify_evidence(document: Document, item: WireEvidence) -> Evidence:
             evidence.verified, evidence.span = True, _published_span(document, candidate, found)
             evidence.reason = f"Фрагмент найден в блоке {candidate.id}, а не в указанном моделью {block_id}; ссылка исправлена."
             return evidence
+    if block is not None:
+        found = _verbatim_run(block.text, item.quote)
+        if found:
+            evidence.verified, evidence.span = True, _published_span(document, block, found)
+            evidence.reason = (f"Цитата модели из блока {block_id} не дословная: в блоке найдена её дословная часть, ссылка "
+                               "поставлена на неё; напечатан текст документа, слова модели в отчёт не попали.")
+            return evidence
     evidence.reason = (f"Блок {block_id} отсутствует в документе." if block is None
                        else f"Фрагмент не найден в блоке {block_id}.")
     return evidence
@@ -96,6 +122,40 @@ def _distinct_places(finding: Finding) -> int:
         if not any(key[0] == other[0] and (key[1] in other[1] or other[1] in key[1]) for other in seen):
             seen.append(key)
     return len(seen)
+
+
+ONE_PLACE_NOTE = ("Тип замечания изменён на «неоднозначность»: все его цитаты взяты из одного места документа (одной "
+                  "строки или одного блока), а противоречие и несогласованность в отчёте подтверждаются двумя разными "
+                  "местами. Замечание говорит о том, что это место нельзя прочитать однозначно.")
+
+
+def places(finding: Finding) -> int:
+    """Stage 5К: different places as the independent audit counts them (`tools/evidence_audit.py`) — different blocks,
+    or line ranges of one block that do not overlap. Two sentences of one line are one place. Until 5К the pipeline
+    counted different quotations of one block as two places (and let a rule cite one), so a finding it published as a
+    contradiction could fail the audit; now one definition serves both."""
+    kept: list[SourceSpan] = []
+    for span in finding.verified_spans:
+        def same(other: SourceSpan, span: SourceSpan = span) -> bool:
+            if other.block_id != span.block_id:
+                return False
+            lines = (span.line_start, span.line_end, other.line_start, other.line_end)
+            return None in lines or not (span.line_end < other.line_start or other.line_end < span.line_start)
+
+        if not any(same(other) for other in kept):
+            kept.append(span)
+    return len(kept)
+
+
+def settle_single_place(finding: Finding) -> bool:
+    """A contradiction or inconsistency whose quotations are all in one place states that this place cannot be read
+    one way: it is published as an ambiguity, with a note. Returns whether the type was changed."""
+    if finding.type not in PAIR_TYPES or places(finding) >= 2:
+        return False
+    finding.type = FindingType.AMBIGUITY
+    if ONE_PLACE_NOTE not in finding.verification_notes:
+        finding.verification_notes.append(ONE_PLACE_NOTE)
+    return True
 
 
 BlockOwners = dict[str, list[tuple[str, str]]]  # block id -> [(requirement id, normalised quote of its span)]
@@ -147,6 +207,7 @@ def _finalise(document: Document, finding: Finding, requirements: dict[str, Requ
         finding.verification = Verification.REJECTED
         notes.append("Противоречие должно подтверждаться двумя разными местами документа; подтверждено меньше — кандидат не опубликован.")
         return finding
+    settle_single_place(finding)  # two quotations of one line, or a rule's single quotation: one place
     if finding.type is FindingType.OMISSION and not (finding.inspected_scope or "").strip():
         finding.inspected_scope = f"Документ целиком ({len(document.blocks)} блоков)."
     finding.verification = Verification.VERIFIED if verified == total else Verification.PARTIAL

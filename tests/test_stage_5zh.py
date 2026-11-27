@@ -373,11 +373,27 @@ def test_a_missing_restatement_is_asked_once_more_then_leaves_the_pass_incomplet
     assert first.original_wording is None and not first.duplicate  # published in full, nothing lost
 
 
-def test_a_restatement_that_invents_a_claim_is_refused_and_the_item_stays_whole(tmp_path):
+def test_a_restatement_that_invents_a_claim_is_refused_and_code_cuts_only_the_named_part(tmp_path):
+    """Stage 5К. The invented text is refused as before: none of it is published. The repeated part the check named is
+    then cut out by code — the documented fallback of `narrow`. Until 5К this fixture stayed whole only because the cut
+    left «…field_1, и.» behind and was thrown away (the same defect kept partial repeats in the official run of 5И);
+    the case that really has to stay whole — no traceable removed part — is the next test."""
     outcome, first, _, _ = _partial(tmp_path, {
         "title": "Формат поля field_1 не определён", "explanation": "Не указан лимит 50000 для поля field_77.",
         "removed": [SHARED]})
+    assert "50000" not in first.explanation and "field_77" not in f"{first.title} {first.explanation}"
+    assert first.explanation == f"{DISTINCT}."  # the published wording minus the named part, nothing else
+    assert first.original_wording is not None and first.original_wording.explanation == f"{DISTINCT}, и {SHARED}."
+    assert first.original_wording.narrowed_by[-1].endswith("(сокращено программой)")
+    assert outcome.record.status is PassStatus.DONE
+
+
+def test_a_refused_restatement_without_a_traceable_removed_part_leaves_the_item_whole(tmp_path):
+    outcome, first, _, _ = _partial(tmp_path, {
+        "title": "Формат поля field_1 не определён", "explanation": "Не указан лимит 50000 для поля field_77.",
+        "removed": ["лимит обработки очереди сообщений"]})
     assert first.original_wording is None and first.explanation.startswith(DISTINCT)
+    assert first.explanation == f"{DISTINCT}, и {SHARED}."
     assert outcome.record.status is PassStatus.DONE  # a quality decision of code, disclosed, not a coverage gap
     assert "переформулировку которых программа не приняла" in _pass_reason(outcome.record)
 
@@ -855,14 +871,20 @@ def test_a_label_does_not_excuse_a_new_identifier_elsewhere_in_the_restatement(t
     _, first, _, _ = _partial(tmp_path, {
         "title": "Формат поля field_1 не определён",
         "explanation": f"{DISTINCT} и поля field_77. Отмена покрыта C002.", "removed": [SHARED]})
-    assert first.original_wording is None and first.explanation.startswith(DISTINCT)  # refused, published whole
+    # refused: the new identifier is not published; stage 5К — code then cuts the named repeated part itself
+    assert "field_77" not in f"{first.title} {first.explanation}" and "C002" not in first.explanation
+    assert first.explanation == f"{DISTINCT}." and first.original_wording.explanation == f"{DISTINCT}, и {SHARED}."
+    assert first.original_wording.narrowed_by[-1].endswith("(сокращено программой)")
 
 
 def test_a_restatement_whose_only_sentence_names_a_label_is_refused_as_empty(tmp_path):
     _, first, _, _ = _partial(tmp_path, {
         "title": "Формат поля field_1 не определён", "explanation": "Всё, кроме формата, покрыто замечанием C002.",
         "removed": [SHARED]})
-    assert first.original_wording is None and any("переформулировка пустая" in note for note in first.verification_notes)
+    assert any("переформулировка пустая" in note for note in first.verification_notes)  # refused as empty
+    # stage 5К: the named repeated part is cut by code; the label sentence is published nowhere
+    assert first.explanation == f"{DISTINCT}." and "C002" not in f"{first.title} {first.explanation}"
+    assert first.original_wording.narrowed_by[-1].endswith("(сокращено программой)")
 
 
 def test_label_stripping_drops_whole_sentences_and_options_and_only_exact_labels():

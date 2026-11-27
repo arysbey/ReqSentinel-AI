@@ -63,7 +63,7 @@ from .stages import (
     scope_observations,
     settle_statuses,
 )
-from .verify import block_owners, deduplicate, rule_finding
+from .verify import block_owners, deduplicate, rule_finding, settle_single_place
 
 Progress = Callable[[str], None]
 MAX_UNCLASSIFIED_SHARE = 0.25  # above this the model's split of the document is not trusted as complete
@@ -361,6 +361,8 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
                        f"(доля больше {MAX_NOT_CHECKED_SHARE:.0%}).")
 
     swept = sweep(published)  # a merge may have carried a removed part back into a narrowed item: checked once more
+    for finding in published:  # stage 5К: evidence may have left a narrowed item — the type still needs two places
+        settle_single_place(finding)
     if swept:
         consolidation.record.notes.append(f"Согласование сокращённых формулировок в конце анализа: изменено замечаний — "
                                           f"{swept} (поля, повторявшие убранную часть, убраны).")

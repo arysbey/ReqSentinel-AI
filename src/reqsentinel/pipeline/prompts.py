@@ -187,7 +187,7 @@ Method:
 4. time: which event's timestamp decides a period, the time zone, period boundaries, deadlines and what they are measured from.
 5. states: allowed and forbidden transitions, final states.
 6. terminology: one term for one concept.
-Record in `dimensions` whether you checked each of: rules, numbers_units, time, states, terminology.
+Return exactly five entries in `dimensions`, one for each of rules, numbers_units, time, states, terminology: `checked` is true only when you examined the catalogue along this dimension, `note` is one short sentence on what you compared. A dimension without an entry is reported to the reader as not assessed.
 
 {_SET_FINDING_RULES}
 

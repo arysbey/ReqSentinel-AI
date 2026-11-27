@@ -8,7 +8,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Annotated
 
-from pydantic import BaseModel, BeforeValidator, Field
+from pydantic import BaseModel, BeforeValidator, Field, model_validator
 
 from ..models import FindingType, RequirementKind, Severity, Status
 from ..rubric import INDIVIDUAL_IDS, SET_IDS
@@ -197,8 +197,18 @@ class WireDimension(BaseModel):
 
 class WireLogicReview(BaseModel):
     pairs: list[WirePairCheck] = Field(default_factory=list)
-    dimensions: list[WireDimension] = Field(default_factory=list)
+    # stage 5К: required in the schema sent to the model. As an optional field it was left out of a long answer (the
+    # official run of 5И), and all five dimensions were reported as not assessed. An answer without the key is still
+    # read (as an empty list: nothing confirmed), so recorded answers and the pass's own accounting keep working.
+    dimensions: list[WireDimension]
     findings: list[WireSetFinding] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _dimensions_may_be_absent(cls, data):
+        if isinstance(data, dict) and "dimensions" not in data:
+            return {**data, "dimensions": []}
+        return data
 
 
 class Aspect(str, Enum):

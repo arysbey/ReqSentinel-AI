@@ -97,15 +97,29 @@ _SENTENCE = re.compile(r"(?<=[.!?…])\s+")
 _ABBREVIATION = re.compile(r"(?:^|\s)[^\W\d_]{1,3}\.$")  # «См.», «см.», «т.е.»: not the end of a sentence
 
 
+_QUOTED = re.compile(r"«[^«»]{0,200}»|`[^`]{0,200}`|\"[^\"]{0,200}\"|“[^“”]{0,200}”")
+_HELD = "⁠"  # stands for a space inside a quotation while the text is split into sentences
+_ABBREVIATIONS = {"см", "т", "д", "п", "пп", "ст", "рис", "табл", "стр", "гл", "др", "пр", "напр", "тыс", "млн", "млрд",
+                  "руб", "тг", "г", "гг", "ул", "им", "ср", "etc", "vs", "cf", "fig", "sec"}  # go on whatever follows
+
+
 def _sentences(text: str) -> list[str]:
+    """The sentences of `text`.
+
+    Stage 5К (both defects refused valid deletions in the official run of 5И, so partial repeats stayed published):
+    - a full stop inside a quotation («#### 404. Unsuccessful — …») does not end a sentence;
+    - a short last word is an abbreviation («см.», «т.е.») only when the text goes on in lower case or with a digit:
+      «…или оба. Не определено…» is two sentences."""
+    held = _QUOTED.sub(lambda match: re.sub(r"\s", _HELD, match.group(0)), text)
     pieces: list[str] = []
-    for piece in _SENTENCE.split(text):
-        if pieces and (len(pieces[-1]) <= 5 or (_ABBREVIATION.search(pieces[-1])
-                                               and pieces[-1].split()[-1][:1].islower())):
+    for piece in _SENTENCE.split(held):
+        last = pieces[-1].split()[-1] if pieces and pieces[-1].split() else ""
+        goes_on = piece[:1].islower() or piece[:1].isdigit() or last.rstrip(".").lower() in _ABBREVIATIONS
+        if pieces and (len(pieces[-1]) <= 5 or (_ABBREVIATION.search(pieces[-1]) and goes_on and last[:1].islower())):
             pieces[-1] = f"{pieces[-1]} {piece}"  # a short abbreviation belongs to what follows it
         else:
             pieces.append(piece)
-    return pieces
+    return [piece.replace(_HELD, " ") for piece in pieces]
 
 
 def without_labels(restatement: WireRestatement, labels: set[str]) -> WireRestatement:
@@ -219,7 +233,24 @@ def _tokens(sentence: str) -> list[tuple[str, int]]:
     return found
 
 
-def derivation(sentence: str, source: str) -> str | None:
+SOFT_NEGATIONS = {"не", "нет", "ни", "not", "no", "nor"}  # may leave with a named conjunct; «без», «never» may not
+
+
+def _named(source: str, removed: list[str] | None) -> set[int]:
+    """Positions of `source` covered by a fragment the check named as removed (the fragment's words in a row)."""
+    src = [stem for stem, _ in _tokens(source)]
+    found: set[int] = set()
+    for fragment in removed or []:
+        part = [stem for stem, _ in _tokens(fragment)]
+        if len(part) < 2:
+            continue
+        for start in range(len(src) - len(part) + 1):
+            if all(_same(src[start + step], word) for step, word in enumerate(part)):
+                found.update(range(start, start + len(part)))
+    return found
+
+
+def derivation(sentence: str, source: str, named: set[int] | None = None) -> str | None:
     """None when `sentence` is `source` with words deleted, in order, keeping every negation of a clause it keeps, at
     least one negation when the source has one, every condition, time or scope marker of a clause it keeps, and every
     clause that opens with such a marker («если код неверен, …», «после отмены, …») while another clause is kept: it
@@ -253,6 +284,11 @@ def derivation(sentence: str, source: str) -> str | None:
         if index in chosen:
             continue
         if stem in NEGATIONS and clause in clauses:
+            # stage 5К: a negated conjunct the check named as removed, in full («…нет строки с описанием и нет
+            # заголовка…» without «и нет заголовка»), may go: the negation leaves together with the word it negates,
+            # so nothing that stays is reversed. A negation dropped from words that stay is refused as before.
+            if named and stem in SOFT_NEGATIONS and index in named and index + 1 in named:
+                continue
             return "negation"
         if stem in MARKERS and (clause in clauses or opening.get(clause) == index):
             return "condition"
@@ -318,7 +354,7 @@ REFUSAL = {"new": NEW_CLAIM, "negation": "переформулировка те�
            "empty": "переформулировка пустая"}
 
 
-def refusals(text: str | None, sources: list[str]) -> list[tuple[str, str]]:
+def refusals(text: str | None, sources: list[str], removed: list[str] | None = None) -> list[tuple[str, str]]:
     """(sentence, why) for each sentence of `text` that is not a deletion of one of `sources` (empty: all derived).
     `why` is the loss when the sentence is a subsequence of some source that lost a negation or a condition, else
     "new"."""
@@ -326,7 +362,7 @@ def refusals(text: str | None, sources: list[str]) -> list[tuple[str, str]]:
     for sentence in _sentences(_clean(text)):
         if not sentence:
             continue
-        reasons = [derivation(sentence, source) for source in sources]
+        reasons = [derivation(sentence, source, _named(source, removed)) for source in sources]
         if None in reasons:
             continue
         found.append((sentence, next((why for why in LOST if why in reasons), "new")))
@@ -356,6 +392,11 @@ _EDGE = re.compile(r"^(?:[\s,;:—–-]|(?:и|а|но|and|but)\b)+|(?:[\s,;:—�
 def _tidy(text: str) -> str:
     text = _EDGE.sub("", " ".join(text.split()))
     text = re.sub(r"\s+([,;:.])", r"\1", text).strip(" ,;:")
+    # stage 5К: what a cut leaves hanging — a comma twice, or a comma, colon, dash or connector before the end of the
+    # sentence («…в том же месяце,.», «…поля field_1, и.»). No word of the claim and no boundary between two kept
+    # words is removed.
+    text = re.sub(r"([,;:])(?:\s*[,;:])+", r"\1", text)
+    text = re.sub(r"(?:\s|[,;:—–]|(?<![\w-])(?:и|а|но|или|and|but|or)(?![\w-]))+([.!?…])(?=\s|$)", r"\1", text)
     if not text:
         return ""
     text = text[0].upper() + text[1:]
@@ -385,13 +426,30 @@ def cut(finding: Finding, removed: list[str]) -> str | None:
             rest = pattern.sub(" ", rest, count=1)
         if rest is not None:
             rest = _tidy(rest)
-            if rest and derivation(rest, sentence) is None and not any(mentions(rest, fragment) for fragment in hits):
-                kept.append(rest)
+            valid = bool(rest) and derivation(rest, sentence, _named(sentence, hits)) is None
+            if valid and not any(mentions(rest, fragment) for fragment in hits):
+                if not _dangling(rest, sentence):  # stage 5К: a condition whose main clause was cut states nothing
+                    kept.append(rest)
                 continue
         if len(words(sentence) - words(" ".join(hits))) <= 2:
             continue
         return None
     return " ".join(kept)
+
+
+_SUBORDINATE = {"если", "когда", "пока", "хотя", "if", "when", "while", "although"}
+
+
+def _dangling(rest: str, sentence: str) -> bool:
+    """Stage 5К: what a cut left of `sentence` opens with «если», «когда»… and keeps nothing of the sentence's last
+    clause — the condition stayed without the statement it conditions («Если порог достигнут и достигнут снова, правила
+    требуют противоположного.» → «Если порог достигнут и достигнут снова.»). Such a sentence is dropped whole, which is
+    always a valid deletion; half of it would read as a claim of the report."""
+    own, src = _tokens(rest), _tokens(sentence)
+    if not own or not src or own[0][0] not in _SUBORDINATE:
+        return False
+    last = src[-1][1]
+    return not any(src[index][1] == last for index in _kept(rest, src))
 
 
 _ASKING = {_stem(word) for word in (
@@ -432,7 +490,7 @@ def _unnamed(original: str, text: str, removed: list[str]) -> list[str]:
     sources = _sources(original)
     gone: list[str] = []
     for sentence in _sentences(_clean(text)):
-        source = next((item for item in sources if derivation(sentence, item) is None), None)
+        source = next((item for item in sources if derivation(sentence, item, _named(item, removed)) is None), None)
         if source is None:
             continue  # derived from the title, or refused elsewhere
         src = _tokens(source)
@@ -481,7 +539,7 @@ def narrow(finding: Finding, restatement: WireRestatement, by: str, note: str) -
     removed = [item for item in dict.fromkeys(removed) if traceable(item, source)]
     explanation = _clean(restatement.explanation)
     claim_sources = _sources(finding.explanation, finding.title)
-    refused = refusals(explanation, claim_sources)
+    refused = refusals(explanation, claim_sources, removed)
     reason = None
     if len(explanation) < 10:
         reason = "переформулировка пустая"
@@ -505,9 +563,12 @@ def narrow(finding: Finding, restatement: WireRestatement, by: str, note: str) -
         if not fallback:
             return NOTHING_LEFT
         explanation, by_code, refused_text = fallback, True, reason
-    title = _clean(restatement.title) if not by_code else ""
+    # stage 5К: the restated title is judged on its own, also when code cut the explanation itself — a title that is a
+    # deletion of the published one and names no removed part is better than a sentence of the claim promoted to a title
+    title = _clean(restatement.title)
     longest = len(finding.title) * 1.3 + 20
-    if title and (not 3 <= len(title) <= longest or derived(title, _sources(finding.title, finding.explanation))):
+    if title and (not 3 <= len(title) <= longest or derived(title, _sources(finding.title, finding.explanation))
+                  or (by_code and any(mentions(title, item, explanation) for item in removed))):
         title = ""  # the restated title is not usable: the original title stays, if it does not state the removed part
     if not title and _stale_title(finding, explanation, removed):
         title = _title_from(explanation, longest)  # a sentence of the narrowed claim itself, verbatim

@@ -39,6 +39,7 @@ from ..models import (
     Document,
     Evidence,
     Finding,
+    FindingType,
     Impact,
     Origin,
     OwnerQuestion,
@@ -48,7 +49,7 @@ from ..models import (
     SourceSpan,
 )
 from ..textnorm import shorten
-from .narrowing import flag_disputed, flag_unconfirmed, narrow, without_labels
+from .narrowing import TWO_PLACES, flag_disputed, flag_unconfirmed, narrow, without_labels
 from .prompts import CRITIC_SYSTEM, _inert, critic_prompt, inert_line, reconcile_prompt
 from .verify import PAIR_TYPES, absorb, verify_evidence
 from .wire import CriticVerdict, WireCritique
@@ -270,6 +271,8 @@ def _render(finding: Finding, requirements: dict[str, Requirement], index: Block
 NARROWED_NOTE = ("Формулировка сокращена по итогам проверки критика: опровергнутая или не доказанная часть исходного "
                  "утверждения убрана (что именно — в строке семантической проверки; исходная формулировка сохранена в "
                  "JSON-результате, поле original_wording).")
+RETYPED_NOTE = ("Тип замечания изменён на «неоднозначность»: критик не подтвердил, что требования несовместимы, и "
+                "сократил формулировку; остаётся вопрос о том, как эти требования сочетаются.")
 REFUSED_NOTE = ("Критик счёл часть утверждения опровергнутой или не доказанной, но его переформулировку программа не "
                 "приняла ({reason}) и не нашла в формулировке дословно названной убранной части, поэтому не может ни "
                 "вырезать её, ни пометить дословно: опубликована исходная формулировка целиком, включая оспоренную "
@@ -666,6 +669,14 @@ def _apply(document: Document, batch: list[Finding], wire: WireCritique) -> None
             if refused and not flag_unconfirmed(finding, restatement, refused):
                 flag_disputed(finding)  # stage 5И: the disputed extent is unknown — the whole wording is unconfirmed
                 finding.verification_notes.append(REFUSED_NOTE.format(reason=refused))
+            # stage 5К: the type follows the claim that is left. A contradiction or inconsistency the critic turned into
+            # a question, denying that the obligations conflict, and whose wording was narrowed accordingly, is no longer
+            # a statement of conflict — it asks how two rules combine (the official run of 5И kept «противоречие» there)
+            if refused is None and finding.type in TWO_PLACES and finding.category is Category.QUESTION \
+                    and finding.semantic.verdict is SemanticVerdict.REQUIRES_CLARIFICATION \
+                    and given is not None and not given.conflicting_obligations:
+                finding.type = FindingType.AMBIGUITY
+                finding.verification_notes.append(RETYPED_NOTE)
 
 
 KEPT = (SemanticVerdict.SUPPORTED, SemanticVerdict.REQUIRES_CLARIFICATION, SemanticVerdict.NOT_CHECKED)

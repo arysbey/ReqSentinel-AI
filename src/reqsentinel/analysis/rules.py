@@ -343,7 +343,9 @@ def method_semantics_rule(document: Document, facts: DocumentFacts) -> list[Rule
         if other is not block and match is not None:
             evidence.append((other.id, _sentence(other.text, match.start(), match.end())))
         candidates.append(RuleCandidate(
-            rule_id="http.safe_method_changes_state", scope=Scope.SET, criterion="set_consistent", type=FindingType.INCONSISTENCY,
+            # stage 5К: the document against an external standard, not two places of the document against each other —
+            # `nonconforming` (like `http.status_reason_mismatch`), so one place in the document is the whole evidence
+            rule_id="http.safe_method_changes_state", scope=Scope.SET, criterion="set_consistent", type=FindingType.NONCONFORMING,
             title=f"Метод {fact.method} назначен операции, которая меняет данные",
             explanation=(f"По {RFC_9110}, разделы 9.2.1 и 9.3.1, метод {fact.method} безопасный: он не должен менять состояние "
                          "на сервере, а промежуточные узлы и клиенты вправе повторять и кэшировать такие запросы. В документе "

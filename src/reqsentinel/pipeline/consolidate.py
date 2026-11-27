@@ -54,12 +54,14 @@ from .severity import assign_severity
 from .verify import absorb
 from .wire import WireConsolidation, WireRestatements
 
-BATCH_ITEMS = 32  # items per decision request
+BATCH_ITEMS = 48  # items per decision request (32 until stage 5К: recommendations are now compared too, and the 33
+#                    items of the official document would have been cut into two requests whose pairs need bridging)
 MAX_BATCHES = 6  # decision requests per run (before recovery); items beyond are not compared and the pass says so
 MAX_BRIDGES = 2  # extra requests that compare linked pairs a large group left in different requests (stage 5З)
 RESTATE_BATCH = 6  # partial repeats per restatement request
 SAME_QUESTION = 0.6  # word overlap above which a restated item's owner question repeats its cover's question
 TITLE = "Проверка повторов среди принятых замечаний"
+RULE_SOURCE = "Источник правила:"  # the note `verify.rule_finding` writes for a rule with a normative reference
 _CATEGORY = {Category.DEFECT: 0, Category.QUESTION: 1, Category.RECOMMENDATION: 2}
 _VERDICT = {SemanticVerdict.SUPPORTED: 0, SemanticVerdict.REQUIRES_CLARIFICATION: 1, SemanticVerdict.NOT_CHECKED: 2}
 _SEVERITY = {Severity.CRITICAL: 0, Severity.MAJOR: 1, Severity.MINOR: 2, Severity.INFO: 3}
@@ -127,6 +129,12 @@ def _merge(keeper: Finding, other: Finding, reason: str, note: str, outcome: Con
     if keeper.owner_question is None and other.owner_question is not None:
         keeper.owner_question = other.owner_question
     absorb(keeper, other, f"проверка повторов: {_inert(shorten(reason, 200))}")
+    if other.origin is Origin.RULE:  # stage 5К: the rule's normative basis stays visible on the item that is kept
+        source = next((note for note in other.verification_notes if note.startswith(RULE_SOURCE)), None)
+        basis = (f"Сюда объединено замечание детерминированного правила `{other.rule_id}` о том же месте: "
+                 f"{other.title}. {' '.join(other.explanation.split())}" + (f" {source}" if source else ""))
+        if basis not in keeper.verification_notes:
+            keeper.verification_notes.append(basis)
     other.duplicate = True
     other.semantic = SemanticCheck(verdict=SemanticVerdict.DUPLICATE, method="llm_consolidate", reasoning=reason,
                                    duplicate_of=keeper.candidate_id)
@@ -153,11 +161,22 @@ def _claim_keys(finding: Finding) -> set[str]:
     return keys(f"{finding.title} {finding.explanation}")
 
 
-def keeps_distinct_values(item: Finding, keeper: Finding) -> bool:
+def keeps_distinct_values(item: Finding, keeper: Finding, known: set[str] | None = None) -> bool:
     """Stage 5З guard: folding `item` into `keeper` would drop numbers or identifiers only `item` names (another field,
     value or code) — then it is not wholly the same problem, whatever the model says, and it is restated as a partial
-    repeat instead of merged."""
-    return bool(_claim_keys(item) - _claim_keys(keeper))
+    repeat instead of merged.
+
+    Stage 5К: only values of the document count (`known` — the numbers and identifiers of its text). The number of an
+    external standard or of its section («RFC 9110», «9.2.1») names no field, value or code of the document: the
+    official run of 5И kept a rule's finding apart from the model's finding about the same place only because of them,
+    and published the same problem twice. A normative reference is carried over to the kept item by `_merge`."""
+    own = _claim_keys(item) - _claim_keys(keeper)
+    return bool(own if known is None else own & known)
+
+
+def document_keys(document: Document) -> set[str]:
+    """Numbers and identifiers that occur in the document: the values an item can name as its own."""
+    return keys(" ".join(block.text for block in document.blocks))
 
 
 def different_subjects(first: Finding, second: Finding) -> bool:
@@ -364,7 +383,10 @@ def _question_overlap(first: str, second: str) -> float:
 
 def consolidate(client: StructuredClient, document: Document, published: list[Finding],
                 stop_before: bool = False, scope_checks: list[ScopeCheck] | None = None) -> ConsolidationOutcome:
-    eligible = [finding for finding in published if finding.category is not Category.RECOMMENDATION and finding.candidate_id]
+    # stage 5К: recommendations are compared too — two recommendations, or a recommendation and a defect, can state the
+    # same problem (the official run of 5И published such pairs); a defect or a question never folds into one (`_rank`)
+    eligible = [finding for finding in published if finding.candidate_id]
+    known = document_keys(document)
     record = AnalysisPass(id="consolidate", title=TITLE, method="llm+rules", status=PassStatus.DONE, stage="consolidate",
                           unit_name="принятых замечаний", units_total=len(eligible), units_checked=0)
     outcome = ConsolidationOutcome(record)
@@ -426,7 +448,7 @@ def consolidate(client: StructuredClient, document: Document, published: list[Fi
                 if different_subjects(keeper, other):
                     distinct += 1
                     continue
-                if keeps_distinct_values(other, keeper):  # not wholly the same: its own values must survive
+                if keeps_distinct_values(other, keeper, known):  # not wholly the same: its own values must survive
                     pending.append((other, [keeper], reason))
                     changed.add(other.candidate_id)
                     anchors.add(keeper.candidate_id)
@@ -460,7 +482,7 @@ def consolidate(client: StructuredClient, document: Document, published: list[Fi
                     refused += not allowed
                     weaker += bool(allowed)
                     continue
-                if keeps_distinct_values(item, target):  # «whole» per the model, but it names its own values
+                if keeps_distinct_values(item, target, known):  # «whole» per the model, but it names its own values
                     pending.append((item, cover, reason))
                     anchors.update(other.candidate_id for other in cover)
                     changed.add(name)
@@ -485,7 +507,7 @@ def consolidate(client: StructuredClient, document: Document, published: list[Fi
     groups_merged = len(outcome.merged)
     if pending and outcome.error is None:
         try:
-            _restate(client, document, pending, outcome, problems, places_index)
+            _restate(client, document, pending, outcome, problems, places_index, known)
         except STOP_ERRORS as exc:
             outcome.error = exc
             problems.append(f"Сокращение частичных повторов не выполнено ({exc.code}): {exc.message}")
@@ -576,7 +598,8 @@ def _restatements(client: StructuredClient, document: Document, chunk: list[tupl
 
 
 def _restate(client: StructuredClient, document: Document, pending: list[tuple[Finding, list[Finding], str]],
-             outcome: ConsolidationOutcome, problems: list[str], places_index: dict | None = None) -> None:
+             outcome: ConsolidationOutcome, problems: list[str], places_index: dict | None = None,
+             known: set[str] | None = None) -> None:
     """Restate the items that partly repeat others, RESTATE_BATCH per request; code accepts each restatement only
     through `narrow`. An item without an answer leaves the pass incomplete; an item whose restatement code refuses stays
     published in full with a note (a decision about quality, not a gap in coverage)."""
@@ -599,7 +622,7 @@ def _restate(client: StructuredClient, document: Document, pending: list[tuple[F
                 f"отличие (исходная формулировка — в JSON-результате, поле original_wording). {reason}")
             if failure is not None and (restatement.nothing_distinct or failure == NOTHING_LEFT):
                 target = next((other for other in cover if near_places(other, item, places_index or {}, any_distance=True)
-                               and not different_subjects(other, item) and not keeps_distinct_values(item, other)
+                               and not different_subjects(other, item) and not keeps_distinct_values(item, other, known)
                                and _rank(other, "")[:2] <= _rank(item, "")[:2] and not other.duplicate), None)
                 if target is not None:
                     why = ("модель указала, что собственной части нет" if restatement.nothing_distinct

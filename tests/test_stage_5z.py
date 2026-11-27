@@ -262,36 +262,41 @@ def test_batch_boundaries_of_unlinked_items(tmp_path, count, requests, status):
         assert "сверх предела" in outcome.record.reason and len(outcome.record.unconfirmed) == 1
 
 
+OVER = BATCH_ITEMS + 8  # a linked group that does not fit one request (40 while a request held 32; stage 5К: 48)
+
+
 def test_a_linked_group_larger_than_one_request_has_every_pair_compared(tmp_path):
-    """40 items citing one place (more than one request of 32): the 256 pairs across the cut are compared in two
-    bridge requests, so the pass is complete — and says how the pairs were covered."""
-    document = _document(tmp_path, 40)
-    items = [_item(document, number, block=1) for number in range(1, 41)]
+    """Eight items more than one request holds, all citing one place: the pairs across the cut (8 × BATCH_ITEMS) are
+    compared in two bridge requests, so the pass is complete — and says how the pairs were covered."""
+    document = _document(tmp_path, OVER)
+    items = [_item(document, number, block=1) for number in range(1, OVER + 1)]
     client, provider = _client(Script())
     outcome = consolidate(client, document, items)
     stages = [stage for stage, _, _ in provider.calls]
     assert stages == ["consolidate_01", "consolidate_02", "consolidate_bridge_01", "consolidate_bridge_02"]
     assert all(len(_ids(prompt)) <= BATCH_ITEMS for _, _, prompt in provider.calls)
     assert outcome.record.status is PassStatus.DONE
-    assert any(note.startswith("Пары замечаний") and "780; сравнены в одном запросе — 780; не сравнены — 0" in note
+    every = OVER * (OVER - 1) // 2
+    assert any(note.startswith("Пары замечаний") and f"{every}; сравнены в одном запросе — {every}; не сравнены — 0" in note
                for note in outcome.record.notes)
 
 
 def test_a_duplicate_across_the_cut_is_found_by_a_bridge_request(tmp_path):
-    document = _document(tmp_path, 40)
+    document = _document(tmp_path, OVER)
     items = [_item(document, number, block=1, title="Формат поля не задан", explanation="Формат значения поля не задан.")
-             for number in range(1, 41)]
-    script = Script(lambda stage, ids, prompt: {"groups": [{"keep": "C001", "same": ["C040"], "reasoning": "Одно и то же."}]}
+             for number in range(1, OVER + 1)]
+    last = f"C{OVER:03d}"  # the first and the last item are in different requests
+    script = Script(lambda stage, ids, prompt: {"groups": [{"keep": "C001", "same": [last], "reasoning": "Одно и то же."}]}
                     if stage == "consolidate_bridge_01" else {})
     client, _ = _client(script)
     outcome = consolidate(client, document, items)
-    assert [item.candidate_id for item in outcome.merged] == ["C040"]
+    assert [item.candidate_id for item in outcome.merged] == [last]
     assert outcome.record.status is PassStatus.DONE
 
 
 def test_a_budget_stop_in_a_bridge_request_stops_the_pass_without_losing_items(tmp_path):
-    document = _document(tmp_path, 40)
-    items = [_item(document, number, block=1) for number in range(1, 41)]
+    document = _document(tmp_path, OVER)
+    items = [_item(document, number, block=1) for number in range(1, OVER + 1)]
     script = Script(lambda stage, ids, prompt: BudgetExceeded("лимит", "") if "bridge" in stage else {})
     client, provider = _client(script)
     outcome = consolidate(client, document, items)
@@ -301,12 +306,13 @@ def test_a_budget_stop_in_a_bridge_request_stops_the_pass_without_losing_items(t
 
 
 def test_plan_batches_never_exceeds_its_bounds_for_a_huge_linked_group(tmp_path):
-    document = _document(tmp_path, 250)
-    items = [_item(document, number, block=1) for number in range(1, 251)]
+    huge = MAX_BATCHES * BATCH_ITEMS + 58  # 250 while a request held 32 items
+    document = _document(tmp_path, huge)
+    items = [_item(document, number, block=1) for number in range(1, huge + 1)]
     pairs = consolidation.link_pairs(items, {})
     batches, left = plan_batches(items, pairs)
     assert len(batches) == MAX_BATCHES and all(len(batch) <= BATCH_ITEMS for batch in batches)
-    assert len(left) == 250 - MAX_BATCHES * BATCH_ITEMS
+    assert len(left) == huge - MAX_BATCHES * BATCH_ITEMS
     bridges = consolidation.plan_bridges(batches, pairs, {item.candidate_id: item for item in items})
     assert len(bridges) <= consolidation.MAX_BRIDGES and all(len(bridge) <= BATCH_ITEMS for bridge in bridges)
 
