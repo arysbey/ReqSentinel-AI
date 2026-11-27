@@ -335,3 +335,42 @@ def test_F_a_code_cut_in_the_repeat_check_recomputes_severity_without_new_flags(
     assert first.explanation == f"{distinct}." and first.original_wording.narrowed_by[-1].endswith(PROGRAM_CUT.strip())
     assert first.impact_flags == Impact(**CRITICAL_FLAGS)  # the flags are not re-judged, none is invented
     assert first.severity is Severity.MAJOR and STALE_CAP in first.severity_basis
+
+
+# --------------------------------------------------------------------------- reproducibility of request hashes
+
+_PROMPTS = r"""
+import hashlib, json, sys, tempfile
+from pathlib import Path
+from reqsentinel.llm.mock import MockProvider
+from reqsentinel.pipeline.run import analyse
+from tests.test_coverage_gaps import _complete, _doc, _settings
+lines = [f"Лимит перевода по карте клиента для операции типа {index} задаётся в тенге." for index in range(1, 9)]
+path, document = _doc(Path(tempfile.mkdtemp(dir=sys.argv[1])), "# Лимиты\n\n## Требования\n\n" + "\n\n".join(lines) + "\n", "limits.md")
+base, seen = _complete(document), {}
+def handler(stage, system, prompt):
+    seen[stage] = hashlib.sha256((system + "\0" + prompt).encode()).hexdigest()
+    seen[stage + ":terms"] = "общие термины: " in prompt
+    return base(stage, system, prompt)
+analyse(path, _settings(), MockProvider(handler))
+print(json.dumps(seen, sort_keys=True))
+"""
+
+
+def test_every_request_is_the_same_in_every_process(tmp_path):
+    """Before (5И): the shared-term hints of the set_logic prompt were ordered by idf only; equal weights kept the order
+    of a Python set, which changes with PYTHONHASHSEED — so the same document gave a different request (and request
+    hash) in every process, and resume or replay of a live run failed at set_logic."""
+    import os
+    import subprocess
+    import sys
+
+    root = Path(__file__).parents[1]
+    outputs = []
+    for seed in ("0", "1", "2", "3"):
+        env = {**os.environ, "PYTHONHASHSEED": seed, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
+        done = subprocess.run([sys.executable, "-c", _PROMPTS, str(tmp_path)], cwd=root, env=env, capture_output=True,
+                              text=True, encoding="utf-8", check=True)
+        outputs.append(done.stdout.strip().splitlines()[-1])
+    assert '"set_logic:terms": true' in outputs[0]  # the fixture does exercise tied shared terms
+    assert len(set(outputs)) == 1

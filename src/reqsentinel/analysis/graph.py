@@ -117,7 +117,9 @@ def build_model(document: Document, requirements: list[Requirement], facts: Docu
                 lexical = weight / norm
                 score += 2.0 * lexical
                 if lexical >= 0.15:
-                    top = sorted(shared, key=lambda term: -idf[term])[:3]
+                    # stage 5И: ties broken by the term itself — set order depends on PYTHONHASHSEED, so without it
+                    # the prompt (and its request hash) changed from process to process and resume/replay failed
+                    top = sorted(shared, key=lambda term: (-idf[term], term))[:3]
                     reasons.append("общие термины: " + ", ".join(top))
             common = (a.tags & b.tags) - {"range"}
             if common:
