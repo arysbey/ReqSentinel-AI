@@ -35,7 +35,7 @@ EVAL = ROOT / "eval"
 sys.path.insert(0, str(ROOT / "src"))
 
 from reqsentinel.config import load_settings  # noqa: E402
-from reqsentinel.models import AnalysisRun, SemanticVerdict  # noqa: E402
+from reqsentinel.models import CONFIRMED, AnalysisRun, SemanticVerdict  # noqa: E402
 from reqsentinel.pipeline.baseline import BaselineResult, run_baseline  # noqa: E402
 from reqsentinel.pipeline.run import analyse  # noqa: E402
 from reqsentinel.report.markdown import render_markdown  # noqa: E402
@@ -66,6 +66,9 @@ def pipeline_prediction(run: AnalysisRun, split: str, name: str) -> dict:
         "predictions": [{"id": finding.id, "category": finding.category.value, "type": finding.type.value,
                          "severity": finding.severity.value, "rule_id": finding.rule_id, "found_by": finding.found_by,
                          "not_checked": bool(finding.semantic and finding.semantic.verdict is SemanticVerdict.NOT_CHECKED),
+                         # stage 5И: whether the item counts as a confirmed defect, and whether a part the critic did
+                         # not support stays inseparably in it (such an item is never a confirmed prediction)
+                         "confirmed": finding.assurance in CONFIRMED, "unconfirmed": bool(finding.unconfirmed_parts),
                          "title": finding.title, "lines": _lines(finding.verified_spans)} for finding in run.findings],
         "candidates_total": len(candidates), "anchored_total": sum(finding.anchored for finding in candidates),
         "semantic": verdicts,
@@ -90,6 +93,7 @@ def baseline_prediction(result: BaselineResult, split: str, name: str) -> dict:
         "fallback_events": [f"{event['stage']}: {event['from']} → {event['to']} ({event['reason']})" for event in result.fallback_events],
         "predictions": [{"id": f"B-{number:03d}", "category": "defect", "type": finding.type.value,
                          "severity": finding.severity.value, "rule_id": None, "found_by": "baseline", "not_checked": False,
+                         "confirmed": False, "unconfirmed": False,
                          "title": finding.title, "lines": _lines(finding.verified_spans)}
                         for number, finding in enumerate(result.findings, start=1)],
         "candidates_total": len(candidates), "anchored_total": sum(finding.anchored for finding in candidates),

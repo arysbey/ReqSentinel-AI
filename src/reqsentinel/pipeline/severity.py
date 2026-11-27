@@ -24,12 +24,21 @@ Rule (also printed in the report):
 - major — any of {conflicting obligations, blocks implementation, blocks testing, customer/money impact};
 - minor — otherwise, when only the wording is affected, or when the consequence is not behavioural (metadata, layout,
   naming, configuration values) and touches neither customers, money nor conflicting obligations;
-- an item that was not semantically checked is never critical.
+- an item that was not semantically checked is never critical;
+- stage 5И: neither is an item whose wording keeps a part the critic refuted or did not prove (`unconfirmed_parts`),
+  nor one that code shortened itself after its impact facts were given: those facts describe the wording before the
+  cut, and code does not re-judge them (no flag is invented or dropped). The cap is stated in the severity basis.
 The number of places a finding cites plays no part: a gap or an ambiguity proven by one quotation can be critical.
 """
 from __future__ import annotations
 
 from ..models import Category, Finding, Impact, SemanticVerdict, Severity, Verification
+
+PROGRAM_CUT_MARK = "сокращено программой"  # narrowing.PROGRAM_CUT, without importing the narrowing module
+PARTIAL_CAP = ("часть утверждения критик счёл опровергнутой или не доказанной, а отделить её от формулировки не удалось "
+               "— подтверждённым дефектом замечание не считается")
+STALE_CAP = ("формулировку сократила программа, а признаки последствий относятся к формулировке до сокращения и не "
+             "перепроверялись — оставшаяся часть может не обосновывать критичность")
 
 LOW_CONFIDENCE = 0.5
 _FLAG_RU = {
@@ -65,9 +74,11 @@ def assign_severity(finding: Finding) -> None:
     confident = finding.confidence is None or finding.confidence >= LOW_CONFIDENCE
     serious = serious_consequence(impact)
     core = impact.core_business_flow and (not impact.boundary_only or serious)
+    partial = bool(finding.unconfirmed_parts)
+    stale = cut_by_code(finding)
     if (impact.local_wording_only or impact.non_behavioural) and not harm and not impact.conflicting_obligations:
         severity = Severity.MINOR
-    elif strong and harm and core and proven and confident:
+    elif strong and harm and core and proven and confident and not partial and not stale:
         severity = Severity.CRITICAL
     elif strong or harm:
         severity = Severity.MAJOR
@@ -86,5 +97,15 @@ def assign_severity(finding: Finding) -> None:
             caps.append("подтверждена только часть цитат")
         if not confident:
             caps.append("модель сама указала низкую уверенность")
+        if partial:
+            caps.append(PARTIAL_CAP)
+        if stale:
+            caps.append(STALE_CAP)
     finding.severity = severity
     finding.severity_basis = f"Основание: {reasons}." + (f" Не критичная, потому что {', '.join(caps)}." if caps else "")
+
+
+def cut_by_code(finding: Finding) -> bool:
+    """Whether code shortened the wording itself (a verbatim cut after a refused restatement) at any point."""
+    record = finding.original_wording
+    return record is not None and any(PROGRAM_CUT_MARK in by for by in record.narrowed_by)

@@ -621,7 +621,9 @@ def _restate(client: StructuredClient, document: Document, pending: list[tuple[F
             by_model = item.original_wording is not None and not item.original_wording.narrowed_by[-1].endswith("программой)")
             if entry.impact is not None and by_model:  # the flags describe the model's text, not code's own cut
                 item.impact_flags = Impact(**entry.impact.model_dump())
-                assign_severity(item)
+            # stage 5И: after code's own cut the old flags stay (none is invented), but the severity is recomputed:
+            # flags given for the longer wording cannot make the shortened one critical (`severity.cut_by_code`)
+            assign_severity(item)
             question = item.owner_question
             for other in cover:
                 if question is not None and other.owner_question is not None and \

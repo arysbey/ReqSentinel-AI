@@ -548,14 +548,15 @@ def settle_statuses(reviews: list[RequirementReview], set_assessments: list[Crit
     """Final statuses come from PUBLISHED findings; the model's own status is only a starting point.
 
     A defect makes the criterion FAIL (UNCERTAIN if the model itself reported low confidence); a question makes
-    it UNCERTAIN; a recommendation does not change the status.
+    it UNCERTAIN; a recommendation does not change the status. Stage 5И: a defect the critic supported only in part,
+    whose refuted or unproven part could not be separated (`unconfirmed_parts`), makes it UNCERTAIN, not FAIL.
     """
 
     def settle(assessment: CriterionAssessment, findings: list[Finding], reviewed: bool) -> None:
         assessment.finding_ids = [finding.id for finding in findings]
         relevant = [finding for finding in findings if finding.category is not Category.RECOMMENDATION]
         if relevant:
-            confident = any(finding.category is Category.DEFECT
+            confident = any(finding.category is Category.DEFECT and not finding.unconfirmed_parts
                             and (finding.confidence is None or finding.confidence >= LOW_CONFIDENCE) for finding in relevant)
             assessment.status = Status.FAIL if confident else Status.UNCERTAIN
         elif not reviewed or assessment.model_status is None:

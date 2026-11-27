@@ -17,6 +17,7 @@ from ..models import (
     Status,
 )
 from ..pipeline.decide import coverage_gaps, decision_queue, duplicate_holder, pass_reach, scope_outcome
+from ..pipeline.narrowing import DISPUTED
 from ..rubric import ALL, INDIVIDUAL, SET, title
 from ..textnorm import shorten
 
@@ -172,6 +173,38 @@ ASSURANCE_RU = {
 }
 ASSURANCE_SHORT_RU = {Assurance.ESTABLISHED_BY_RULE: "доказано кодом", Assurance.CRITIC_SUPPORTED: "подтверждено критиком",
                       Assurance.UNVERIFIED: "не проверено", Assurance.REJECTED: "отклонено"}
+# stage 5И: checked by the critic, but a refuted or unproven part could not be separated — not a confirmed defect
+PARTIAL_RU = ("подтверждено критиком лишь частично: оспоренную часть не удалось отделить от формулировки — кандидат, а не "
+              "подтверждённый дефект; нужен просмотр человеком")
+PARTIAL_SHORT_RU = "подтверждено частично"
+
+
+def assurance_ru(finding: Finding, short: bool = False) -> str:
+    if finding.assurance is Assurance.UNVERIFIED and finding.unconfirmed_parts:
+        return PARTIAL_SHORT_RU if short else PARTIAL_RU
+    return (ASSURANCE_SHORT_RU if short else ASSURANCE_RU)[finding.assurance]
+
+
+def semantic_ru(finding: Finding) -> str:
+    """The semantic verdict as shown; a SUPPORTED verdict with an inseparable unsupported part reads «частично»."""
+    check = finding.semantic
+    if check is not None and check.verdict is SemanticVerdict.SUPPORTED and finding.unconfirmed_parts:
+        return "подтверждено частично (оспоренная часть не отделена)"
+    return SEMANTIC_RU[check.verdict] if check is not None else ""
+
+
+def unchecked_lines(run: AnalysisRun) -> list[str]:
+    """The appendix lines on published items that are not confirmed: without a semantic verdict, and (stage 5И)
+    checked but supported only in part."""
+    unverified = [finding for finding in run.findings if finding.assurance is Assurance.UNVERIFIED]
+    not_checked = [finding.id for finding in unverified if not finding.unconfirmed_parts]
+    partial = [finding.id for finding in unverified if finding.unconfirmed_parts]
+    lines = [f"Опубликованных замечаний без семантической проверки: {len(not_checked)}"
+             + (f" ({', '.join(not_checked)})." if not_checked else ".")]
+    if partial:
+        lines.append(f"Замечаний, подтверждённых критиком лишь частично (не подтверждённые дефекты): {len(partial)} "
+                     f"({', '.join(partial)}).")
+    return lines
 VERIFICATION_RU = {"verified": "все цитаты найдены в исходном тексте",
                    "partially_verified": "найдена часть цитат; опубликованы только найденные",
                    "rejected": "цитаты не подтверждены"}
@@ -245,7 +278,7 @@ def _finding_ref(finding: Finding) -> str:
     label = SEVERITY_RU[finding.severity.value] if finding.category is Category.DEFECT else (
         f"вопрос, приоритет: {SEVERITY_RU[finding.severity.value]}" if finding.category is Category.QUESTION else "рекомендация")
     if finding.assurance is Assurance.UNVERIFIED:
-        label += ", не проверено"
+        label += f", {assurance_ru(finding, short=True)}"
     return f"**{finding.id}** [{label}] {_text(finding.title)}"
 
 
@@ -405,7 +438,11 @@ UNCONFIRMED_LABEL = "Не подтверждено, выводом отчёта 
 
 
 def unconfirmed_text(finding: Finding) -> str:
-    parts = "; ".join(f"«{part}»" for part in finding.unconfirmed_parts)
+    named = [part for part in finding.unconfirmed_parts if part != DISPUTED]
+    if not named:  # stage 5И: the critic disputed a part without naming it verbatim
+        return ("критик счёл часть утверждения опровергнутой или не доказанной, но дословно её не назвал; поэтому "
+                "подтверждённым не считается всё утверждение (что оспорено — в строке семантической проверки)")
+    parts = "; ".join(f"«{part}»" for part in named)
     return (f"{parts} — критик счёл эту часть опровергнутой или не доказанной, а отделить её от остального "
             "утверждения без изменения смысла программа не смогла")
 
@@ -414,7 +451,7 @@ def _semantic_line(finding: Finding) -> list[str]:
     if finding.semantic is None:
         return []
     check = finding.semantic
-    lines = [f"- **Семантическая проверка:** {SEMANTIC_RU[check.verdict]} ({METHOD_RU.get(check.method, check.method)})"
+    lines = [f"- **Семантическая проверка:** {semantic_ru(finding)} ({METHOD_RU.get(check.method, check.method)})"
              + (f". {_text(check.reasoning)}" if check.reasoning else "")]
     lines += [f"  - Учтённый текст документа: {_quote(item.span, 200)}" for item in check.counter_evidence if item.span]
     return lines
@@ -427,7 +464,7 @@ def _finding_card(run: AnalysisRun, finding: Finding) -> list[str]:
     lines = [
         f"### {finding.id}. {_text(finding.title)}", "",
         f"- **Категория:** {CATEGORY_RU[finding.category]} · **Критичность:** {severity}",
-        f"- **Доказанность:** {ASSURANCE_RU[finding.assurance]}",
+        f"- **Доказанность:** {assurance_ru(finding)}",
         f"- **Критерий:** {title(finding.criterion)} · **Тип:** {TYPE_RU.get(finding.type.value, finding.type.value)}"
         f" · **Уровень:** {'набор требований' if finding.scope.value == 'set' else 'отдельное требование'} · **Источник:** {_source(finding)}",
         f"- **Требования:** {requirements}",
@@ -695,9 +732,8 @@ def render_markdown(run: AnalysisRun, note: str | None = None) -> str:
         out.append("")
     unproven = sum(assessment.status is Status.UNCERTAIN and not assessment.finding_ids
                    for review in run.reviews for assessment in review.assessments)
-    not_checked = [finding.id for finding in run.findings if finding.assurance is Assurance.UNVERIFIED]
     out += [f"- Статусов «требует уточнения» без подтверждённого замечания: {unproven}.",
-            f"- Опубликованных замечаний без семантической проверки: {len(not_checked)}" + (f" ({', '.join(not_checked)})." if not_checked else "."),
+            *(f"- {line}" for line in unchecked_lines(run)),
             f"- Текста с формулировкой обязательства вне выделенных требований: {len(run.uncovered_normative)}.",
             f"- {limitations(run)}", ""]
 

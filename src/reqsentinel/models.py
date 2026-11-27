@@ -209,7 +209,9 @@ class Assurance(StrEnum):
 
     Only ESTABLISHED_BY_RULE and CRITIC_SUPPORTED count as confirmed. An item without a semantic verdict (NOT_CHECKED,
     or a run made before the semantic check existed) is UNVERIFIED: a candidate whose citations exist, never a
-    confirmed defect.
+    confirmed defect. So is an item the critic supported only in part, when the refuted or unproven part could not be
+    separated from its wording (`Finding.unconfirmed_parts`, stage 5И): the critic did not support the claim as
+    published, so it counts nowhere as confirmed (counters, criteria, scope, readiness, evaluation predictions).
     """
 
     ESTABLISHED_BY_RULE = "established_by_rule"
@@ -388,6 +390,8 @@ class Finding(BaseModel):
         if check.verdict in (SemanticVerdict.CONTRADICTED_BY_SOURCE, SemanticVerdict.INSUFFICIENT_EVIDENCE,
                              SemanticVerdict.DUPLICATE):
             return Assurance.REJECTED
+        if self.unconfirmed_parts:  # stage 5И: a part the critic did not support stays inseparably in the claim
+            return Assurance.UNVERIFIED
         if check.verdict is SemanticVerdict.SUPPORTED and check.method == "rule":
             return Assurance.ESTABLISHED_BY_RULE
         if check.method == "llm_critic":  # SUPPORTED or REQUIRES_CLARIFICATION by the independent critic

@@ -297,9 +297,11 @@ def coverage_gaps(run: AnalysisRun) -> list[str]:
 
 
 def unchecked_critical(run: AnalysisRun) -> list[Finding]:
-    """Published items without a semantic verdict that their finder proposed as critical (model_severity)."""
+    """Published items without a semantic verdict that their finder proposed as critical (model_severity). An item the
+    critic checked and supported only in part (`unconfirmed_parts`) is not pending a check: the part that could have made
+    it critical was not supported, so it does not hold the verdict back (stage 5И)."""
     return [finding for finding in run.findings if finding.assurance is Assurance.UNVERIFIED
-            and finding.category is not Category.RECOMMENDATION
+            and not finding.unconfirmed_parts and finding.category is not Category.RECOMMENDATION
             and (finding.model_severity or finding.severity) is Severity.CRITICAL]
 
 
@@ -349,10 +351,17 @@ def decide(run: AnalysisRun) -> ReadinessDecision:
     if questions:
         reasons.append(f"Открытых вопросов к владельцу документа: {len(questions)} (из них важных: {len(urgent)}); "
                        "ответы нужны до реализации затронутых требований (Приложение Б).")
-    unverified = [finding for finding in run.findings if finding.assurance is Assurance.UNVERIFIED]
+    unverified = [finding for finding in run.findings if finding.assurance is Assurance.UNVERIFIED
+                  and not finding.unconfirmed_parts]
     if unverified:
         reasons.append(f"Опубликованных замечаний без семантической проверки: {len(unverified)} — это кандидаты, а не "
                        "подтверждённые дефекты; их должен просмотреть человек.")
+    partial = [finding for finding in run.findings if finding.assurance is Assurance.UNVERIFIED and finding.unconfirmed_parts]
+    if partial:
+        reasons.append(f"Замечаний, которые критик подтвердил лишь частично, а неподтверждённую часть отделить не удалось: "
+                       f"{len(partial)} ({', '.join(finding.id for finding in partial[:GAP_ITEMS_SHOWN])}"
+                       f"{' и др.' if len(partial) > GAP_ITEMS_SHOWN else ''}) — подтверждёнными дефектами они не "
+                       "считаются; их должен просмотреть человек.")
     unproven = sum(assessment.status is Status.UNCERTAIN and not assessment.finding_ids
                    for review in run.reviews for assessment in review.assessments)
     unproven += sum(assessment.status is Status.UNCERTAIN and not assessment.finding_ids for assessment in run.set_assessments)

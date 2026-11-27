@@ -15,8 +15,6 @@ from ..rubric import ALL, INDIVIDUAL, SET, title
 from ..textnorm import shorten
 from .markdown import (
     APPENDIX_D_TITLE,
-    ASSURANCE_RU,
-    ASSURANCE_SHORT_RU,
     CATEGORY_RU,
     CRITIC_STEP,
     KEY_TYPES,
@@ -26,7 +24,6 @@ from .markdown import (
     PARTIAL_STATUS_RU,
     ROLE_RU,
     SCOPE_HEADER,
-    SEMANTIC_RU,
     SEVERITY_RU,
     STATUS_MARK,
     STATUS_RU,
@@ -36,6 +33,7 @@ from .markdown import (
     VERIFICATION_RU,
     _usage_rows,
     appendix_d_intro,
+    assurance_ru,
     completion_text,
     defect_count_line,
     generation_text,
@@ -46,6 +44,8 @@ from .markdown import (
     rejected_rows,
     repeat_step,
     scope_rows,
+    semantic_ru,
+    unchecked_lines,
     unconfirmed_text,
 )
 
@@ -151,7 +151,7 @@ def _ref(finding: Finding) -> str:
     label = SEVERITY_RU[finding.severity.value] if finding.category is Category.DEFECT else (
         f"вопрос, приоритет: {SEVERITY_RU[finding.severity.value]}" if finding.category is Category.QUESTION else "рекомендация")
     if finding.assurance is Assurance.UNVERIFIED:
-        label += ", не проверено"
+        label += f", {assurance_ru(finding, short=True)}"
     return f"{finding.id} [{label}] {finding.title}"
 
 
@@ -165,14 +165,14 @@ def _badges(finding: Finding) -> list[tuple[str, str]]:
         badges.append((SEVERITY_RU[finding.severity.value], SEVERITY_TONE[finding.severity.value]))
     else:
         badges.append((f"приоритет — {SEVERITY_RU[finding.severity.value]}", "muted"))
-    badges.append((ASSURANCE_SHORT_RU[finding.assurance], ASSURANCE_TONE[finding.assurance]))
+    badges.append((assurance_ru(finding, short=True), ASSURANCE_TONE[finding.assurance]))
     return badges
 
 
 def finding_card(run: AnalysisRun, finding: Finding) -> Card:
     requirements = ", ".join(_req_label(run, req_id) for req_id in finding.requirement_ids) or "набор в целом"
     fields = [
-        ("Доказанность", ASSURANCE_RU[finding.assurance]),
+        ("Доказанность", assurance_ru(finding)),
         ("Критерий", title(finding.criterion)),
         ("Тип", TYPE_RU.get(finding.type.value, finding.type.value)),
         ("Уровень", "набор требований" if finding.scope.value == "set" else "отдельное требование"),
@@ -194,7 +194,7 @@ def finding_card(run: AnalysisRun, finding: Finding) -> Card:
         fields.append(("Почему такая критичность", finding.severity_basis))
     if finding.semantic is not None:
         check = finding.semantic
-        fields.append(("Семантическая проверка", f"{SEMANTIC_RU[check.verdict]} ({METHOD_RU.get(check.method, check.method)})"
+        fields.append(("Семантическая проверка", f"{semantic_ru(finding)} ({METHOD_RU.get(check.method, check.method)})"
                        + (f". {check.reasoning}" if check.reasoning else "")))
     confidence = f"; уверенность, указанная моделью, {finding.confidence:.2f} (не вероятность)" if finding.confidence is not None else ""
     fields.append(("Проверка цитат", VERIFICATION_RU[finding.verification.value] + confidence))
@@ -442,15 +442,13 @@ def build_view(run: AnalysisRun, note: str | None = None) -> ReportView:
 
     unproven = sum(assessment.status is Status.UNCERTAIN and not assessment.finding_ids
                    for review in run.reviews for assessment in review.assessments)
-    not_checked = [finding.id for finding in run.findings if finding.assurance is Assurance.UNVERIFIED]
     sections.append(Section("app-e", "Приложение Д. Покрытие анализа и ограничения", [
         _passes_table(run),
         *([Para("Пункты собственного чек-листа или шаблона документа без ответа и описания процессов, которые программа "
                 "передала проходу полноты, с его явной оценкой: нужна ли тема для объёма этого документа и раскрыта ли она."),
            Table(SCOPE_HEADER, scope_rows(run), [1.0, 2.0, 0.9, 0.9, 2.4, 0.9], small=True)] if run.scope_checks else []),
         Bullets([f"Статусов «требует уточнения» без подтверждённого замечания: {unproven}.",
-                 f"Опубликованных замечаний без семантической проверки: {len(not_checked)}"
-                 + (f" ({', '.join(not_checked)})." if not_checked else "."),
+                 *unchecked_lines(run),
                  f"Текста с формулировкой обязательства вне выделенных требований: {len(run.uncovered_normative)}.",
                  limitations(run)])]))
 

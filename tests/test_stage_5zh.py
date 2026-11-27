@@ -415,14 +415,36 @@ def test_a_narrowed_claim_leaves_no_removed_part_in_the_question_options_scenari
 
 
 def test_a_restated_owner_question_replaces_the_old_one_and_why_it_matters_follows_the_impact(tmp_path):
+    # Stage 5И: a restated consequence, question or option is accepted only as a deletion of its own previous text
+    # (`_deletion_of`); the 5Ж fixture re-asked a question in new words — that case is now refused, see the next test.
+    finding = _refuted(tmp_path)
+    finding.impact = "Клиент не разберёт тело ошибки и коды 403 и 404."
+    finding.owner_question = OwnerQuestion(question="Какое тело ошибки возвращается с кодами 400, 403 и 404?",
+                                           options=["Тело ошибки по RFC 9457", "Только 403"], why_it_matters=finding.impact)
+    narrow(finding, WireRestatement(
+        title="Не описаны код 400 и тело ошибки", explanation="Для операции не описаны код ответа 400 и тело ошибки.",
+        consequence="Клиент не разберёт тело ошибки.", removed=["403 и 404"],
+        owner_question=WireOwnerQuestion(question="Какое тело ошибки возвращается с кодами 400?",
+                                         options=["По RFC 9457", "Свой формат"])), "критик", "Сужено.")
+    assert finding.owner_question.question == "Какое тело ошибки возвращается с кодами 400?"
+    assert finding.owner_question.options == ["По RFC 9457"]  # «Свой формат» is a new option, not a deletion
+    assert finding.owner_question.why_it_matters == finding.impact == "Клиент не разберёт тело ошибки."
+
+
+def test_a_restated_field_in_new_words_is_refused_and_the_stale_one_removed(tmp_path):
+    """Stage 5И (E): before, a derived field could be any text in the vocabulary of the claim and of its old text — so
+    the same words could reverse a relation or move a condition. Now a re-asked question or consequence in new words is
+    refused; the old one that states the removed part is removed, nothing is invented."""
     finding = _refuted(tmp_path)
     narrow(finding, WireRestatement(
         title="Не описаны код 400 и тело ошибки", explanation="Для операции не описаны код ответа 400 и тело ошибки.",
         consequence="Клиент не обработает ошибку 400.", removed=["403 и 404"],
         owner_question=WireOwnerQuestion(question="Какое тело ошибки возвращается с кодом 400?",
                                          options=["По RFC 9457", "Свой формат"])), "критик", "Сужено.")
-    assert finding.owner_question.question == "Какое тело ошибки возвращается с кодом 400?"
-    assert finding.owner_question.why_it_matters == finding.impact == "Клиент не обработает ошибку 400."
+    assert finding.explanation == "Для операции не описаны код ответа 400 и тело ошибки."
+    assert finding.owner_question is None  # the old question asked about 403 and 404 only
+    assert finding.impact != "Клиент не обработает ошибку 400." and "403" not in (finding.impact or "")
+    assert finding.original_wording.owner_question.question == "Какие коды 403 и 404 возвращаются?"
 
 
 def test_a_restatement_keeping_the_part_it_calls_removed_is_refused(tmp_path):

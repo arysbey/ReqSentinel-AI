@@ -6,12 +6,17 @@ it appears in the original wording. Code decides whether to trust it (stage 5З 
 authority, the critic's reasoning is a hypothesis, and lexical overlap is no proof of meaning):
 - the restated claim (title and explanation) must be a deletion of the published wording (`derivation`): every sentence
   is a sentence of it with words deleted in order, keeping its negations and every condition, time or scope marker;
-- the derived fields (consequence, proposal, owner question, options, acceptance scenario) may rephrase, but only with
-  the vocabulary of the narrowed claim and of their own previous text (`_within`): nothing new may enter;
+- the restated explanation may delete only what the check named as removed (plus connectors and function words): an
+  unexplained deletion can drop an actor, a quantity or an exception (stage 5И);
+- the derived fields (consequence, proposal, owner question, options, acceptance scenario) may only be their own previous
+  text with words deleted (`_deletion_of`, stage 5И): a shared vocabulary can still reverse a relation or move a
+  condition, a deletion of the field's own text cannot add one;
 - a refused restatement that named the removed part is replaced by code's own verbatim cut (`cut`); a refused text's
   new propositions are kept as hypotheses of the check (`Finding.proposed_claims`), never published in the finding;
 - a critic's refuted part that cannot be separated stays in the text but is flagged (`flag_unconfirmed`): it is listed,
-  the card says it is not a finding of the report, and the fields stating it are removed.
+  the card says it is not a finding of the report, and the fields stating it (the consequence included) are removed and
+  quoted in the notes; a part the critic disputed without naming it verbatim marks the whole wording (`flag_disputed`).
+  Such an item is never a confirmed defect (`Finding.assurance`), never critical, never fails a criterion on its own.
 Then every derived field is checked against the removed part (`mentions`): a field that still states it is dropped;
 "why it matters" always follows the published consequence; a quotation that supports only the removed part leaves the
 published evidence (kept in `original_wording.evidence`) when the finding keeps enough evidence without it. The original
@@ -161,7 +166,19 @@ NEGATIONS = {"не", "нет", "ни", "без", "not", "no", "never", "without"
 MARKERS = {"если", "при", "после", "до", "когда", "пока", "только", "лишь", "кроме", "исключением", "случае", "течение",
            "раньше", "позже", "позднее", "if", "when", "after", "before", "until", "unless", "only", "except", "within"}
 NEUTRAL = {"и", "а", "но", "также", "and", "but", "also"}  # connectors a deletion may need to stay grammatical
+# numbers and quantity words: dropped from a kept clause they change the claim («после трёх попыток» → «после попыток»)
+QUANTITY = {"один", "одна", "одно", "одного", "одной", "одну", "два", "две", "двух", "три", "трех", "трем", "четыре",
+            "четырех", "пять", "пяти", "шесть", "шести", "семь", "семи", "восемь", "девять", "десять", "десяти", "сто",
+            "тысяча", "тысяч", "дважды", "трижды", "однократно", "первый", "первая", "первое", "первые", "первых",
+            "двумя", "тремя", "пятью", "десятью", "одним", "одном", "сотни", "тысячи",
+            "последний", "последняя", "последние", "все", "всех", "всем", "весь", "вся", "каждый", "каждая",
+            "каждое", "каждого", "каждой", "любой", "любая", "любое", "любого", "более", "менее", "больше", "меньше",
+            "свыше", "максимум", "минимум", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+            "once", "twice", "first", "last", "all", "every", "each", "any", "more", "less", "fewer", "least", "most"}
 NEW_CLAIM = "переформулировка добавляет утверждения, которых нет в исходной формулировке"
+UNNAMED = "переформулировка удаляет части, которые проверка не назвала убранными"
+PROGRAM_CUT = " (сокращено программой)"
+DISPUTED = "часть утверждения, оспоренная критиком без дословного указания"
 NOTHING_LEFT = "после удаления названных частей в формулировке не осталось собственного утверждения"
 
 
@@ -210,14 +227,16 @@ def derivation(sentence: str, source: str) -> str | None:
     reason it is not a deletion."""
     src = _tokens(source)
     kept: list[int] = []
+    drawn: dict[int, set[int]] = {}  # clause of the new sentence -> the source clauses its words come from
     position = 0
-    for stem, _ in _tokens(sentence):
+    for stem, own in _tokens(sentence):
         match = next((index for index in range(position, len(src)) if _same(src[index][0], stem)), None)
         if match is None:
             if stem in NEUTRAL:
                 continue
             return "new"
         kept.append(match)
+        drawn.setdefault(own, set()).add(src[match][1])
         position = match + 1
     if not kept:
         return "empty"
@@ -237,18 +256,64 @@ def derivation(sentence: str, source: str) -> str | None:
             return "negation"
         if stem in MARKERS and (clause in clauses or opening.get(clause) == index):
             return "condition"
+    listed = _listed(src)
+    # stage 5И: one clause of the new text built from pieces of two source clauses can reverse the claim («запрос с
+    # неверным токеном отклоняется, запрос с истёкшим токеном не отклоняется» → «запрос с неверным токеном не
+    # отклоняется»; «счёт выставляется клиенту, партнёру не выставляется» → «счёт клиенту партнёру не выставляется»):
+    # words of different clauses may be joined only when those clauses are kept whole. The one exception is a list of
+    # numbers trimmed before a connector («коды 400, 403 и 404 и тело ошибки» → «код 400 и тело ошибки»).
+    for touched in drawn.values():
+        if len(touched) > 1 and any(_partial(src, chosen, clause, listed) for clause in touched):
+            return "stitch"
+    # a number or quantity word may not leave a kept clause while a word it qualifies stays («после трёх неверных
+    # попыток» → «после неверных попыток», «все запросы» → «запросы»); an item of a list of numbers may
+    # («коды 400, 403 и 404» → «коды 400»), and «и 48 часов в примере» may go whole
+    for index, (stem, clause) in enumerate(src):
+        if index in chosen or clause not in clauses or index in listed or not (stem[0].isdigit() or stem in QUANTITY):
+            continue
+        if any(0 <= other < len(src) and src[other][1] == clause and other in chosen and src[other][0] not in NEUTRAL
+               for other in (index - 1, index + 1)):
+            return "quantity"
     if len(kept) < 3 and len(kept) < len(src):
         return "too_short"
     return None
+
+
+def _listed(src: list[tuple[str, int]]) -> set[int]:
+    """Positions of numbers that are items of a list of numbers («400, 403 и 404»): the nearest word on one side,
+    connectors aside, is a number too."""
+    numbers = {index for index, (stem, _) in enumerate(src) if stem[0].isdigit()}
+    found = set()
+    for index in numbers:
+        for step in (-1, 1):
+            other = index + step
+            while 0 <= other < len(src) and src[other][0] in NEUTRAL:
+                other += step
+            if other in numbers:
+                found.add(index)
+    return found
+
+
+def _partial(src: list[tuple[str, int]], chosen: set[int], clause: int, listed: set[int]) -> bool:
+    """Whether a source clause lost words other than connectors — unless it only lost list numbers and what is kept of it
+    starts with a connector (a trimmed list joined to the next conjunct)."""
+    members = [index for index, (_, own) in enumerate(src) if own == clause]
+    lost = [index for index in members if index not in chosen and src[index][0] not in NEUTRAL]
+    if not lost:
+        return False
+    kept = [index for index in members if index in chosen]
+    return not (all(index in listed for index in lost) and kept and src[kept[0]][0] in NEUTRAL)
 
 
 def _sources(*texts: str | None) -> list[str]:
     return [sentence for text in texts if text for sentence in _sentences(_clean(text)) if sentence]
 
 
-LOST = ("negation", "condition", "too_short", "empty")  # a subsequence of the wording that lost something
+LOST = ("negation", "condition", "stitch", "quantity", "too_short", "empty")  # a subsequence that lost something
 REFUSAL = {"new": NEW_CLAIM, "negation": "переформулировка теряет отрицание исходной формулировки",
            "condition": "переформулировка теряет условие, срок или ограничение исходной формулировки",
+           "stitch": "переформулировка соединяет куски разных частей предложения и может изменить их смысл",
+           "quantity": "переформулировка теряет число или количественное ограничение исходной формулировки",
            "too_short": "от предложения исходной формулировки в переформулировке осталось меньше трёх слов",
            "empty": "переформулировка пустая"}
 
@@ -338,21 +403,45 @@ _FUNCTION = {"в", "во", "на", "по", "с", "со", "к", "ко", "о", "о
              "or", "it"}
 
 
-def _within(text: str | None, allowed: str) -> bool:
-    """A derived field (consequence, proposal, owner question, option, acceptance scenario) may rephrase, but only with
-    the vocabulary of the claim it serves and of its own previous text: no new concept, value, identifier, negation or
-    condition. Interrogatives and prepositions are free; everything else must already be there."""
-    if not text:
+def _deletion_of(text: str | None, previous: str | None) -> bool:
+    """Stage 5И (was `_within`, a vocabulary test): a derived field (consequence, proposal, owner question, acceptance
+    scenario) may only be its own previous text with words deleted (`derivation`, with every rule on negations,
+    conditions, joined clauses and quantities). The same words can reverse a relation or move a condition; a deletion of
+    the field's own text cannot add either."""
+    if not text or not previous:
         return False
-    if keys(text) - keys(allowed):
-        return False
-    known = [stem for stem, _ in _tokens(allowed)]
-    for stem, _ in _tokens(text):
-        if stem in NEUTRAL or stem in _FUNCTION or any(_same(stem, word) for word in _ASKING) \
-                or any(_same(stem, word) for word in known):
-            continue
-        return False
-    return True
+    return _clean(text) == _clean(previous) or not refusals(text, _sources(previous))
+
+
+def _kept(sentence: str, src: list[tuple[str, int]]) -> set[int]:
+    """The positions of `src` that `sentence` keeps, aligned as in `derivation` (in order, connectors aside)."""
+    kept, position = set(), 0
+    for stem, _ in _tokens(sentence):
+        match = next((index for index in range(position, len(src)) if _same(src[index][0], stem)), None)
+        if match is not None:
+            kept.add(match)
+            position = match + 1
+    return kept
+
+
+def _unnamed(original: str, text: str, removed: list[str]) -> list[str]:
+    """Stage 5И: words a restatement deleted from INSIDE a clause it keeps without the check naming them as removed
+    (connectors and function words aside) — an actor, an object or a qualifier lost by a word-level edit. A whole
+    sentence or a whole clause may go unnamed (the conservative cut); a word-level deletion must be named."""
+    named = [stem for item in removed for stem, _ in _tokens(item)]
+    sources = _sources(original)
+    gone: list[str] = []
+    for sentence in _sentences(_clean(text)):
+        source = next((item for item in sources if derivation(sentence, item) is None), None)
+        if source is None:
+            continue  # derived from the title, or refused elsewhere
+        src = _tokens(source)
+        chosen = _kept(sentence, src)
+        clauses = {src[index][1] for index in chosen}
+        gone += [stem for index, (stem, clause) in enumerate(src)
+                 if index not in chosen and clause in clauses and stem not in NEUTRAL and stem not in _FUNCTION
+                 and not any(_same(stem, word) for word in named)]
+    return list(dict.fromkeys(gone))
 
 
 def _stale_title(finding: Finding, explanation: str, removed: list[str]) -> bool:
@@ -400,6 +489,8 @@ def narrow(finding: Finding, restatement: WireRestatement, by: str, note: str) -
         reason = "; ".join(dict.fromkeys(REFUSAL[why] for _, why in refused))
         claims = [sentence for sentence, why in refused if why == "new" and _is_new_claim(sentence, source)]
         finding.proposed_claims = list(dict.fromkeys([*finding.proposed_claims, *claims]))
+    elif unnamed := _unnamed(finding.explanation, explanation, removed):
+        reason = f"{UNNAMED} ({', '.join(unnamed[:6])})"
     elif len(explanation) > len(finding.explanation) * NARROW_SLACK + 40:
         reason = "переформулировка длиннее исходной"
     contradictory = any(len(_norm(item)) >= 8 and _norm(item) in _norm(explanation) for item in removed)
@@ -430,28 +521,27 @@ def narrow(finding: Finding, restatement: WireRestatement, by: str, note: str) -
     if finding.original_wording is None:
         finding.original_wording = original
     record = finding.original_wording
-    record.narrowed_by.append(by + (" (сокращено программой)" if by_code else ""))
+    record.narrowed_by.append(by + (PROGRAM_CUT if by_code else ""))
     record.removed = list(dict.fromkeys([*record.removed, *removed, *dropped_keys]))
     previous = {"impact": finding.impact, "suggestion": finding.suggestion, "question": finding.owner_question}
     finding.explanation = explanation
     if title:
         finding.title = title
     if not by_code:
-        claim = f"{finding.title} {explanation}"
         consequence = _clean(restatement.consequence)
-        if consequence and previous["impact"] and _within(consequence, f"{claim} {previous['impact']}"):
+        if _deletion_of(consequence, previous["impact"]):
             finding.impact = consequence
         suggestion = _clean(restatement.suggestion)
-        if suggestion and previous["suggestion"] and _within(suggestion, f"{claim} {previous['suggestion']}")                 and not _states_removed(suggestion, finding):
+        if _deletion_of(suggestion, previous["suggestion"]) and not _states_removed(suggestion, finding):
             finding.suggestion = suggestion
         question = _question(restatement.owner_question, finding.impact)
         old = previous["question"]
-        asked = f"{claim} {old.question if old else ''}"
-        if question is not None and _within(question.question, asked) and not _states_removed(question.question, finding):
-            choices = f"{asked} {' '.join(old.options) if old else ''}"
-            question.options = [option for option in question.options if _within(option, choices)]
-            if question.acceptance_scenario and not _within(
-                    question.acceptance_scenario, f"{asked} {(old.acceptance_scenario or '') if old else ''}"):
+        if question is not None and old is not None and _deletion_of(question.question, old.question) \
+                and not _states_removed(question.question, finding):
+            olds = {_clean(option) for option in old.options}
+            question.options = [option for option in question.options
+                                if _clean(option) in olds or any(_deletion_of(option, item) for item in old.options)]
+            if question.acceptance_scenario and not _deletion_of(question.acceptance_scenario, old.acceptance_scenario):
                 question.acceptance_scenario = None
             finding.owner_question = question
     finding.verification_notes.append(note if not by_code else
@@ -472,29 +562,47 @@ def flag_unconfirmed(finding: Finding, restatement: WireRestatement, reason: str
     if not parts:
         return []
     finding.unconfirmed_parts = list(dict.fromkeys([*finding.unconfirmed_parts, *parts]))
-    dropped = []
-    if finding.suggestion and any(mentions(finding.suggestion, part) for part in parts):
+    dropped: list[str] = []  # "field: «text»" — the audit trail of every removed field (stage 5И)
+
+    def states(text: str | None) -> bool:
+        return bool(text) and any(mentions(text, part) for part in parts)
+
+    if states(finding.impact):  # stage 5И: the consequence of an unproven part does not stay as the consequence
+        dropped.append(f"последствие: «{finding.impact}»")
+        finding.impact = None
+    if states(finding.suggestion):
+        dropped.append(f"предложение по исправлению: «{finding.suggestion}»")
         finding.suggestion = None
-        dropped.append("предложение по исправлению")
     question = finding.owner_question
     if question is not None:
-        if any(mentions(question.question, part) for part in parts):
+        if states(question.question):
+            dropped.append(f"вопрос владельцу: «{question.question}»")
             finding.owner_question = None
-            dropped.append("вопрос владельцу")
         else:
-            options = [option for option in question.options if not any(mentions(option, part) for part in parts)]
+            options = [option for option in question.options if not states(option)]
             if len(options) != len(question.options):
+                dropped.append("варианты решения: " + "; ".join(f"«{option}»" for option in question.options
+                                                                 if option not in options))
                 question.options = options
-                dropped.append("варианты решения")
-            if question.acceptance_scenario and any(mentions(question.acceptance_scenario, part) for part in parts):
+            if states(question.acceptance_scenario):
+                dropped.append(f"сценарий приёмки: «{question.acceptance_scenario}»")
                 question.acceptance_scenario = None
-                dropped.append("сценарий приёмки")
+            if question.why_it_matters != finding.impact:  # "why it matters" is the published consequence
+                question.why_it_matters = finding.impact
     finding.verification_notes.append(
         "Часть утверждения критик счёл опровергнутой или не доказанной: " + "; ".join(f"«{part}»" for part in parts)
         + f". Сократить формулировку без изменения смысла программа не смогла ({reason}), поэтому эта часть оставлена "
-        "в тексте и помечена как неподтверждённая: выводом отчёта она не является."
-        + (f" Убраны поля, которые её повторяли: {', '.join(dropped)}." if dropped else ""))
+        "в тексте и помечена как неподтверждённая: выводом отчёта она не является, а замечание целиком не считается "
+        "подтверждённым дефектом и не может быть критичным."
+        + (f" Убраны поля, которые её повторяли (исходный текст сохранён здесь): {'; '.join(dropped)}." if dropped else ""))
     return parts
+
+
+def flag_disputed(finding: Finding) -> None:
+    """Stage 5И: the critic disputed a part of the claim, but neither its restatement nor a verbatim cut nor a
+    traceable removed part could be used. The extent of the disputed part is unknown, so the whole wording is unconfirmed:
+    the item is published (its evidence stays), but not as a confirmed defect."""
+    finding.unconfirmed_parts = list(dict.fromkeys([*finding.unconfirmed_parts, DISPUTED]))
 
 
 def _states_removed(text: str | None, finding: Finding) -> bool:

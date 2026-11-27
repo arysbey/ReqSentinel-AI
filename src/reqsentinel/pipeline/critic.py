@@ -48,7 +48,7 @@ from ..models import (
     SourceSpan,
 )
 from ..textnorm import shorten
-from .narrowing import flag_unconfirmed, narrow, without_labels
+from .narrowing import flag_disputed, flag_unconfirmed, narrow, without_labels
 from .prompts import CRITIC_SYSTEM, _inert, critic_prompt, inert_line, reconcile_prompt
 from .verify import PAIR_TYPES, absorb, verify_evidence
 from .wire import CriticVerdict, WireCritique
@@ -272,9 +272,10 @@ NARROWED_NOTE = ("Формулировка сокращена по итогам 
                  "JSON-результате, поле original_wording).")
 REFUSED_NOTE = ("Критик счёл часть утверждения опровергнутой или не доказанной, но его переформулировку программа не "
                 "приняла ({reason}) и не нашла в формулировке дословно названной убранной части, поэтому не может ни "
-                "вырезать, ни пометить её: опубликована исходная формулировка целиком, включая оспоренную часть. "
-                "Подтверждённой критиком эту часть считать нельзя — что именно он оспорил, сказано в строке "
-                "семантической проверки.")
+                "вырезать её, ни пометить дословно: опубликована исходная формулировка целиком, включая оспоренную "
+                "часть. Поэтому замечание целиком помечено как не подтверждённое: подтверждённым дефектом оно не "
+                "считается и критичным быть не может; что именно оспорил критик, сказано в строке семантической "
+                "проверки.")
 
 
 def _not_checked(finding: Finding, note: str) -> None:
@@ -663,6 +664,7 @@ def _apply(document: Document, batch: list[Finding], wire: WireCritique) -> None
             restatement = without_labels(verdict.restatement, set(by_id))
             refused = narrow(finding, restatement, "критик", NARROWED_NOTE)  # the reasoning is no source of facts (5З)
             if refused and not flag_unconfirmed(finding, restatement, refused):
+                flag_disputed(finding)  # stage 5И: the disputed extent is unknown — the whole wording is unconfirmed
                 finding.verification_notes.append(REFUSED_NOTE.format(reason=refused))
 
 
