@@ -237,7 +237,7 @@ def test_a_scope_link_to_an_unknown_place_or_item_is_ignored(tmp_path):
 def test_an_edge_condition_does_not_lower_serious_harm():
     """Before (5Д): a conflict that sends a customer the wrong amount was major because it 'occurs only at a threshold'."""
     serious = _proven({"conflicting_obligations": True, "customer_or_money_impact": True, "core_business_flow": True,
-                       "boundary_only": True})
+                       "boundary_only": True}, places=2)  # stage 5М: a conflict is shown by two places
     assign_severity(serious)
     assert serious.severity is Severity.CRITICAL
     untestable = _proven({"blocks_testing": True, "customer_or_money_impact": True, "core_business_flow": True,

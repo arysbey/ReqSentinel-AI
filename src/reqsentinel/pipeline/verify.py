@@ -135,7 +135,7 @@ def places(finding: Finding) -> int:
     counted different quotations of one block as two places (and let a rule cite one), so a finding it published as a
     contradiction could fail the audit; now one definition serves both."""
     kept: list[SourceSpan] = []
-    for span in finding.verified_spans:
+    for span in finding.primary_spans:  # stage 5М: a duplicate's quotation does not give the claim a second place
         def same(other: SourceSpan, span: SourceSpan = span) -> bool:
             if other.block_id != span.block_id:
                 return False
@@ -323,7 +323,10 @@ def absorb(target: Finding, other: Finding, reason: str) -> None:
     have = {(span.block_id, normalize(span.quote)) for span in target.verified_spans}
     for item in other.evidence:
         if item.verified and item.span is not None and (item.span.block_id, normalize(item.span.quote)) not in have:
-            target.evidence.append(item.model_copy(deep=True))
+            copy = item.model_copy(deep=True)
+            # stage 5М: carried over for provenance, never presented as proof of the kept claim (`Finding.primary_spans`)
+            copy.inherited_from = item.inherited_from or other.candidate_id or other.id or other.rule_id or "объединённый повтор"
+            target.evidence.append(copy)
             have.add((item.span.block_id, normalize(item.span.quote)))
     if target.scope is Scope.SET:
         target.requirement_ids = sorted(dict.fromkeys([*target.requirement_ids, *other.requirement_ids]))

@@ -374,9 +374,15 @@ def test_a_consequence_only_at_a_boundary_is_not_critical():
                     "boundary_only": True})
     assign_severity(edge)
     assert edge.severity is Severity.MAJOR and "редком крайнем случае" in edge.severity_basis
-    control = _proven({"blocks_testing": True, "customer_or_money_impact": True, "core_business_flow": True})
+    # stage 5М: «only untestable» is no longer critical by itself — the blocker has to block implementation too and be
+    # shown at two places of the document; with that, and no boundary restriction, the same consequence is critical
+    control = _proven({"blocks_testing": True, "customer_or_money_impact": True, "core_business_flow": True}, places=2)
     assign_severity(control)
-    assert control.severity is Severity.CRITICAL
+    assert control.severity is Severity.MAJOR and "не показано самим документом" in control.severity_basis
+    blocked = _proven({"blocks_implementation": True, "blocks_testing": True, "customer_or_money_impact": True,
+                       "core_business_flow": True}, places=2)
+    assign_severity(blocked)
+    assert blocked.severity is Severity.CRITICAL
 
 
 def test_metadata_or_configuration_values_without_harm_are_minor():

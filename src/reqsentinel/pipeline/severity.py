@@ -28,7 +28,18 @@ Rule (also printed in the report):
 - stage 5И: neither is an item whose wording keeps a part the critic refuted or did not prove (`unconfirmed_parts`),
   nor one that code shortened itself after its impact facts were given: those facts describe the wording before the
   cut, and code does not re-judge them (no flag is invented or dropped). The cap is stated in the severity basis.
-The number of places a finding cites plays no part: a gap or an ambiguity proven by one quotation can be critical.
+Stage 5М (stage D: five of nine critical items were not defects by the annotation, and a control document without
+labelled defects was declared not ready). The impact facts are assertions of the critic; alone they no longer make an
+item critical. Critical needs a consequence the SOURCE demonstrates (`demonstrated_blocker`):
+- a conflict: the critic states conflicting obligations AND the item's own quotations stand at two different places; or
+- a blocker: the critic states that BOTH implementation and testing are blocked AND the item's own quotations stand at
+  two different places — the place where something is missing or unclear and another place of the document that
+  depends on it. A gap or an unclear word shown at one place only says that this place is incomplete, not that the
+  rest of the document cannot be built or verified without it: it is major at most, and the reason is printed.
+Customer or money impact and the core flow stay necessary, as before; they are never sufficient. The finder's own
+confidence has to be above the threshold (0.5), not at it. Quotations carried
+over from merged duplicates (`Finding.primary_spans`) do not count as a second place. Critical is not reserved for
+contradictions: an omission or an ambiguity that another place of the document depends on can be critical.
 """
 from __future__ import annotations
 
@@ -39,6 +50,9 @@ PARTIAL_CAP = ("часть утверждения критик счёл опро
                "— подтверждённым дефектом замечание не считается")
 STALE_CAP = ("формулировку сократила программа, а признаки последствий относятся к формулировке до сокращения и не "
              "перепроверялись — оставшаяся часть может не обосновывать критичность")
+UNDEMONSTRATED_CAP = ("блокирующее последствие названо критиком, но не показано самим документом: критичной считается "
+                      "проблема, у которой конфликт обязательств или блокировка и реализации, и проверки видны в двух "
+                      "разных местах документа (место пробела и место, которое от него зависит)")
 
 LOW_CONFIDENCE = 0.5
 _FLAG_RU = {
@@ -59,6 +73,30 @@ def serious_consequence(impact: Impact) -> bool:
     return impact.customer_or_money_impact and (impact.conflicting_obligations or impact.blocks_implementation)
 
 
+def own_places(finding: Finding) -> int:
+    """Different places among the item's own quotations: different blocks, or line ranges of one block that do not
+    overlap (the definition of `verify.places` and of the independent audit; repeated here to keep this module free of
+    the verification module)."""
+    kept = []
+    for span in finding.primary_spans:
+        def same(other, span=span) -> bool:
+            if other.block_id != span.block_id:
+                return False
+            lines = (span.line_start, span.line_end, other.line_start, other.line_end)
+            return None in lines or not (span.line_end < other.line_start or other.line_end < span.line_start)
+
+        if not any(same(other) for other in kept):
+            kept.append(span)
+    return len(kept)
+
+
+def demonstrated_blocker(finding: Finding, impact: Impact) -> bool:
+    """Stage 5М: whether the source itself shows the blocking consequence (see the module text)."""
+    if own_places(finding) < 2:
+        return False
+    return bool(impact.conflicting_obligations or (impact.blocks_implementation and impact.blocks_testing))
+
+
 def assign_severity(finding: Finding) -> None:
     finding.model_severity = finding.model_severity or finding.severity
     if finding.category is Category.RECOMMENDATION:
@@ -71,14 +109,16 @@ def assign_severity(finding: Finding) -> None:
     harm = impact.customer_or_money_impact
     verdict = finding.semantic.verdict if finding.semantic else SemanticVerdict.NOT_CHECKED
     proven = verdict is SemanticVerdict.SUPPORTED and finding.verification is Verification.VERIFIED
-    confident = finding.confidence is None or finding.confidence >= LOW_CONFIDENCE
+    # stage 5М: the threshold itself is not confidence — an item its own finder rates at exactly 0.5 was critical
+    confident = finding.confidence is None or finding.confidence > LOW_CONFIDENCE
     serious = serious_consequence(impact)
     core = impact.core_business_flow and (not impact.boundary_only or serious)
     partial = bool(finding.unconfirmed_parts)
     stale = cut_by_code(finding)
+    demonstrated = demonstrated_blocker(finding, impact)
     if (impact.local_wording_only or impact.non_behavioural) and not harm and not impact.conflicting_obligations:
         severity = Severity.MINOR
-    elif strong and harm and core and proven and confident and not partial and not stale:
+    elif strong and harm and core and proven and confident and not partial and not stale and demonstrated:
         severity = Severity.CRITICAL
     elif strong or harm:
         severity = Severity.MAJOR
@@ -101,6 +141,8 @@ def assign_severity(finding: Finding) -> None:
             caps.append(PARTIAL_CAP)
         if stale:
             caps.append(STALE_CAP)
+        if core and proven and confident and not partial and not stale and not demonstrated:
+            caps.append(UNDEMONSTRATED_CAP)
     finding.severity = severity
     finding.severity_basis = f"Основание: {reasons}." + (f" Не критичная, потому что {', '.join(caps)}." if caps else "")
 

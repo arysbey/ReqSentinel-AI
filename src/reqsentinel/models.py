@@ -287,6 +287,9 @@ class Evidence(BaseModel):
     verified: bool = False
     span: SourceSpan | None = None
     reason: str | None = None
+    inherited_from: str | None = Field(
+        default=None, description="Stage 5М: the merged candidate this quotation was carried over from. It is provenance "
+                                  "of a duplicate, not proof of the published claim; None for the item's own quotations.")
 
 
 class OwnerQuestion(BaseModel):
@@ -369,6 +372,20 @@ class Finding(BaseModel):
     @property
     def verified_spans(self) -> list[SourceSpan]:
         return [item.span for item in self.evidence if item.verified and item.span]
+
+    @property
+    def primary_spans(self) -> list[SourceSpan]:
+        """Stage 5М: the quotations that prove the published claim — the item's own. Quotations carried over from merged
+        duplicates (`Evidence.inherited_from`) stay in the result as provenance but are not shown or counted as proof:
+        accumulated, they made one claim cite four unrelated places (stage D, the only miss of the pipeline)."""
+        own = [item.span for item in self.evidence if item.verified and item.span and item.inherited_from is None]
+        return own or self.verified_spans
+
+    @property
+    def inherited_spans(self) -> list[SourceSpan]:
+        primary = {(span.block_id, span.quote) for span in self.primary_spans}
+        return [item.span for item in self.evidence if item.verified and item.span and item.inherited_from is not None
+                and (item.span.block_id, item.span.quote) not in primary]
 
     @property
     def anchored(self) -> bool:

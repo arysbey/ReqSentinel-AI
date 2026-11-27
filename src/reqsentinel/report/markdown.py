@@ -470,7 +470,10 @@ def _finding_card(run: AnalysisRun, finding: Finding) -> list[str]:
         f"- **Требования:** {requirements}",
         "- **Доказательства из документа:**",
     ]
-    lines += [f"  - {_quote(span)}" for span in finding.verified_spans]
+    lines += [f"  - {_quote(span)}" for span in finding.primary_spans]
+    if finding.inherited_spans:  # stage 5М: provenance of merged duplicates, shown apart from the proof of this claim
+        lines.append("- **Места объединённых повторов** (перенесены для истории; утверждение этого замечания они не доказывают): "
+                     + "; ".join(dict.fromkeys(span.location for span in finding.inherited_spans)))
     if merged_text(finding):
         lines.append(f"- **Та же проблема найдена также как:** {_text(merged_text(finding))} — объединено, цитаты перенесены")
     lines.append(f"- **В чём суть:** {_text(finding.explanation)}")
@@ -586,7 +589,7 @@ def render_markdown(run: AnalysisRun, note: str | None = None) -> str:
             if assessment.finding_ids:
                 for finding_id in assessment.finding_ids:
                     finding = by_id[finding_id]
-                    places = "; ".join(_quote(span, 160) for span in finding.verified_spans)
+                    places = "; ".join(_quote(span, 160) for span in finding.primary_spans)
                     out.append(f"- **{title(assessment.criterion)} — {STATUS_RU[assessment.status]}.** {_finding_ref(finding)}. {places}")
             else:
                 out.append(f"- **{title(assessment.criterion)} — {STATUS_RU[assessment.status]}.** {_text(assessment.note)}")
@@ -606,7 +609,7 @@ def render_markdown(run: AnalysisRun, note: str | None = None) -> str:
     if set_items:
         out += ["Замечания, видимые только при сопоставлении разных мест документа:", ""]
         for finding in set_items:
-            places = "; ".join(_quote(span, 160) for span in finding.verified_spans)
+            places = "; ".join(_quote(span, 160) for span in finding.primary_spans)
             out.append(f"- {_finding_ref(finding)} ({TYPE_RU.get(finding.type.value, finding.type.value)}; {_source(finding)}). {places}")
         out.append("")
     elif run.set_assessments:
@@ -639,7 +642,7 @@ def render_markdown(run: AnalysisRun, note: str | None = None) -> str:
     critical = [by_id[finding_id] for finding_id in summary.critical_finding_ids]
     if critical:
         for finding in critical:
-            places = "; ".join(dict.fromkeys(span.location for span in finding.verified_spans))
+            places = "; ".join(dict.fromkeys(span.location for span in finding.primary_spans))
             out.append(f"- {_finding_ref(finding)} — {TYPE_RU.get(finding.type.value, finding.type.value)}; {places}.")
     else:
         out.append("- Критичных дефектов не подтверждено.")
@@ -653,7 +656,7 @@ def render_markdown(run: AnalysisRun, note: str | None = None) -> str:
         out += ["**Что исправить в первую очередь:**", ""]
         for position, finding_id in enumerate(readiness.fix_first, start=1):
             finding = by_id[finding_id]
-            places = "; ".join(dict.fromkeys(span.location for span in finding.verified_spans))
+            places = "; ".join(dict.fromkeys(span.location for span in finding.primary_spans))
             action = f" {_text(finding.suggestion)}" if finding.suggestion else ""
             out.append(f"{position}. {_finding_ref(finding)} ({places}).{action}")
         out.append("")
@@ -686,7 +689,7 @@ def render_markdown(run: AnalysisRun, note: str | None = None) -> str:
                 out.append(f"- Предложение агента: {_text(finding.suggestion)}")
             if question and question.why_it_matters:
                 out.append(f"- Почему важно: {_text(question.why_it_matters)}")
-            out += [f"- Место в документе: {_quote(span, 160)}" for span in finding.verified_spans]
+            out += [f"- Место в документе: {_quote(span, 160)}" for span in finding.primary_spans]
             if question:
                 out += [f"- Вариант {index}: {_text(option)}" for index, option in enumerate(question.options, start=1)]
                 if question.acceptance_scenario:
@@ -700,7 +703,7 @@ def render_markdown(run: AnalysisRun, note: str | None = None) -> str:
     out += ["## Приложение В. Рекомендации (необязательные улучшения)", ""]
     if advice:
         for finding in advice:
-            places = "; ".join(_quote(span, 160) for span in finding.verified_spans)
+            places = "; ".join(_quote(span, 160) for span in finding.primary_spans)
             out += [f"- {_finding_ref(finding)}. {_text(finding.explanation)} {places}"
                     + (f" Предложение: {_text(finding.suggestion)}" if finding.suggestion else "")]
         out.append("")

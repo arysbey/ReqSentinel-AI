@@ -214,16 +214,22 @@ def test_critical_requires_the_consequence_to_hit_the_core_business_flow():
     edge = _proven({**CORE, "core_business_flow": False})
     assign_severity(edge)
     assert edge.severity is Severity.MAJOR and "частным сценарием" in edge.severity_basis
-    core = _proven(CORE)
+    core = _proven(CORE, places=2)  # stage 5М: critical also needs the consequence shown at two places of the document
     assign_severity(core)
     assert core.severity is Severity.CRITICAL and "основной бизнес-сценарий" in core.severity_basis
 
 
-def test_a_finding_with_a_single_place_is_not_downgraded_for_that_reason():
+def test_impact_facts_alone_do_not_make_an_item_critical_the_source_has_to_show_the_blocker():
+    """Stage 5М replaces the rule of stage E («the number of places plays no part»): in stage D five of nine critical
+    items were not defects, and a control document was declared not ready. The same facts are critical when the item's
+    own quotations stand at two places of the document, and major, with the reason printed, when they stand at one."""
+    from reqsentinel.pipeline.severity import UNDEMONSTRATED_CAP
+
     one, two = _proven(CORE, places=1), _proven(CORE, places=2)
     assign_severity(one)
     assign_severity(two)
-    assert one.severity is two.severity is Severity.CRITICAL
+    assert two.severity is Severity.CRITICAL
+    assert one.severity is Severity.MAJOR and UNDEMONSTRATED_CAP in one.severity_basis
 
 
 # --------------------------------------------------------------------------- 4. pair coverage

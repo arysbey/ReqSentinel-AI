@@ -43,7 +43,9 @@ from .test_stage_5e import EXPIRY, WRONG, _expiry, _review
 from .test_stage_5zh import Script, _client, _document, _item
 from .test_stage_e import _published
 
-CRITICAL_FLAGS = {"blocks_testing": True, "customer_or_money_impact": True, "core_business_flow": True}
+# stage 5М: critical needs both blockers stated by the critic and the item's own quotations at two places of the document
+CRITICAL_FLAGS = {"blocks_implementation": True, "blocks_testing": True, "customer_or_money_impact": True,
+                  "core_business_flow": True}
 TITLE = "Истечение кода и канал SMS не определены"
 
 
@@ -54,7 +56,14 @@ def _run_eval():
     return module
 
 
-def _supported(finding, flags=CRITICAL_FLAGS):
+def _supported(finding, flags=CRITICAL_FLAGS, document=None):
+    if document is not None:  # a second place of the item's own: the heading block of the fixture document
+        from reqsentinel.models import Evidence, SourceSpan
+
+        heading = document.blocks[0]
+        span = SourceSpan(block_id=heading.id, quote=heading.text, location=heading.location(),
+                          line_start=heading.line_start, line_end=heading.line_end)
+        finding.evidence.append(Evidence(block_id=heading.id, claimed_quote=heading.text, verified=True, span=span))
     finding.semantic = SemanticCheck(verdict=SemanticVerdict.SUPPORTED, method="llm_critic", reasoning="Подтверждено.")
     finding.impact_flags = Impact(**flags)
     assign_severity(finding)
@@ -147,7 +156,7 @@ def test_A_assurance_ignores_no_unconfirmed_part(tmp_path):
 
 def test_B_an_unconfirmed_part_never_justifies_critical_severity(tmp_path):
     document = _document(tmp_path, 1)
-    finding = _supported(_item(document, 1))
+    finding = _supported(_item(document, 1), document=document)
     assert finding.severity is Severity.CRITICAL
     finding.unconfirmed_parts = ["для поля field_1"]
     assign_severity(finding)
@@ -319,7 +328,7 @@ def test_F_a_code_cut_in_the_repeat_check_recomputes_severity_without_new_flags(
     distinct = "Не указан формат хранения значения поля field_1"
     document = _document(tmp_path, 2)
     first = _supported(_item(document, 1, title="Формат поля field_1 и отмена не определены",
-                             explanation=f"{distinct}. Также {shared}."))
+                             explanation=f"{distinct}. Также {shared}."), document=document)
     assert first.severity is Severity.CRITICAL
     cover = _item(document, 2, block=1, title="Отмена операции не описана", explanation=f"В документе {shared}.")
 

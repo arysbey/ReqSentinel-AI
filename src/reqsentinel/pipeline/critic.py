@@ -271,6 +271,9 @@ def _render(finding: Finding, requirements: dict[str, Requirement], index: Block
 NARROWED_NOTE = ("Формулировка сокращена по итогам проверки критика: опровергнутая или не доказанная часть исходного "
                  "утверждения убрана (что именно — в строке семантической проверки; исходная формулировка сохранена в "
                  "JSON-результате, поле original_wording).")
+RULE_KEPT_NOTE = ("Замечание составлено детерминированным правилом по тексту документа. Критик счёл его недоказанным, но не "
+                  "привёл текста из другого места документа, который бы его опровергал, поэтому оно не отклонено, а "
+                  "передано владельцу документа как вопрос.")
 RETYPED_NOTE = ("Тип замечания изменён на «неоднозначность»: критик не подтвердил, что требования несовместимы, и "
                 "сократил формулировку; остаётся вопрос о том, как эти требования сочетаются.")
 REFUSED_NOTE = ("Критик счёл часть утверждения опровергнутой или не доказанной, но его переформулировку программа не "
@@ -657,6 +660,15 @@ def _apply(document: Document, batch: list[Finding], wire: WireCritique) -> None
             _owner_question(finding, verdict)
             if merged is None:
                 _ungraded(finding, CriticVerdict.REQUIRES_CLARIFICATION, finding.semantic.reasoning or reasoning)
+        elif verdict.verdict is CriticVerdict.INSUFFICIENT_EVIDENCE and finding.origin is Origin.RULE and not foreign_counter:
+            # stage 5М: a rule matched the text mechanically; an opinion without a quotation from another place of the
+            # document does not remove it (the official run of 5К lost a rule's finding this way). It is not made
+            # immune either: it is published as a question, and verified counter-evidence still rejects it.
+            finding.semantic = SemanticCheck(verdict=SemanticVerdict.REQUIRES_CLARIFICATION, method="llm_critic",
+                                             reasoning=f"{RULE_KEPT_NOTE} {reasoning}", counter_evidence=verified_counter)
+            finding.category = Category.QUESTION
+            finding.impact_flags = merged
+            _owner_question(finding, verdict)
         elif verdict.verdict is CriticVerdict.INSUFFICIENT_EVIDENCE:
             finding.semantic = SemanticCheck(verdict=SemanticVerdict.INSUFFICIENT_EVIDENCE, method="llm_critic",
                                              reasoning=reasoning, counter_evidence=verified_counter)

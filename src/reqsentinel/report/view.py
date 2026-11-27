@@ -156,7 +156,7 @@ def _ref(finding: Finding) -> str:
 
 
 def _places(finding: Finding) -> str:
-    return "; ".join(dict.fromkeys(span.location for span in finding.verified_spans))
+    return "; ".join(dict.fromkeys(span.location for span in finding.primary_spans))
 
 
 def _badges(finding: Finding) -> list[tuple[str, str]]:
@@ -198,7 +198,7 @@ def finding_card(run: AnalysisRun, finding: Finding) -> Card:
                        + (f". {check.reasoning}" if check.reasoning else "")))
     confidence = f"; уверенность, указанная моделью, {finding.confidence:.2f} (не вероятность)" if finding.confidence is not None else ""
     fields.append(("Проверка цитат", VERIFICATION_RU[finding.verification.value] + confidence))
-    quotes = [Quote(shorten(span.quote, 600), span.location) for span in finding.verified_spans]
+    quotes = [Quote(shorten(span.quote, 600), span.location) for span in finding.primary_spans]
     notes = list(finding.verification_notes)
     if finding.semantic is not None:
         notes += [f"Учтённый текст документа: «{shorten(item.span.quote, 200)}» — {item.span.location}"
@@ -422,7 +422,7 @@ def build_view(run: AnalysisRun, note: str | None = None) -> ReportView:
             items.append(f"Почему это вопрос, а не дефект: {finding.semantic.reasoning}")
         if items:
             blocks.append(Bullets(items))
-        blocks += [Quote(shorten(span.quote, 300), span.location) for span in finding.verified_spans]
+        blocks += [Quote(shorten(span.quote, 300), span.location) for span in finding.primary_spans]
     if not queue:
         blocks.append(Para("Вопросов нет."))
     sections.append(Section("app-b", "Приложение Б. Очередь решений для владельца требований", blocks))
