@@ -123,7 +123,13 @@ def test_a_material_question_stays_a_question_only_when_its_basis_is_shown(tmp_p
                       owner_question=question)
     assert bare.category is Category.RECOMMENDATION and bare.owner_question is None  # no basis: not a question either
     _, unasked = _judged(tmp_path, FindingType.AMBIGUITY, _record(disposition="material_question", blocking=False))
-    assert unasked.category is Category.RECOMMENDATION  # stage 5О: a question nobody formulated is not an owner question
+    # stage 5Т: an established material question without a question text is not an optional improvement — the question
+    # is rebuilt from the critic's own record (its readings become the options), and the card says so
+    assert unasked.category is Category.QUESTION and unasked.materiality.established
+    assert unasked.owner_question is not None and unasked.owner_question.question.endswith("?")
+    assert unasked.owner_question.options == unasked.materiality.interpretations[:3]
+    assert unasked.owner_question.why_it_matters == unasked.materiality.consequence
+    assert any("составлен программой" in note for note in unasked.verification_notes)
 
 
 # --------------------------------------------------------------------------- what is not published as a finding

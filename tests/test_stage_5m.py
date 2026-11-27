@@ -203,6 +203,9 @@ def test_a_rule_candidate_is_not_removed_by_an_opinion_without_a_quotation(tmp_p
     critic._apply(document, [finding], _verdict("INSUFFICIENT_EVIDENCE"))
     assert finding.semantic.verdict is SemanticVerdict.REQUIRES_CLARIFICATION and finding.category is Category.QUESTION
     assert finding.semantic.reasoning.startswith(critic.RULE_KEPT_NOTE) and "Единицы названы явно." in finding.semantic.reasoning
+    # stage 5Т: a published question always says what has to be decided — built from the rule finding itself
+    assert finding.owner_question is not None and finding.title.rstrip(".") in finding.owner_question.question
+    assert any("составлен программой из замечания правила" in note for note in finding.verification_notes)
 
 
 def test_a_rule_candidate_is_still_rejected_by_verified_counter_evidence_from_another_place(tmp_path):

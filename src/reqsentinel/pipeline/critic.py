@@ -283,6 +283,27 @@ DIRECT_TYPES = (FindingType.CONTRADICTION, FindingType.INCONSISTENCY)
 MATERIALITY_MISSING_NOTE = ("Критик принял замечание, но не привёл записи существенности (обязательство, область, последствие, "
                             "зависящее место) ни в основном ответе, ни в дозапросе. Без неё замечание не считается "
                             "подтверждённым: оно опубликовано как непроверенный кандидат для просмотра человеком.")
+REBUILT_QUESTION_NOTE = ("Критик признал вопрос существенным, но не сформулировал его текст: вопрос владельцу составлен программой "
+                         "из записи критика (обязательство, последствие, прочтения); формулировку стоит проверить человеку.")
+RULE_QUESTION_NOTE = ("Вопрос владельцу составлен программой из замечания правила: критик не подтвердил и не опроверг его "
+                      "цитатой документа.")
+
+
+def rebuilt_question(finding: Finding, record: Materiality | None) -> OwnerQuestion:
+    """Stage 5Т: a structured owner question built only from what is already established — the finding's own title and,
+    when there is a materiality record, the critic's readings and consequence. No decision is proposed on the owner's
+    behalf: the options are the readings the critic itself listed."""
+    subject = finding.title.strip().rstrip(".?!")
+    options = [text.strip() for text in (record.interpretations if record is not None else []) if text.strip()][:3]
+    if len(options) >= 2:
+        question = f"Какое прочтение верно и должно быть записано в документе: {subject}?"
+    else:
+        options = []
+        question = f"Какое решение должен принять владелец документа: {subject}?"
+    why = (record.consequence if record is not None and record.consequence else finding.impact or finding.explanation)
+    return OwnerQuestion(question=question, why_it_matters=(why or "").strip() or None, options=options)
+
+
 NO_QUESTION_NOTE = ("Критик назвал это вопросом владельцу, но самого вопроса не сформулировал: опубликовано как необязательное "
                     "улучшение.")
 NOT_MATERIAL_NOTE = ("Существенность не показана ({reason}). То, что детали в документе нет или формулировку можно уточнить, "
@@ -334,10 +355,13 @@ def settle_materiality(document: Document, finding: Finding, wire: WireMateriali
         _as_improvement(finding, NOT_MATERIAL_NOTE.format(reason=record.reason))
     elif wire.disposition is Disposition.MATERIAL_QUESTION:
         if finding.owner_question is None or len(finding.owner_question.question.strip()) < 10:
-            record.established, record.reason = False, "вопрос владельцу не сформулирован"
-            _as_improvement(finding, NO_QUESTION_NOTE)  # a question nobody can answer is not an owner question
-        else:
-            finding.category = Category.QUESTION
+            # stage 5Т: the record is established — the critic named the obligation, the consequence and what depends on
+            # the decision — so the matter IS an owner question. A missing question text is a gap of the answer's form,
+            # not a reason to call an undefined mandatory behaviour an optional improvement (the official report of 5Р
+            # lost two such gaps this way). The question is rebuilt from the critic's own record, nothing is invented.
+            finding.owner_question = rebuilt_question(finding, record)
+            finding.verification_notes.append(REBUILT_QUESTION_NOTE)
+        finding.category = Category.QUESTION
     # a confirmed defect keeps the category its verdict set: the record never upgrades a recommendation to a defect
 
 
@@ -796,6 +820,9 @@ def _apply(document: Document, batch: list[Finding], wire: WireCritique, strict:
             finding.category = Category.QUESTION
             finding.impact_flags = merged
             _owner_question(finding, verdict)
+            if finding.owner_question is None:  # stage 5Т: a published question always says what has to be decided
+                finding.owner_question = rebuilt_question(finding, None)
+                finding.verification_notes.append(RULE_QUESTION_NOTE)
         elif verdict.verdict is CriticVerdict.INSUFFICIENT_EVIDENCE:
             finding.semantic = SemanticCheck(verdict=SemanticVerdict.INSUFFICIENT_EVIDENCE, method="llm_critic",
                                              reasoning=reasoning, counter_evidence=verified_counter)
