@@ -52,8 +52,16 @@ def kind_of(finding_type: FindingType) -> str:
     return next((name for name, types in _KINDS.items() if finding_type in types), "form")
 
 
+INDEPENDENT_KINDS = frozenset({"vague", "missing"})
+
+
 def same_kind(first: Finding, second: Finding) -> bool:
-    return kind_of(first.type) == kind_of(second.type)
+    """Whether two findings may be one problem as far as their kinds go. Refused is the pair shown to be independent on
+    two prospective documents: a wording that cannot be measured or read one way, and a missing element (a requirement
+    with no acceptance row, a reference to an absent appendix). Rewriting the wording does not add the element, and
+    adding the element does not make the wording measurable. Every other combination is left to the model's judgement
+    and the other guards, as before — a rule finding and a model finding about one conflict still merge."""
+    return {kind_of(first.type), kind_of(second.type)} != INDEPENDENT_KINDS
 MIN_QUOTE = 6  # normalised characters; shorter quotes are accepted only as a whole block or table cell
 MIN_FALLBACK_QUOTE = 12  # normalised characters needed before a quote may be re-attached to another block
 RUN_WORDS = 5  # stage 5К: words in a row of an inexact quote that must occur verbatim in the cited block

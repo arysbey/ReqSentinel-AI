@@ -445,7 +445,9 @@ def consolidate(client: StructuredClient, document: Document, published: list[Fi
                 if not near_places(keeper, other, places_index, any_distance=True):
                     refused += 1
                     continue
-                if different_subjects(keeper, other):
+                if different_subjects(keeper, other) or not same_kind(keeper, other):
+                    # stage 5Р (found on the prospective document): the critic's cross-kind repeat was kept apart, and
+                    # this check merged it back — a different kind of defect is not the same problem here either
                     distinct += 1
                     continue
                 if keeps_distinct_values(other, keeper, known):  # not wholly the same: its own values must survive
@@ -469,8 +471,8 @@ def consolidate(client: StructuredClient, document: Document, published: list[Fi
             for raw in raw_cover:
                 other = by_id.get(keeper_of.get(raw, raw))
                 if other is not None and other is not item and not other.duplicate and other.candidate_id not in changed \
-                        and all(other is not chosen for chosen in cover):
-                    cover.append(other)
+                        and all(other is not chosen for chosen in cover) and same_kind(other, item):
+                    cover.append(other)  # stage 5Р: only the same kind of defect can cover another item
             if not cover:
                 continue
             names = ", ".join(other.candidate_id for other in cover)

@@ -57,17 +57,17 @@ def test_an_unmeasurable_requirement_is_not_folded_into_a_missing_acceptance_cri
     editorial = _claimed(document, 5, FindingType.NOT_SINGULAR, "FR-1 объединяет два требования")
     outcome = CriticOutcome()
     critic._resolve_duplicates([target, vague, again, repeat, editorial], [], outcome, final=True)
-    # the true repeat (the same kind of defect) is folded into the target, with its history kept
-    assert [item.candidate_id for item in target.merged] == ["C004"] and same_kind(repeat, target)
+    # the true repeat (the same kind of defect) and the editorial remark are folded into the target, history kept
+    assert [item.candidate_id for item in target.merged] == ["C004", "C005"] and same_kind(repeat, target)
     # the different kind of defect stays an independent confirmed defect, linked to the target in its notes
     assert vague.semantic.verdict is SemanticVerdict.SUPPORTED and vague.category is Category.DEFECT
     assert vague.assurance.value == "critic_supported" and not vague.duplicate
     assert any("опубликовано отдельно" in note and "нет критерия приёмки" in note for note in vague.verification_notes)
     # two candidates of one kind about the same item are one finding, not two
     assert [item.candidate_id for item in vague.merged] == ["C003"]
-    # an editorial remark is neither merged away nor published as a defect
-    assert editorial.category is Category.RECOMMENDATION and editorial.semantic.verdict is SemanticVerdict.SUPPORTED
-    assert outcome.merged == 2
+    # only «vague» against «missing» is kept apart: the editorial remark is still a repeat of its target
+    assert editorial.semantic.verdict is SemanticVerdict.DUPLICATE and same_kind(editorial, target)
+    assert outcome.merged == 3
     assign_severity(vague)
     assert vague.severity is not Severity.CRITICAL  # no impact assessment of its own: never critical
 
@@ -153,3 +153,35 @@ def test_when_the_whole_reading_fails_the_per_requirement_candidates_are_used_in
     assert passes[WHOLE_ID].status is PassStatus.FAILED
     assert any("переданы кандидаты прохода" in note for note in passes[WHOLE_ID].notes)
     assert any(item.found_by == "review_each" for item in [*run.findings, *run.rejected_findings])
+
+
+def test_the_repeat_check_does_not_merge_back_a_different_kind_of_defect(tmp_path):
+    """Found by the prospective run of stage 5Р: the critic's cross-kind repeat was kept apart, and the repeat check then
+    merged it into the same item as «the same problem» — the unmeasurable requirement was lost a second way."""
+    from reqsentinel.pipeline.consolidate import consolidate
+
+    from .test_stage_5zh import Script, _client
+
+    document = _document(tmp_path, 1)
+    missing = _item(document, 1, title="Для FR-1 нет критерия приёмки")
+    missing.type = FindingType.OMISSION
+    vague = _item(document, 2, block=1, title="FR-1: слово «быстро» не измеримо",
+                  explanation="Слово «быстро» не задаёт проверяемого значения для поля field_1.")
+    vague.type = FindingType.UNVERIFIABLE
+    same = _item(document, 3, block=1, title="В таблице приёмки нет строки для FR-1",
+                 explanation="Для поля field_1 не указан критерий приёмки в таблице.")
+    same.type = FindingType.INCOMPLETE
+
+    def decide(stage, ids, prompt):
+        if stage.startswith("consolidate_restate"):
+            return {"items": []}
+        return {"groups": [{"keep": missing.candidate_id, "same": [vague.candidate_id, same.candidate_id],
+                            "reasoning": "Все три говорят о проверяемости FR-1."}],
+                "overlaps": [{"item": vague.candidate_id, "covered_by": [missing.candidate_id], "whole": True,
+                              "reasoning": "Неизмеримость уже упомянута в первом замечании."}]}
+
+    client, _ = _client(Script(decide))
+    consolidate(client, document, [missing, vague, same])
+    assert not vague.duplicate and vague.category is Category.DEFECT  # a different kind of defect stays its own finding
+    assert same.duplicate and [item.candidate_id for item in missing.merged] == [same.candidate_id]  # a true repeat merges
+
