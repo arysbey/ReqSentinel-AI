@@ -202,7 +202,20 @@ def test_a_narrowing_that_removes_what_the_record_spoke_about_invalidates_the_re
     assign_severity(finding)
     assert finding.explanation == "Не указан формат хранения значения поля field_1."  # the supported part is kept
     assert not finding.materiality.established and not finding.materiality.blocking
-    assert finding.materiality.reason == STALE_RECORD and finding.severity is not Severity.CRITICAL
+    assert finding.materiality.reason == STALE_RECORD and finding.severity is Severity.INFO
+    # gate 1 of stage 5О: what is left was never shown material — neither a defect nor an owner question
+    assert finding.category is Category.RECOMMENDATION and finding.owner_question is None
+    conflict = _item(document, 3, title="Формат поля и канал уведомления заданы по-разному",
+                     explanation="Формат значения поля field_3 задан по-разному. Канал e-mail уведомления задан по-разному.")
+    conflict.type, conflict.category = FindingType.CONTRADICTION, Category.DEFECT
+    from reqsentinel.models import Materiality as _Record
+
+    conflict.materiality = _Record(obligation="Система хранит значение поля field_3 и уведомляет по e-mail",
+                                   consequence="Канал e-mail уведомления задан двумя несовместимыми способами.",
+                                   disposition="confirmed_defect", established=True, blocking=True)
+    assert narrow(conflict, WireRestatement(explanation="Формат значения поля field_3 задан по-разному.",
+                                            removed=["Канал e-mail уведомления задан по-разному."]), "критик", "Заметка.") is None
+    assert not conflict.materiality.established and conflict.category is Category.DEFECT  # its two places still show it
     kept = _item(document, 2, title="Формат поля и канал уведомления не заданы",
                  explanation="Не указан формат хранения значения поля field_2. Не указан канал e-mail уведомления.")
     kept.type = FindingType.OMISSION

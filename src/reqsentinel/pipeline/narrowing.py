@@ -29,7 +29,7 @@ import math
 import re
 
 from ..analysis.rules import stems
-from ..models import Evidence, Finding, FindingType, OriginalWording, OwnerQuestion
+from ..models import Category, Evidence, Finding, FindingType, OriginalWording, OwnerQuestion
 from ..textnorm import normalize
 from .wire import WireRestatement
 
@@ -615,13 +615,20 @@ def narrow(finding: Finding, restatement: WireRestatement, by: str, note: str) -
 
 STALE_RECORD = ("запись существенности относилась к части формулировки, убранной при сужении; оставшаяся часть "
                 "существенной не показана")
+STALE_DEMOTED_NOTE = ("То, что осталось после сужения, существенным не показано, поэтому замечание опубликовано как "
+                      "необязательное улучшение: не как дефект и не как вопрос владельцу.")
+SHOWN_BY_QUOTATIONS = (FindingType.CONTRADICTION, FindingType.INCONSISTENCY)
 
 
 def recheck_materiality(finding: Finding) -> bool:
     """Stage 5О: after a narrowing the materiality record is kept only if it does not speak about the removed part —
     in its obligation, consequence, readings or the place it quotes as dependent. Otherwise it is invalidated (not
     rewritten: code cannot re-judge it): the item stays published with what is left, but can no longer be critical or
-    count as shown-material. Returns whether the record was invalidated. One bounded check, no further model request."""
+    count as shown-material. Returns whether the record was invalidated. One bounded check, no further model request.
+
+    Found on the clean control document of stage 5О (gate 1): the invalidated record left an owner question without a
+    question and without a shown basis. What is left is in the position of any claim whose materiality is not shown —
+    an optional improvement; a conflict keeps its category, because its two quoted places show it."""
     record, wording = finding.materiality, finding.original_wording
     if record is None or wording is None or not wording.removed:
         return False
@@ -632,6 +639,13 @@ def recheck_materiality(finding: Finding) -> bool:
         return False
     record.established, record.blocking, record.reason = False, False, STALE_RECORD
     finding.verification_notes.append(f"Существенность после сужения не подтверждена: {STALE_RECORD}.")
+    if finding.type not in SHOWN_BY_QUOTATIONS and finding.category is not Category.RECOMMENDATION:
+        finding.category = Category.RECOMMENDATION
+        if finding.owner_question is not None:
+            finding.verification_notes.append(
+                f"Вопрос владельцу снят вместе с категорией: «{finding.owner_question.question}».")
+            finding.owner_question = None
+        finding.verification_notes.append(STALE_DEMOTED_NOTE)
     return True
 
 
