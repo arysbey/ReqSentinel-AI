@@ -7,6 +7,8 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -69,10 +71,17 @@ def test_only_placeholder_and_project_addresses_pass_the_e_mail_scan():
 
 
 def test_organizer_files_come_from_the_allowlist_and_are_hash_checked(tmp_path, monkeypatch):
-    """Stage 5З: the organizer materials return to the archive, but only allowlisted and only byte-identical."""
-    entries = audit.organizer_entries()
-    assert set(entries) == {"organizer/official/README.md", "organizer/official/docs/requirements.md",
-                            "organizer/official/.gitignore"}
+    """Stage 5З: the organizer materials return to the archive, but only allowlisted and only byte-identical.
+
+    Stage 5К: the organizer files are not part of the repository, so in a clean clone the first half has nothing to
+    read (the test used to fail there with FileNotFoundError, `tools/clean_clone_check.py`); the allowlist, the
+    exclusions and the refusal of a changed file are checked everywhere."""
+    assert set(audit.ORGANIZER_ALLOWLIST) == {"inputs/official/README.md", "inputs/official/docs/requirements.md",
+                                             "inputs/official/.gitignore"}
+    if all((audit.ROOT / name).exists() for name in audit.ORGANIZER_ALLOWLIST):
+        entries = audit.organizer_entries()
+        assert set(entries) == {"organizer/official/README.md", "organizer/official/docs/requirements.md",
+                                "organizer/official/.gitignore"}
     text = audit.exclusions_text()
     for name in ("inputs/official/.env.example", "inputs/kickoff-transcript.txt", "inputs/chatgpt-work/**",
                  "eval/labels/heldout/**"):
@@ -86,12 +95,8 @@ def test_organizer_files_come_from_the_allowlist_and_are_hash_checked(tmp_path, 
     (tmp_path / ".claude" / "hooks" / "official_hashes.json").write_text(json.dumps(
         {name: "0" * 64 for name in audit.ORGANIZER_ALLOWLIST}), encoding="utf-8")
     monkeypatch.setattr(audit, "ROOT", tmp_path)
-    try:
+    with pytest.raises(SystemExit, match="differs from its recorded hash"):  # a changed file always stops the build
         audit.organizer_entries()
-    except SystemExit as stop:
-        assert "differs from its recorded hash" in str(stop)
-    else:
-        raise AssertionError("a changed organizer file must stop the build")
 
 
 def test_traces_of_held_out_runs_or_with_held_out_text_are_refused(tmp_path, monkeypatch):
