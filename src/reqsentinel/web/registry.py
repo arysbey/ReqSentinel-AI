@@ -18,6 +18,9 @@ from ..pipeline.decide import decide, summarise
 
 SOURCES = (("live", "historical"), ("replay", "historical"), ("web/runs", "workspace"))
 _SAFE_ID = re.compile(r"[^a-z0-9.-]+")
+OFFICIAL_ID = "official-report"  # cannot collide with a scanned id: those always start with live-, replay- or web-
+OFFICIAL_SOURCE = "reports/official-report.json"
+OFFICIAL_LABEL = "Официальный отчёт"
 
 
 @dataclass
@@ -30,11 +33,13 @@ class Entry:
     run: AnalysisRun | None = None
     recorded: ReadinessDecision | None = None
     error: str | None = None
+    official: bool = False  # the submitted report kept in the repository (one fixed path chosen by the server)
 
 
 @dataclass
 class Registry:
     artifacts: Path
+    official: Path | None = None  # set by the server configuration only, never taken from a request
     _entries: dict[str, Entry] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -48,6 +53,8 @@ class Registry:
                 slug = _SAFE_ID.sub("-", report.parent.name.lower()).strip("-")
                 entry_id = f"{folder.split('/')[0]}-{slug}"
                 found[entry_id] = Entry(entry_id, kind, f"{folder}/{report.parent.name}/report.json", report)
+        if self.official is not None and self.official.is_file():
+            found[OFFICIAL_ID] = Entry(OFFICIAL_ID, "historical", OFFICIAL_SOURCE, self.official, official=True)
         with self._lock:
             for entry_id, entry in found.items():
                 known = self._entries.get(entry_id)
@@ -63,6 +70,8 @@ class Registry:
         if entry is None:
             return None
         self._load(entry)
+        if entry.official and entry.run is None:  # a damaged official report is ignored, not shown as a broken run
+            return None
         return entry
 
     def _load(self, entry: Entry) -> None:
@@ -92,7 +101,10 @@ class Registry:
         entries = self.scan()
         for entry in entries:
             self._load(entry)
-        return entries
+        saved_ids = {entry.run.passport.run_id for entry in entries if entry.run is not None and not entry.official}
+        # the official report is listed only when it is readable and the same run is not already saved in artifacts/
+        return [entry for entry in entries
+                if not entry.official or (entry.run is not None and entry.run.passport.run_id not in saved_ids)]
 
 
 def integrity_problems(run: AnalysisRun) -> list[str]:
@@ -133,12 +145,14 @@ def provenance_note(entry: Entry) -> str:
     dirty = " + незакоммиченные изменения" if p.git_dirty else ""
     when = p.started_at.replace("T", " ")[:16]
     kind = ("Исторический прогон" if entry.kind == "historical" else "Прогон из рабочего пространства")
+    if entry.official:
+        kind = f"Официальный отчёт из репозитория ({OFFICIAL_SOURCE}), сохранённый прогон"
     text = (f"{kind} {p.mode}: модель {p.model}, версия агента {p.agent_version} (коммит {commit}{dirty}), {when}. "
             "Отчёт заново отрисован текущим генератором из сохранённого результата; анализ не повторялся, обращений к "
             "модели при отрисовке не было.")
     if p.mode is not RunMode.LIVE:
         text += f" Режим {p.mode}: это не результат живого обращения к LLM."
-    if entry.kind == "historical":
+    if entry.kind == "historical" and not entry.official:
         text += " Это не итоговый официальный отчёт для сдачи."
     if entry.recorded is not None and run.readiness is not None and (
             entry.recorded.verdict is not run.readiness.verdict or entry.recorded.reasons != run.readiness.reasons):
@@ -150,14 +164,15 @@ def provenance_note(entry: Entry) -> str:
 def overview(entry: Entry) -> dict:
     """Card of one saved result for lists; every number comes from the result itself."""
     if entry.run is None:
-        return {"id": entry.id, "kind": entry.kind, "source": entry.source, "error": entry.error}
+        return {"id": entry.id, "kind": entry.kind, "source": entry.source, "error": entry.error,
+                "official": entry.official}
     run = entry.run
     p = run.passport
     s = run.summary
     usage = p.usage
     return {
-        "id": entry.id, "kind": entry.kind, "source": entry.source, "error": None,
-        "title": p.document_title or p.document_name, "document_name": p.document_name, "document_format": p.document_format,
+        "id": entry.id, "kind": entry.kind, "source": entry.source, "error": None, "official": entry.official,
+        "title": (f"{OFFICIAL_LABEL}: " if entry.official else "") + (p.document_title or p.document_name), "document_name": p.document_name, "document_format": p.document_format,
         "document_sha256": p.document_sha256, "mode": p.mode.value, "provider": p.provider, "model": p.model,
         "model_versions": p.model_versions, "agent_version": p.agent_version, "git_commit": p.git_commit,
         "git_dirty": p.git_dirty, "started_at": p.started_at, "duration_s": p.duration_s, "status": p.status,

@@ -23,7 +23,7 @@ export interface Prefs {
 
 export const PREFS_KEY = "reqsentinel.prefs";
 export const DEFAULT_PREFS: Prefs = {
-  theme: "system", motion: "system", density: "comfortable", graphMode: "2d", evidenceSplit: 42,
+  theme: "light", motion: "system", density: "comfortable", graphMode: "2d", evidenceSplit: 42,
   navCollapsed: false, present: false, tourSeen: false,
 };
 export const SPLIT_MIN = 28;

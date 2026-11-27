@@ -27,6 +27,7 @@ from .registry import Registry, overview, provenance_note, quota_events, sort_ke
 from .views import graph_view, next_daily_reset
 
 ROOT = Path(__file__).resolve().parents[3]
+OFFICIAL_REPORT = ROOT / "reports" / "official-report.json"  # the one fixed file; requests never name a path
 DATA_NOTICE = ("Бесплатный тариф Gemini: Google может использовать переданный текст для улучшения своих продуктов. "
                "Не отправляйте конфиденциальные банковские документы.")
 PAID_DATA_NOTICE = ("Платный API Anthropic: текст документа отправляется в Anthropic, каждый запуск расходует деньги в "
@@ -56,6 +57,13 @@ class WebConfig:
     trace_dir: Path | None = ROOT / "artifacts" / "runs"
     allow_paid: bool = False  # a paid provider additionally needs this server flag and a per-run limit
     max_cost_usd: float | None = None
+    # The submitted report kept in the repository. "auto": shown only with the project's own artifacts folder (the
+    # `serve` command), so a configuration with another folder (tests) gets it only by naming the file explicitly.
+    official_report: Path | str | None = "auto"
+
+    def __post_init__(self) -> None:
+        if self.official_report == "auto":
+            self.official_report = OFFICIAL_REPORT if self.artifacts == ROOT / "artifacts" else None
 
 
 def _error(status: int, code: str, message: str, hint: str | None = None) -> JSONResponse:
@@ -100,7 +108,7 @@ def create_app(config: WebConfig | None = None) -> FastAPI:
             return create_provider(settings, allow_paid=config.allow_paid, max_cost_usd=config.max_cost_usd)
         raise ConfigError("Живой режим недоступен.", live_state(config)["reason"])
 
-    registry = Registry(config.artifacts)
+    registry = Registry(config.artifacts, official=Path(config.official_report) if config.official_report else None)
     workspace = Workspace(config.artifacts, settings, provider_for, trace_dir=config.trace_dir)
     commit, dirty = git_revision()
 

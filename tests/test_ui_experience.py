@@ -145,6 +145,8 @@ def test_ctrl_k_palette_finds_requirements_findings_and_screens(ctx):
 
 def test_palette_keyboard_navigation_and_slash_shortcut(ctx):
     page = _open(ctx, "/", MOCK)
+    # the run is still loading right after it is selected: until its page is drawn, the top bar covers this point of main
+    expect(page.get_by_test_id("hero-verdict")).to_be_visible()
     page.locator("main").click(position={"x": 5, "y": 5})
     page.keyboard.press("/")
     box = page.get_by_test_id("palette-input")
