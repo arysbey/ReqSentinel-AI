@@ -48,7 +48,7 @@ from ..models import (
 )
 from ..textnorm import shorten
 from .critic import STOP_ERRORS, _inert, candidate_links, near_places, place_index
-from .narrowing import keys, narrow, words
+from .narrowing import keys, narrow, without_labels, words
 from .prompts import SYSTEM, consolidate_prompt, restate_prompt
 from .severity import assign_severity
 from .verify import absorb
@@ -515,12 +515,13 @@ def _restate(client: StructuredClient, document: Document, pending: list[tuple[F
     for number, chunk in enumerate(chunks, start=1):
         stage = "consolidate_restate" if len(chunks) == 1 else f"consolidate_restate_{number:02d}"
         answers = _restatements(client, document, chunk, stage, outcome, problems)
+        labels = {item.candidate_id for item, _, _ in chunk} | {other.candidate_id for _, cover, _ in chunk for other in cover}
         for item, cover, reason in chunk:
             entry = answers.get(item.candidate_id)
             names = ", ".join(other.candidate_id for other in cover)
             if entry is None:
                 continue  # already reported as a problem of the pass
-            failure = narrow(item, entry.restatement, "проверка повторов",
+            failure = narrow(item, without_labels(entry.restatement, labels), "проверка повторов",
                              f"Проверка повторов: общая часть с замечаниями {names} описана там, здесь оставлено только "
                              f"отличие (исходная формулировка — в JSON-результате, поле original_wording). {reason}")
             if failure:

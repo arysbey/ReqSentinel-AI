@@ -48,7 +48,7 @@ from ..models import (
     SourceSpan,
 )
 from ..textnorm import shorten
-from .narrowing import narrow
+from .narrowing import narrow, without_labels
 from .prompts import CRITIC_SYSTEM, _inert, critic_prompt, inert_line, reconcile_prompt
 from .verify import PAIR_TYPES, absorb, verify_evidence
 from .wire import CriticVerdict, WireCritique
@@ -659,7 +659,7 @@ def _apply(document: Document, batch: list[Finding], wire: WireCritique) -> None
                                              duplicate_of=(verdict.duplicate_of or "").strip() or None)
         if verdict.restatement is not None and finding.semantic.verdict in KEPT:
             context = " ".join([reasoning, *(item.span.quote for item in verified_counter if item.span is not None)])
-            refused = narrow(finding, verdict.restatement, "критик", NARROWED_NOTE, context)
+            refused = narrow(finding, without_labels(verdict.restatement, set(by_id)), "критик", NARROWED_NOTE, context)
             if refused:
                 finding.verification_notes.append(REFUSED_NOTE.format(reason=refused))
 

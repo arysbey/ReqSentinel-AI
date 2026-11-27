@@ -404,6 +404,7 @@ For each item return `item` — its id, and `restatement`:
 - `consequence` when the item's consequence relies on the repeated part; `suggestion` when its proposal does;
 - `owner_question` (question, options, acceptance scenario) asking only about the distinct part, or null when the distinct part needs no decision of the owner; never repeat a question a `covered_by` item already asks;
 - `removed` — the repeated part as short fragments copied from the item's own wording (title, claim, consequence, proposal, owner_question), one fragment per removed point.
+Never write item ids (the labels in square brackets) into any text field: the reader does not see them, and the program records which items cover which.
 Also return `impact` — the impact flags for the restated claim only, with the meaning given in the critic method: conflicting_obligations, blocks_implementation, blocks_testing, customer_or_money_impact, local_wording_only, core_business_flow, boundary_only, non_behavioural.
 
 If an item turns out to state nothing beyond its `covered_by` items, still restate it as briefly as possible and say so in the explanation; the program decides what to publish.

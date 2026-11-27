@@ -98,6 +98,51 @@ def _new_content(text: str | None, source: str, wording: bool = True) -> bool:
     return bool(own) and len(own & words(source)) < math.ceil(OWN_WORDS * len(own))
 
 
+_SENTENCE = re.compile(r"(?<=[.!?…])\s+")
+_ABBREVIATION = re.compile(r"(?:^|\s)[^\W\d_]{1,3}\.$")  # «См.», «см.», «т.е.»: not the end of a sentence
+
+
+def _sentences(text: str) -> list[str]:
+    pieces: list[str] = []
+    for piece in _SENTENCE.split(text):
+        if pieces and (len(pieces[-1]) <= 5 or (_ABBREVIATION.search(pieces[-1])
+                                               and pieces[-1].split()[-1][:1].islower())):
+            pieces[-1] = f"{pieces[-1]} {piece}"  # a short abbreviation belongs to what follows it
+        else:
+            pieces.append(piece)
+    return pieces
+
+
+def without_labels(restatement: WireRestatement, labels: set[str]) -> WireRestatement:
+    """The restatement without the sentences that point at request-local item labels (`C07`, `[C15]`).
+
+    The labels exist only inside one request: they mean nothing to the reader, and they are not claims about the
+    document, so `narrow` must not refuse a restatement for "inventing" them (live dev run of stage 5Ж: both partial
+    repeats were refused only because the text said "covered by C15"). Whole sentences are dropped, nothing is
+    rewritten; the rest is checked by `narrow` as usual, so a restatement can only lose text here, never gain it."""
+    names = sorted({label.strip().casefold() for label in labels if label and label.strip()}, key=len, reverse=True)
+    if not names:
+        return restatement
+    label = re.compile(r"(?<![\w])(?:" + "|".join(re.escape(name) for name in names) + r")(?![\w])", re.IGNORECASE)
+
+    def strip(text: str | None) -> str | None:
+        if not text or not label.search(text):
+            return text
+        kept = [sentence for sentence in _sentences(_clean(text)) if not label.search(sentence)]
+        return " ".join(kept) or None
+
+    update: dict = {"explanation": strip(restatement.explanation) or "",
+                    "title": None if restatement.title and label.search(restatement.title) else restatement.title,
+                    "consequence": strip(restatement.consequence), "suggestion": strip(restatement.suggestion)}
+    question = restatement.owner_question
+    if question is not None:
+        update["owner_question"] = question.model_copy(update={
+            "question": strip(question.question) or "",
+            "options": [option for option in question.options if not label.search(option)],
+            "acceptance_scenario": strip(question.acceptance_scenario)})
+    return restatement.model_copy(update=update)
+
+
 def _clean(text: str | None) -> str:
     return " ".join((text or "").split())
 

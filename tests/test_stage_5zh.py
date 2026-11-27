@@ -769,3 +769,60 @@ def test_item_text_cannot_close_the_wrapper_of_the_new_restatement_request(tmp_p
     assert body.count("</items>") == 1 and body.rstrip().endswith("</items>")  # only the real closing tag
     assert not re.search(r"^\[C999\]", prompt, re.M)  # the injected line cannot start a block of its own
     assert "untrusted" in SYSTEM.lower() or "data" in SYSTEM.lower()
+
+
+# --------------------------------------------------------------------------- request-local labels in restatements
+
+
+def test_a_restatement_naming_its_cover_by_label_is_accepted_without_the_label(tmp_path):
+    """Live dev run of 5Ж: both partial repeats were refused only because the restated text said «покрыто C15» — the
+    request-local label counted as an invented identifier, and the repeated part stayed published twice."""
+    outcome, first, cover, _ = _partial(tmp_path, {
+        "title": "Формат поля field_1 не определён",
+        "explanation": f"{DISTINCT}. Отмена операции здесь не рассматривается, она покрыта C002.",
+        "removed": [SHARED], "owner_question": None})
+    assert cover.candidate_id == "C002"
+    assert first.original_wording is not None and first.explanation == f"{DISTINCT}."
+    texts = [first.title, first.explanation, first.impact or "", first.suggestion or ""]
+    assert not any("C002" in text for text in texts), texts
+    assert outcome.record.status is PassStatus.DONE
+
+
+def test_a_label_does_not_excuse_a_new_identifier_elsewhere_in_the_restatement(tmp_path):
+    _, first, _, _ = _partial(tmp_path, {
+        "title": "Формат поля field_1 не определён",
+        "explanation": f"{DISTINCT} и поля field_77. Отмена покрыта C002.", "removed": [SHARED]})
+    assert first.original_wording is None and first.explanation.startswith(DISTINCT)  # refused, published whole
+
+
+def test_a_restatement_whose_only_sentence_names_a_label_is_refused_as_empty(tmp_path):
+    _, first, _, _ = _partial(tmp_path, {
+        "title": "Формат поля field_1 не определён", "explanation": "Всё, кроме формата, покрыто замечанием C002.",
+        "removed": [SHARED]})
+    assert first.original_wording is None and any("переформулировка пустая" in note for note in first.verification_notes)
+
+
+def test_label_stripping_drops_whole_sentences_and_options_and_only_exact_labels():
+    from reqsentinel.pipeline.narrowing import without_labels
+
+    restated = WireRestatement(
+        title="Повтор C15 убран", explanation="Не задан срок блокировки. Ответ на попытку описан в [c15]. Код C150 — нет.",
+        consequence="Тесты неоднозначны.", suggestion="Указать срок. См. C15.",
+        owner_question=WireOwnerQuestion(question="Какой срок блокировки? Ответ — в C15.",
+                                         options=["Сутки", "Как в C15"], acceptance_scenario="См. C15."))
+    clean = without_labels(restated, {"C15"})
+    assert clean.title is None  # a labelled title is unusable: the original title stays (narrow decides)
+    assert clean.explanation == "Не задан срок блокировки. Код C150 — нет."  # case-insensitive, whole label only
+    assert clean.suggestion == "Указать срок." and clean.consequence == "Тесты неоднозначны."
+    assert clean.owner_question.question == "Какой срок блокировки?" and clean.owner_question.options == ["Сутки"]
+    assert clean.owner_question.acceptance_scenario is None
+    assert without_labels(restated, set()) is restated and restated.title == "Повтор C15 убран"  # input untouched
+    tail = without_labels(WireRestatement(explanation="Срок не задан. Ответ описан, см. C15 выше. Код не задан."),
+                          {"C15"})
+    assert tail.explanation == "Срок не задан. Код не задан."  # no dangling «см.» is left behind
+
+
+def test_the_restatement_request_asks_for_no_item_ids_in_text():
+    from reqsentinel.pipeline.prompts import restate_prompt
+
+    assert "Never write item ids" in restate_prompt(["[C01] x"])

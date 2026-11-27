@@ -8,6 +8,10 @@ traces). Binary extras are not text-scanned; every text file is. Earlier bundles
 file name carries the commit. It never contains the
 environment file, the local Claude profile, organizer inputs, traces, caches or dependency directories, and it
 is scanned for credential-shaped strings before it is kept.
+
+Since stage 5Ж it also leaves out the held-out documents and their labels (`eval/heldout/`, `eval/labels/heldout/`)
+and the per-document descriptions of the held-out set in `eval/README.md` (bundles before 5Ж contained them —
+`eval/EXPOSURE.md`, item 5). The stage audit archive is built by `tools/make_audit_bundle.py`.
 """
 from __future__ import annotations
 
@@ -25,10 +29,18 @@ FORBIDDEN_PARTS = (".claude-profile", "inputs", ".venv", ".cache", "node_modules
 EXTRA_SUFFIXES = (".png", ".pdf", ".html", ".md", ".json")
 EXTRA_MAX_BYTES = 8_000_000
 TEXT_SUFFIXES = (".html", ".md", ".json", ".txt", ".py", ".ts", ".tsx", ".css", ".toml", ".lock", ".yml", ".yaml")
+HELDOUT_PREFIXES = ("repository/eval/heldout/", "repository/eval/labels/heldout/")
 
 
 def load_guard():
     spec = importlib.util.spec_from_file_location("project_guard", ROOT / ".claude" / "hooks" / "guard.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def load_audit_tool():
+    spec = importlib.util.spec_from_file_location("audit_bundle", ROOT / "tools" / "make_audit_bundle.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -58,7 +70,13 @@ def main() -> int:
     guard = load_guard()
     entries: list[tuple[str, bytes]] = []
     with zipfile.ZipFile(io.BytesIO(archive)) as tracked:
-        entries += [(info.filename, tracked.read(info)) for info in tracked.infolist() if not info.is_dir()]
+        for info in tracked.infolist():
+            if info.is_dir() or info.filename.startswith(HELDOUT_PREFIXES):
+                continue
+            data = tracked.read(info)
+            if info.filename == "repository/eval/README.md":
+                data = load_audit_tool().redact_eval_readme(data.decode("utf-8")).encode("utf-8")
+            entries.append((info.filename, data))
     entries.append(("test-results/verify-output.txt",
                     f"commit: {commit}\nexit code: {verify.returncode}\n\n{verify.stdout}\n{verify.stderr}".encode()))
     for directory in args.report:
@@ -71,6 +89,8 @@ def main() -> int:
                 entries.append((f"generated-reports/{directory.name}/{name}", source.read_bytes()))
     for directory in args.eval:
         directory = directory.resolve()
+        if "heldout" in directory.name:
+            raise SystemExit(f"held-out evaluation runs are not bundled (their scores name the labels): {directory.name}")
         if ROOT not in directory.parents:
             raise SystemExit(f"evaluation directory must be inside the project: {directory}")
         files = [directory / name for name in ("manifest.json", "score.md", "score.json")]
