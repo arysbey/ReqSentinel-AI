@@ -113,7 +113,77 @@ function Calculator({ counts, runId }: { counts: Counts; runId: string }) {
         </p>
         <p className="muted small">Отрицательное значение означает, что при таких допущениях раннее исправление не дешевле позднего.</p>
       </section>
+      <Labour />
     </>
+  );
+}
+
+const LABOUR_FIELDS: NumField[] = [
+  { key: "n", label: "N — документов в месяц", unit: "шт.", hint: "Сколько документов с требованиями проверяется за месяц." },
+  { key: "t_manual", label: "Tручн — ручная проверка одного документа", unit: "мин", hint: "Время аналитика без инструмента." },
+  { key: "t_assisted", label: "Tс ИИ — проверка одного документа с отчётом", unit: "мин", hint: "Время аналитика на разбор отчёта и правки." },
+  { key: "r", label: "R — стоимость часа работы", unit: "у. е./ч", hint: "Условная ставка; подставьте свою." },
+  { key: "c_ai", label: "Cии — стоимость одного запуска анализа", unit: "у. е.", hint: "Плата за обращение к модели на один документ." },
+  { key: "c_fixed", label: "Cпост — постоянные расходы в месяц", unit: "у. е.", hint: "Сопровождение, инфраструктура." },
+];
+const LABOUR_DEFAULTS: Record<string, string> = { n: "20", t_manual: "120", t_assisted: "45", r: "5000", c_ai: "250", c_fixed: "0" };
+
+/** Labour savings: every input is an assumption typed by the user; nothing here is measured. */
+export function labour(v: Record<string, string>) {
+  const hoursSaved = (num(v.n) * (num(v.t_manual) - num(v.t_assisted))) / 60;
+  const gross = hoursSaved * num(v.r);
+  const costs = num(v.n) * num(v.c_ai) + num(v.c_fixed);
+  const net = gross - costs;
+  return { hoursSaved, gross, costs, net, annual: net * 12, roi: costs > 0 ? (net / costs) * 100 : null };
+}
+
+function Labour() {
+  const [vals, setVals] = useState<Record<string, string>>(LABOUR_DEFAULTS);
+  const x = labour(vals);
+  const allDefault = LABOUR_FIELDS.every((f) => vals[f.key] === LABOUR_DEFAULTS[f.key]);
+  const money = (n: number) => fmtNum(Math.round(n)) + " у. е.";
+  return (
+    <div className="grid cols-2" data-testid="labour">
+      <section className="card" aria-label="Допущения для расчёта трудозатрат">
+        <h2>Экономия трудозатрат: допущения <span className="badge warn">иллюстративные</span></h2>
+        <p className="muted small">Все значения — условные примеры, не измерения. Замените их своими данными.</p>
+        {LABOUR_FIELDS.map((f) => (
+          <label className="field" key={f.key}>
+            <span>{f.label}, {f.unit}</span>
+            <input type="number" min="0" step="any" inputMode="decimal" value={vals[f.key]} data-testid={"labour-" + f.key}
+              onChange={(e) => setVals({ ...vals, [f.key]: e.target.value })} />
+            <span className="muted small">{f.hint} {vals[f.key] === LABOUR_DEFAULTS[f.key] ? "Пример по умолчанию, не измерение." : "Ваше допущение, не измерение."}</span>
+          </label>
+        ))}
+        <p className="muted small">Пустое, отрицательное или нечисловое значение считается нулём.</p>
+      </section>
+      <section className="card result" data-testid="labour-result" aria-live="polite">
+        <h2>Экономия трудозатрат: расчёт <span className="badge warn">иллюстрация</span></h2>
+        {allDefault ? (
+          <p className="alert warn small" data-testid="labour-defaults-note">
+            Расчёт выполнен на значениях-примерах по умолчанию и описывает только пример.
+          </p>
+        ) : null}
+        <dl className="kv">
+          <dt>Сэкономлено часов в месяц</dt><dd className="num" data-testid="labour-hours">{fmtNum(Math.round(x.hoursSaved * 10) / 10)} ч</dd>
+          <dt>Валовая экономия в месяц</dt><dd className="num" data-testid="labour-gross">{money(x.gross)}</dd>
+          <dt>Операционные расходы в месяц</dt><dd className="num" data-testid="labour-costs">{money(x.costs)}</dd>
+          <dt>Чистый эффект в месяц</dt><dd className="num big" data-testid="labour-net">{money(x.net)}</dd>
+          <dt>Чистый эффект в год</dt><dd className="num big" data-testid="labour-annual">{money(x.annual)}</dd>
+          <dt>ROI</dt><dd className="num" data-testid="labour-roi">{x.roi === null ? "не определён: расходы равны нулю" : fmtNum(Math.round(x.roi)) + " %"}</dd>
+        </dl>
+        {x.hoursSaved < 0 ? (
+          <p className="alert warn small" data-testid="labour-negative">При таких допущениях проверка с отчётом занимает больше времени, чем ручная: экономии нет.</p>
+        ) : null}
+        <h3>Формулы</h3>
+        <p className="formula">
+          Сэкономлено часов = N × (Tручн − Tс ИИ) / 60. Валовая экономия = сэкономлено часов × R.
+          Операционные расходы = N × Cии + Cпост. Чистый эффект = валовая экономия − операционные расходы.
+          В год = чистый эффект × 12. ROI = чистый эффект / операционные расходы × 100 % (только когда расходы больше нуля).
+        </p>
+        <p className="muted small">Отрицательный чистый эффект означает, что при таких допущениях расходы превышают экономию. Расчёт не использует данные прогона и не является прогнозом.</p>
+      </section>
+    </div>
   );
 }
 

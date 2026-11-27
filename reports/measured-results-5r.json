@@ -1,0 +1,51 @@
+{
+  "schema": "reqsentinel.measured-results/1",
+  "engine": "5Р",
+  "model": {"provider": "Anthropic", "name": "claude-sonnet-5-5"},
+  "defective": {
+    "document": "dev/account-statement",
+    "labelled_defects": 5,
+    "systems": [
+      {
+        "key": "pipeline_live",
+        "title": "Конвейер 5Р",
+        "mode": "LIVE",
+        "note": "Живой прогон.",
+        "strict": {"precision": 1.0, "recall": 0.8, "f1": 0.89, "tp": 4, "fp": 0, "fn": 1},
+        "lenient": {"precision": 0.8, "recall": 0.8, "f1": 0.8}
+      },
+      {
+        "key": "pipeline_replay",
+        "title": "Конвейер 5Р после одной программной правки",
+        "mode": "REPLAY",
+        "note": "Повтор тех же записанных ответов модели после одной программной правки. Не новый живой результат.",
+        "strict": {"precision": 1.0, "recall": 1.0, "f1": 1.0, "tp": 5, "fp": 0, "fn": 0},
+        "lenient": {"precision": 0.83, "recall": 1.0, "f1": 0.91}
+      },
+      {
+        "key": "single_live",
+        "title": "Один запрос к той же модели",
+        "mode": "LIVE",
+        "note": "Живой прогон: один запрос к той же модели.",
+        "strict": {"precision": 0.42, "recall": 1.0, "f1": 0.59, "tp": 5, "fp": 7, "fn": 0},
+        "lenient": {"precision": 0.42, "recall": 1.0, "f1": 0.59}
+      }
+    ],
+    "cost": [
+      {"key": "pipeline", "title": "Конвейер 5Р", "usd": 0.49, "seconds": 275},
+      {"key": "single", "title": "Один запрос", "usd": 0.05, "seconds": 24}
+    ]
+  },
+  "clean": {
+    "document": "dev/pin-change",
+    "pipeline": {"defects": 0, "unnecessary_questions": 1, "verdict": "готов с условиями"},
+    "single": {"findings": 0},
+    "note": "В документе нет размеченных дефектов, поэтому recall и F1 не определены."
+  },
+  "limitations": [
+    "Два небольших документа, написанных и размеченных автором проекта до прогона.",
+    "Это не представительный набор для оценки качества.",
+    "REPLAY — повтор записанных ответов модели, а не новый живой результат.",
+    "100% на этих документах не означает универсальную точность."
+  ]
+}

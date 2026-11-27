@@ -936,3 +936,16 @@ tr.picked-row td { background: var(--accent-soft); }
   .segbar .part, .bar-track .part { forced-color-adjust: none; border: 1px solid CanvasText; }
   .badge, .chip, .btn { border: 1px solid CanvasText; }
 }
+
+/* Measured results of the submitted engine and the divider before the historical comparison */
+.table-scroll { overflow-x: auto; margin-bottom: 12px; }
+.mtable { width: 100%; border-collapse: collapse; font-size: var(--fs-sm); }
+.mtable caption { text-align: left; font-weight: 600; padding: 4px 0 6px; }
+.mtable th, .mtable td { padding: 7px 10px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+.mtable thead th { color: var(--text-3); font-weight: 600; }
+.mtable tbody th { font-weight: 600; }
+.mtable .num { text-align: right; white-space: nowrap; }
+.card.measured { border-color: var(--ok-line); }
+.historical-head { margin: 22px 0 12px; padding: 10px 14px; border: 1px dashed var(--border-strong); border-radius: var(--r-md); background: var(--surface-2); }
+.historical-head h2 { margin: 0 0 4px; }
+.historical-head p { margin: 0; }

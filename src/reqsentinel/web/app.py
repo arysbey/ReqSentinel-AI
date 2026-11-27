@@ -28,6 +28,7 @@ from .views import graph_view, next_daily_reset
 
 ROOT = Path(__file__).resolve().parents[3]
 OFFICIAL_REPORT = ROOT / "reports" / "official-report.json"  # the one fixed file; requests never name a path
+MEASURED_RESULTS = ROOT / "reports" / "measured-results-5r.json"  # fixed tracked file; requests never name a path
 DATA_NOTICE = ("Бесплатный тариф Gemini: Google может использовать переданный текст для улучшения своих продуктов. "
                "Не отправляйте конфиденциальные банковские документы.")
 PAID_DATA_NOTICE = ("Платный API Anthropic: текст документа отправляется в Anthropic, каждый запуск расходует деньги в "
@@ -257,6 +258,21 @@ def create_app(config: WebConfig | None = None) -> FastAPI:
         except (OSError, ValueError):
             return _error(422, "UNREADABLE", "Файл сводки оценки повреждён.")
         return data
+
+    @app.get("/api/measured-results")
+    def measured_results():
+        """Measured results of the submitted engine: one tracked file at a fixed path, read-only."""
+        import json
+
+        if not MEASURED_RESULTS.is_file():
+            return {"status": "missing", "message": "Файл измеренных результатов не найден."}
+        try:
+            data = json.loads(MEASURED_RESULTS.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return _error(422, "UNREADABLE", "Файл измеренных результатов повреждён.")
+        if not isinstance(data, dict):
+            return _error(422, "UNREADABLE", "Файл измеренных результатов повреждён.")
+        return {"status": "ok", **data}
 
     # ------------------------------------------------------------------ uploads and jobs
     @app.post("/api/uploads")

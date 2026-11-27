@@ -146,16 +146,150 @@ function RunBlock({ r }: { r: BenchRun }) {
   );
 }
 
+interface PRF { precision?: number; recall?: number; f1?: number; tp?: number; fp?: number; fn?: number }
+interface MeasuredSystem { key: string; title: string; mode: string; note?: string; strict?: PRF; lenient?: PRF }
+interface Measured {
+  status: string;
+  message?: string;
+  engine?: string;
+  model?: { provider?: string; name?: string };
+  defective?: {
+    document?: string;
+    labelled_defects?: number;
+    systems?: MeasuredSystem[];
+    cost?: { key: string; title: string; usd?: number; seconds?: number }[];
+  };
+  clean?: {
+    document?: string;
+    pipeline?: { defects?: number; unnecessary_questions?: number; verdict?: string };
+    single?: { findings?: number };
+    note?: string;
+  };
+  limitations?: string[];
+}
+
+const fix2 = (v: number | undefined): string => (typeof v === "number" && Number.isFinite(v) ? v.toFixed(2).replace(".", ",") : "—");
+
+function MeasuredTable({ caption, systems, kind }: { caption: string; systems: MeasuredSystem[]; kind: "strict" | "lenient" }) {
+  const counts = kind === "strict";
+  return (
+    <div className="table-scroll">
+      <table className="mtable" data-testid={"measured-" + kind}>
+        <caption>{caption}</caption>
+        <thead>
+          <tr>
+            <th scope="col">Система</th>
+            <th scope="col">Режим</th>
+            <th scope="col" className="num">Precision</th>
+            <th scope="col" className="num">Recall</th>
+            <th scope="col" className="num">F1</th>
+            {counts ? <><th scope="col" className="num">TP</th><th scope="col" className="num">FP</th><th scope="col" className="num">FN</th></> : null}
+          </tr>
+        </thead>
+        <tbody>
+          {systems.map((s) => {
+            const m = s[kind];
+            return (
+              <tr key={s.key} data-system={s.key} data-mode={s.mode}>
+                <th scope="row">{s.title}{s.note ? <span className="muted small block">{s.note}</span> : null}</th>
+                <td><ModeBadge mode={s.mode} /></td>
+                <td className="num">{fix2(m?.precision)}</td>
+                <td className="num">{fix2(m?.recall)}</td>
+                <td className="num">{fix2(m?.f1)}</td>
+                {counts ? <><td className="num">{fmtNum(m?.tp)}</td><td className="num">{fmtNum(m?.fp)}</td><td className="num">{fmtNum(m?.fn)}</td></> : null}
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+function MeasuredResults({ m }: { m: Measured }) {
+  const systems = m.defective?.systems ?? [];
+  const cost = m.defective?.cost ?? [];
+  return (
+    <section className="card measured" data-testid="measured-results" aria-labelledby="measured-title">
+      <h2 id="measured-title">Измеренные результаты сдаваемого движка {m.engine ?? ""}</h2>
+      <p className="disclosure small">
+        <span><Icon name="cpu" size={14} />Модель: <b>{[m.model?.provider, m.model?.name].filter(Boolean).join(" ") || "не записана"}</b></span>
+        <span><Icon name="layers" size={14} />Источник чисел: <b>reports/measured-results-5r.json</b></span>
+      </p>
+      {m.limitations && m.limitations.length ? (
+        <div className="alert warn" data-testid="measured-limitations" role="note">
+          <Icon name="alert" size={16} />
+          <div>
+            <strong>Ограничения измерения</strong>
+            <ul className="plain small">{m.limitations.map((x, i) => <li key={i}>{x}</li>)}</ul>
+          </div>
+        </div>
+      ) : null}
+      <h3>Документ с дефектами: {m.defective?.document ?? "—"} (размеченных дефектов: <span className="num">{fmtNum(m.defective?.labelled_defects)}</span>)</h3>
+      {systems.length ? (
+        <>
+          <MeasuredTable kind="strict" systems={systems} caption="Строгий учёт: только дефекты" />
+          <MeasuredTable kind="lenient" systems={systems} caption="Мягкий учёт: дефекты и вопросы владельцу" />
+          <p className="muted small">
+            LIVE — живой ответ модели. REPLAY — повтор записанных ответов того же прогона, а не новый живой результат; строка REPLAY показана отдельно и не заменяет строку LIVE.
+          </p>
+        </>
+      ) : <p className="muted">нет данных</p>}
+      {cost.length ? (
+        <>
+          <h3>Стоимость и время на документе с дефектами</h3>
+          <div className="table-scroll">
+            <table className="mtable" data-testid="measured-cost">
+              <caption>Живые прогоны на одной модели</caption>
+              <thead><tr><th scope="col">Система</th><th scope="col" className="num">Стоимость, $</th><th scope="col" className="num">Время, с</th></tr></thead>
+              <tbody>
+                {cost.map((c) => (
+                  <tr key={c.key}><th scope="row">{c.title}</th><td className="num">{fix2(c.usd)}</td><td className="num">{fmtNum(c.seconds)}</td></tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      ) : null}
+      {m.clean ? (
+        <div data-testid="measured-clean">
+          <h3>Документ без дефектов: {m.clean.document ?? "—"}</h3>
+          <dl className="kv cols">
+            <dt>Конвейер: дефектов</dt><dd className="num">{fmtNum(m.clean.pipeline?.defects)}</dd>
+            <dt>Конвейер: лишних вопросов</dt><dd className="num">{fmtNum(m.clean.pipeline?.unnecessary_questions)}</dd>
+            <dt>Конвейер: вердикт</dt><dd>{m.clean.pipeline?.verdict ?? "—"}</dd>
+            <dt>Один запрос: замечаний</dt><dd className="num">{fmtNum(m.clean.single?.findings)}</dd>
+            <dt>Recall и F1</dt><dd>не определены</dd>
+          </dl>
+          {m.clean.note ? <p className="muted small">{m.clean.note}</p> : null}
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
 export function Benchmark() {
   const [data, setData] = useState<BenchData | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
+  const [measured, setMeasured] = useState<Measured | null>(null);
+  const [measuredError, setMeasuredError] = useState<ApiError | null>(null);
   useEffect(() => {
     getJson<BenchData>("/api/benchmark").then(setData).catch(setError);
+    getJson<Measured>("/api/measured-results").then(setMeasured).catch(setMeasuredError);
   }, []);
 
   return (
     <>
-      <PageHeader title="Оценка качества" subtitle="Сопоставление замечаний с независимой ручной разметкой на отложенном наборе" />
+      <PageHeader title="Оценка качества" subtitle="Измеренные результаты сдаваемого движка и историческое сравнение прежнего движка" />
+      {measuredError ? <ErrorBox error={measuredError} /> : null}
+      {measured && measured.status === "ok" ? <MeasuredResults m={measured} /> : null}
+      {measured && measured.status !== "ok" ? (
+        <section className="card" data-testid="measured-missing"><h2>Измеренные результаты сдаваемого движка</h2><p className="muted">{measured.message ?? "нет данных"}</p></section>
+      ) : null}
+      <div className="historical-head" data-testid="historical-head" role="note">
+        <h2>Историческое сравнение: прежний движок</h2>
+        <p className="muted small">Всё, что ниже, относится к оценке прежней версии движка по замороженному протоколу на отложенном наборе. К сдаваемому движку эти данные не относятся.</p>
+      </div>
       {error ? <ErrorBox error={error} /> : null}
       {!data && !error ? <Spinner label="Загрузка сводки…" /> : null}
       {data && data.status === "pending" ? (
