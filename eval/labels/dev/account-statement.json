@@ -1,0 +1,132 @@
+{
+  "document": "dev/account-statement.md",
+  "clean": false,
+  "defects": [
+    {
+      "id": "D1",
+      "family": "conflict",
+      "types": ["contradiction", "inconsistency"],
+      "category": "defect",
+      "severity_at_least": "major",
+      "min_locations": 2,
+      "optional": false,
+      "locations": [
+        {"quote": "не позднее 3 рабочих дней после формирования"},
+        {"quote": "Срок отправки после формирования"},
+        {"quote": "не позднее четверга той же недели"}
+      ],
+      "summary": "Срок отправки выписки: 3 рабочих дня в ВП-2 (и в КП-2) и 5 рабочих дней в таблице параметров."
+    },
+    {
+      "id": "D2",
+      "family": "vague",
+      "types": ["ambiguity", "unverifiable"],
+      "category": "defect",
+      "severity_at_least": "minor",
+      "min_locations": 1,
+      "optional": false,
+      "locations": [
+        {"quote": "достаточно быстро даже при высокой нагрузке"}
+      ],
+      "summary": "ВП-5 использует неизмеримые слова «достаточно быстро» и «высокая нагрузка» без чисел."
+    },
+    {
+      "id": "D3",
+      "family": "missing",
+      "types": ["omission", "incomplete", "traceability_gap"],
+      "category": "defect",
+      "severity_at_least": "minor",
+      "min_locations": 1,
+      "optional": false,
+      "locations": [
+        {"quote": "Каждое требование ВП-n имеет хотя бы одну строку"},
+        {"quote": "Система должна формировать выписку"}
+      ],
+      "summary": "Для ВП-5 нет строки приёмки, хотя раздел 1 требует строку для каждого требования. Независим от D2: добавление строки не делает формулировку измеримой, и наоборот."
+    },
+    {
+      "id": "D4",
+      "family": "missing",
+      "types": ["incomplete", "omission", "ambiguity", "unverifiable"],
+      "category": "defect",
+      "severity_at_least": "minor",
+      "min_locations": 1,
+      "optional": false,
+      "locations": [
+        {"quote": "система повторяет отправку"},
+        {"quote": "Отправка повторена"}
+      ],
+      "summary": "Повторная отправка не определена: число попыток, интервал и условие прекращения не заданы; критерий КП-6 поэтому не проверяем."
+    },
+    {
+      "id": "D5",
+      "family": "missing",
+      "types": ["traceability_gap", "omission", "incomplete"],
+      "category": "defect",
+      "severity_at_least": "major",
+      "min_locations": 1,
+      "optional": false,
+      "locations": [
+        {"quote": "приведены в приложении А"},
+        {"quote": "Файл содержит поля из приложения А"}
+      ],
+      "summary": "ВП-9 и КП-9 ссылаются на приложение А, которого в документе нет: состав полей и формат файла не определены."
+    },
+    {
+      "id": "D6",
+      "family": "design",
+      "types": ["design_constraint", "incorrect", "unnecessary"],
+      "category": "question",
+      "severity_at_least": "minor",
+      "min_locations": 1,
+      "optional": true,
+      "locations": [
+        {"quote": "последние 6 цифр номера счёта"}
+      ],
+      "summary": "Необязательная метка: пароль, выводимый из номера счёта, можно счесть слабым проектным решением; обязательным дефектом формулировки это не считается."
+    }
+  ],
+  "traps": [
+    {
+      "id": "T1",
+      "locations": [{"quote": "в документ намеренно не входят"}],
+      "summary": "Явное исключение из границ документа.",
+      "why_not_a_defect": "Исключение названо намеренным и указано, где описано остальное."
+    },
+    {
+      "id": "T2",
+      "locations": [{"quote": "Срок выбран намеренно"}],
+      "summary": "Срок хранения 5 лет.",
+      "why_not_a_defect": "Решение названо намеренным и обосновано; значение совпадает с таблицей параметров."
+    },
+    {
+      "id": "T3",
+      "locations": [{"quote": "правило пароля приведено в разделе 4"}],
+      "summary": "Ссылка на раздел 4 для правила пароля.",
+      "why_not_a_defect": "Правило действительно приведено в таблице раздела 4; КП-3 с ним согласован."
+    },
+    {
+      "id": "T4",
+      "locations": [{"quote": "Выписка за март отправлена, выписка за апрель не отправлена"}],
+      "summary": "Пример отключения отправки.",
+      "why_not_a_defect": "Согласован с ВП-4: отключение применяется к месяцам, следующим за месяцем отключения."
+    },
+    {
+      "id": "T5",
+      "locations": [{"quote": "Сформирована выписка за январь"}],
+      "summary": "Пример формирования выписки.",
+      "why_not_a_defect": "Согласован с ВП-1: выписка за январь формируется в первый рабочий день февраля."
+    }
+  ],
+  "requirements": [
+    {"quote": "ВП-1.**", "original_id": "ВП-1"},
+    {"quote": "ВП-2.**", "original_id": "ВП-2"},
+    {"quote": "ВП-3.**", "original_id": "ВП-3"},
+    {"quote": "ВП-4.**", "original_id": "ВП-4"},
+    {"quote": "ВП-5.**", "original_id": "ВП-5"},
+    {"quote": "ВП-6.**", "original_id": "ВП-6"},
+    {"quote": "ВП-7.**", "original_id": "ВП-7"},
+    {"quote": "ВП-8.**", "original_id": "ВП-8"},
+    {"quote": "ВП-9.**", "original_id": "ВП-9"}
+  ]
+}

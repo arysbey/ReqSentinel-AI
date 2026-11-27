@@ -172,8 +172,18 @@ def supporting_critic(prompt: str, verdicts: dict[str, dict] | None = None) -> d
     for candidate_id, heading in critic_candidates(prompt):
         answer = {"candidate_id": candidate_id, "verdict": "SUPPORTED", "category": "defect",
                   "reasoning": "Цитаты подтверждают утверждение; опровержения в документе нет.",
-                  "counter_evidence": [], "duplicate_of": None, "impact": CRITIC_IMPACT.get(heading, {}), "owner_question": None}
-        answer.update((verdicts or {}).get(heading, {}))
+                  "counter_evidence": [], "duplicate_of": None, "impact": CRITIC_IMPACT.get(heading, {}), "owner_question": None,
+                  # stage 5О: the scripted critic also shows why the claim is material (two diverging readings); a test
+                  # about the protocol itself overrides this record
+                  "materiality": {"obligation": "Обязательство процитированного требования",
+                                  "consequence": "Реализация и проверка процитированного требования дают разный наблюдаемый результат.",
+                                  "interpretations": ["Первое прочтение процитированного требования",
+                                                      "Второе прочтение процитированного требования"],
+                                  "blocking": False, "disposition": "confirmed_defect"}}
+        override = (verdicts or {}).get(heading, {})
+        answer.update(override)
+        if answer["verdict"] not in ("SUPPORTED", "REQUIRES_CLARIFICATION") and "materiality" not in override:
+            answer["materiality"] = None  # a refuting or duplicate verdict carries no materiality record
         answers.append(answer)
     return {"verdicts": answers}
 
@@ -203,6 +213,8 @@ def isolated_environment(monkeypatch, request, _session_ledgers):
         if name.startswith(("GEMINI_", "REQSENTINEL_", "GOOGLE_", "ANTHROPIC_")):
             monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("REQSENTINEL_NO_DOTENV", "1")
+    # stage 5П: scripted answers written before the whole-document pass do not include it; its own tests turn it on
+    monkeypatch.setenv("REQSENTINEL_WHOLE_DOCUMENT", "0")
 
     def refuse(self, request):
         raise AssertionError(f"unit tests must not open network connections (attempted {request.url.host})")

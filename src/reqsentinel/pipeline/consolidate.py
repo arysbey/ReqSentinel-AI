@@ -51,7 +51,7 @@ from .critic import STOP_ERRORS, _inert, candidate_links, near_places, place_ind
 from .narrowing import NOTHING_LEFT, keys, narrow, without_labels, words
 from .prompts import SYSTEM, consolidate_prompt, restate_prompt
 from .severity import assign_severity
-from .verify import absorb
+from .verify import absorb, same_kind
 from .wire import WireConsolidation, WireRestatements
 
 BATCH_ITEMS = 48  # items per decision request (32 until stage 5К: recommendations are now compared too, and the 33
@@ -445,7 +445,9 @@ def consolidate(client: StructuredClient, document: Document, published: list[Fi
                 if not near_places(keeper, other, places_index, any_distance=True):
                     refused += 1
                     continue
-                if different_subjects(keeper, other):
+                if different_subjects(keeper, other) or not same_kind(keeper, other):
+                    # stage 5Р (found on the prospective document): the critic's cross-kind repeat was kept apart, and
+                    # this check merged it back — a different kind of defect is not the same problem here either
                     distinct += 1
                     continue
                 if keeps_distinct_values(other, keeper, known):  # not wholly the same: its own values must survive
@@ -469,8 +471,8 @@ def consolidate(client: StructuredClient, document: Document, published: list[Fi
             for raw in raw_cover:
                 other = by_id.get(keeper_of.get(raw, raw))
                 if other is not None and other is not item and not other.duplicate and other.candidate_id not in changed \
-                        and all(other is not chosen for chosen in cover):
-                    cover.append(other)
+                        and all(other is not chosen for chosen in cover) and same_kind(other, item):
+                    cover.append(other)  # stage 5Р: only the same kind of defect can cover another item
             if not cover:
                 continue
             names = ", ".join(other.candidate_id for other in cover)
@@ -623,6 +625,7 @@ def _restate(client: StructuredClient, document: Document, pending: list[tuple[F
             if failure is not None and (restatement.nothing_distinct or failure == NOTHING_LEFT):
                 target = next((other for other in cover if near_places(other, item, places_index or {}, any_distance=True)
                                and not different_subjects(other, item) and not keeps_distinct_values(item, other, known)
+                               and same_kind(other, item)  # stage 5Р: different kinds of defect are not one problem
                                and _rank(other, "")[:2] <= _rank(item, "")[:2] and not other.duplicate), None)
                 if target is not None:
                     why = ("модель указала, что собственной части нет" if restatement.nothing_distinct

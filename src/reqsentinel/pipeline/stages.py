@@ -31,6 +31,7 @@ from ..models import (
     Requirement,
     RequirementKind,
     RequirementReview,
+    Scope,
     ScopeCheck,
     SourceSpan,
     Status,
@@ -42,6 +43,7 @@ from .decide import unit_breakdown
 from .prompts import (
     SYSTEM,
     acceptance_prompt,
+    baseline_prompt,
     inert_line,
     interface_prompt,
     logic_followup_prompt,
@@ -50,11 +52,20 @@ from .prompts import (
     set_review_prompt,
 )
 from .severity import LOW_CONFIDENCE
-from .verify import BlockOwners, out_of_scope_candidate, verify_requirement_finding, verify_set_finding
+from .verify import (
+    BlockOwners,
+    _finalise,
+    out_of_scope_candidate,
+    verify_evidence,
+    verify_requirement_finding,
+    verify_set_finding,
+)
 from .wire import (
     Aspect,
+    BaselineScope,
     Dimension,
     WireAcceptanceReview,
+    WireBaseline,
     WireEvidence,
     WireInterfaceReview,
     WireLogicReview,
@@ -583,3 +594,45 @@ def settle_statuses(reviews: list[RequirementReview], set_assessments: list[Crit
     for assessment in set_assessments:
         matching = [finding for finding in published if covers(finding, "set", assessment.criterion, None)]
         settle(assessment, matching, assessment.model_status is not None)
+
+
+WHOLE_ID = "whole_document"
+WHOLE_TITLE = "Целостное чтение документа одним запросом (дополнительный источник кандидатов)"
+_CONFLICT = ("contradiction", "inconsistency")
+
+
+def whole_document_pass(client, document, requirements, owners) -> PassResult:
+    """Stage 5П. One request reads the whole document and reports every defect it sees (the request of the benchmark's
+    single-pass baseline, unchanged). Its claims are CANDIDATES like those of any other pass: the same quotation
+    verification, then the semantic critic with the materiality protocol, then the repeat check.
+
+    Why it exists: on the fixed comparison and on both prospective documents this request found every labelled defect,
+    while the focused passes missed one that no pass had generated (the critic cannot confirm what it never sees). The
+    focused passes are kept: they produce the per-requirement and per-set assessments the report has to show."""
+    record = _record(WHOLE_ID, WHOLE_TITLE, "llm", PassStatus.DONE, stage="set_whole", unit_name="документов",
+                     units_total=1, units_checked=0)
+    wire, error = _run(client, "set_whole", baseline_prompt(document), WireBaseline, record)
+    if wire is None:
+        return PassResult(record, error=error)
+    record.units_checked = 1
+    by_id = {requirement.id: requirement for requirement in requirements}
+    found = []
+    for item in wire.findings:
+        finding = Finding(scope=Scope.SET, criterion=item.criterion.value, type=item.type, severity=item.severity,
+                          title=" ".join(item.title.split()), explanation=" ".join(item.explanation.split()),
+                          impact=item.impact.strip() or None, suggestion=item.suggestion.strip() or None,
+                          confidence=item.confidence,
+                          evidence=[verify_evidence(document, evidence) for evidence in item.evidence])
+        finding = _finalise(document, finding, by_id, owners)
+        finding.found_by = WHOLE_ID
+        individual = finding.criterion in INDIVIDUAL_IDS
+        if individual and finding.requirement_ids and item.scope is BaselineScope.REQUIREMENT:
+            finding.scope = Scope.REQUIREMENT  # the requirements that own the cited blocks
+        elif individual:  # a claim about several places or about text outside the requirements: a set-level criterion
+            fallback = "set_consistent" if finding.type.value in _CONFLICT else "set_complete"
+            finding.criterion = fallback if fallback in SET_IDS else SET_IDS[0]
+        found.append(finding)
+    record.candidates = len(found)
+    record.notes.append(f"Кандидатов от целостного чтения: {len(found)}; каждый проходит ту же проверку цитат, "
+                        "семантическую проверку и проверку повторов, что и кандидаты остальных проходов.")
+    return PassResult(record, found)

@@ -28,17 +28,32 @@ Rule (also printed in the report):
 - stage 5И: neither is an item whose wording keeps a part the critic refuted or did not prove (`unconfirmed_parts`),
   nor one that code shortened itself after its impact facts were given: those facts describe the wording before the
   cut, and code does not re-judge them (no flag is invented or dropped). The cap is stated in the severity basis.
-The number of places a finding cites plays no part: a gap or an ambiguity proven by one quotation can be critical.
+Stage 5Н (after stage D: five of nine critical items were not defects by the annotation, and a control document
+without labelled defects was declared not ready; the place count tried in 5М was neither sufficient nor necessary).
+The impact facts are assertions of the critic; alone they never make an item critical, and neither does a confidence
+value. Critical needs a consequence the SOURCE demonstrates (`demonstrated_blocker`):
+- a conflict: a contradiction or inconsistency whose own quotations are the conflicting statements, with the critic's
+  fact «conflicting obligations»; or
+- a blocker: an established materiality record (`models.Materiality`, filled by the critic and checked by code) that is
+  marked blocking and quotes the place of the document that cannot be implemented or verified without the missing
+  decision — one place is enough, and it may be the requirement the item is about.
+Customer or money impact and the core flow stay necessary, as before; they are never sufficient. The finder's own
+confidence can only lower a severity (at or below 0.5), never establish one. Critical is not reserved for
+contradictions: an omission or an ambiguity with a demonstrated blocker is critical.
 """
 from __future__ import annotations
 
-from ..models import Category, Finding, Impact, SemanticVerdict, Severity, Verification
+from ..models import Category, Finding, FindingType, Impact, Origin, SemanticVerdict, Severity, Verification
 
 PROGRAM_CUT_MARK = "сокращено программой"  # narrowing.PROGRAM_CUT, without importing the narrowing module
 PARTIAL_CAP = ("часть утверждения критик счёл опровергнутой или не доказанной, а отделить её от формулировки не удалось "
                "— подтверждённым дефектом замечание не считается")
 STALE_CAP = ("формулировку сократила программа, а признаки последствий относятся к формулировке до сокращения и не "
              "перепроверялись — оставшаяся часть может не обосновывать критичность")
+UNDEMONSTRATED_CAP = ("блокирующее последствие названо критиком, но не показано самим документом: критичной считается "
+                      "противоречие обязательств, подтверждённое двумя местами документа, либо пробел или неоднозначность, "
+                      "которые критичными независимо назвали и целостное чтение документа, и критик с цитатой зависящего "
+                      "места")
 
 LOW_CONFIDENCE = 0.5
 _FLAG_RU = {
@@ -59,6 +74,36 @@ def serious_consequence(impact: Impact) -> bool:
     return impact.customer_or_money_impact and (impact.conflicting_obligations or impact.blocks_implementation)
 
 
+CONFLICT_TYPES = (FindingType.CONTRADICTION, FindingType.INCONSISTENCY)
+
+
+def demonstrated_blocker(finding: Finding, impact: Impact) -> bool:
+    """Stage 5Н (replaces the place count of 5М: two places are neither sufficient nor necessary). A consequence is
+    demonstrated in one of two ways, and never by impact flags or a confidence value alone:
+    - a conflict: the item is a contradiction or inconsistency — its own quotations are the conflicting statements,
+      wherever they stand — the critic states conflicting obligations, and the materiality record, when there is one,
+      does not withdraw it;
+    - a blocker: the materiality record is established, the critic marks it blocking, and the place of the document
+      that cannot be implemented or verified without the missing decision is quoted and found in the source (one place
+      is enough: it may be the very requirement the item is about).
+    An item without a materiality record is never critical, unless a mechanical rule proved a conflict (stage 5О)."""
+    record = finding.materiality
+    # stage 5О: a missing record or a rule's origin does not stand in for the demonstration. A conflict the critic
+    # judged needs its established record; a conflict a mechanical rule proved from the text (no critic involved) is
+    # established by that rule.
+    mechanical = finding.origin is Origin.RULE and finding.semantic is not None and finding.semantic.method == "rule"
+    if impact.conflicting_obligations and finding.type in CONFLICT_TYPES and (
+            mechanical or (record is not None and record.established)):
+        return True
+    # stage 5П found that the critic's «blocking» alone is inflated (three gaps became critical on a prospective
+    # document, one of them outside the labels). Stage 5Р: a gap or an ambiguity is critical when two independent
+    # judgements agree — the whole-document reading itself rated the item critical, and the critic established the
+    # record, marked it blocking and quoted the place that cannot be built without the missing decision.
+    agreed = finding.found_by == "whole_document" and finding.model_severity is Severity.CRITICAL
+    return bool(agreed and record is not None and record.established and record.blocking and record.depends_on
+                and record.disposition == "confirmed_defect" and impact.blocks_implementation)
+
+
 def assign_severity(finding: Finding) -> None:
     finding.model_severity = finding.model_severity or finding.severity
     if finding.category is Category.RECOMMENDATION:
@@ -71,14 +116,16 @@ def assign_severity(finding: Finding) -> None:
     harm = impact.customer_or_money_impact
     verdict = finding.semantic.verdict if finding.semantic else SemanticVerdict.NOT_CHECKED
     proven = verdict is SemanticVerdict.SUPPORTED and finding.verification is Verification.VERIFIED
-    confident = finding.confidence is None or finding.confidence >= LOW_CONFIDENCE
+    # stage 5М: the threshold itself is not confidence — an item its own finder rates at exactly 0.5 was critical
+    confident = finding.confidence is None or finding.confidence > LOW_CONFIDENCE
     serious = serious_consequence(impact)
     core = impact.core_business_flow and (not impact.boundary_only or serious)
     partial = bool(finding.unconfirmed_parts)
     stale = cut_by_code(finding)
+    demonstrated = demonstrated_blocker(finding, impact)
     if (impact.local_wording_only or impact.non_behavioural) and not harm and not impact.conflicting_obligations:
         severity = Severity.MINOR
-    elif strong and harm and core and proven and confident and not partial and not stale:
+    elif strong and harm and core and proven and confident and not partial and not stale and demonstrated:
         severity = Severity.CRITICAL
     elif strong or harm:
         severity = Severity.MAJOR
@@ -101,6 +148,8 @@ def assign_severity(finding: Finding) -> None:
             caps.append(PARTIAL_CAP)
         if stale:
             caps.append(STALE_CAP)
+        if core and proven and confident and not partial and not stale and not demonstrated:
+            caps.append(UNDEMONSTRATED_CAP)
     finding.severity = severity
     finding.severity_basis = f"Основание: {reasons}." + (f" Не критичная, потому что {', '.join(caps)}." if caps else "")
 

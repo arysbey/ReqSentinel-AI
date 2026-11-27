@@ -54,7 +54,10 @@ from .narrowing import sweep
 from .refs import humanize_references
 from .severity import assign_severity
 from .stages import (
+    NO_PROOF_NOTE,
     NOT_REVIEWED_NOTE,
+    WHOLE_ID,
+    WHOLE_TITLE,
     acceptance_pass,
     coverage_pass,
     interface_pass,
@@ -62,11 +65,14 @@ from .stages import (
     review_requirements,
     scope_observations,
     settle_statuses,
+    whole_document_pass,
 )
 from .verify import block_owners, deduplicate, rule_finding, settle_single_place
 
 Progress = Callable[[str], None]
 MAX_UNCLASSIFIED_SHARE = 0.25  # above this the model's split of the document is not trusted as complete
+UNCONFIRMED_BY_READING_NOTE = ("(Сомнение прохода по отдельным требованиям; целостное чтение документа замечанием его не "
+                               "подтвердило: нарушением не считается, требует взгляда человека.)")
 MAX_NOT_CHECKED_SHARE = 0.25  # above this share of candidates without a semantic verdict the analysis is incomplete
 VERDICT_RU = {
     SemanticVerdict.CONTRADICTED_BY_SOURCE: "опровергнуто текстом документа",
@@ -249,7 +255,13 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
         progress("Проверка каждого требования по критериям качества…")
         run.reviews, found, problems, stop = review_requirements(client, document, run.requirements,
                                                                  settings.review_batch_size, owners)
-        candidates.extend(found)
+        # stage 5Р: with the whole-document reading on, it is the source of findings. The per-requirement pass still
+        # assesses every requirement against the nine criteria (the table of the report), but its candidates are not
+        # adjudicated or published: on the measured documents they were the main source of claims outside the labels
+        # and added no labelled defect the whole reading had not found.
+        primary = settings.whole_document
+        if not primary:
+            candidates.extend(found)
         incomplete.extend(problems)
         reviewed = sum(review.reviewed for review in run.reviews)
         passes.append(AnalysisPass(
@@ -266,7 +278,15 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
             ("set_interface", "Контракт интерфейса (API) и его соответствие остальному документу",
              lambda: interface_pass(client, document, run.requirements, facts, owners, model)),
         ]
+        if primary:
+            passes[-1].notes.append(
+                f"Кандидатов в замечания от этого прохода: {len(found)}. В отчёт они не передаются: источник замечаний — "
+                "целостное чтение документа; этот проход даёт оценку каждого требования по критериям.")
         for pass_id, title, step in steps:
+            if primary:
+                passes.append(AnalysisPass(id=pass_id, title=title, method="llm", status=PassStatus.NOT_APPLICABLE,
+                                           reason="Заменён целостным чтением документа: отдельный запрос не выполнялся."))
+                continue
             if stop is not None:
                 passes.append(AnalysisPass(id=pass_id, title=title, method="llm", status=PassStatus.SKIPPED,
                                            reason=f"Не выполнялся: обращения к модели остановлены ({stop.code})."))
@@ -293,6 +313,20 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
                                        reason=f"Не выполнялся: обращения к модели остановлены ({stop.code})."))
             run.set_assessments = [CriterionAssessment(criterion=criterion, status=Status.UNCERTAIN, note=NOT_REVIEWED_NOTE)
                                    for criterion in SET_IDS]
+        if settings.whole_document:  # stage 5П: one coherent reading of the whole document
+            if stop is None:
+                progress("Целостное чтение документа: дополнительные кандидаты…")
+                result = whole_document_pass(client, document, run.requirements, owners)
+                passes.append(result.record)
+                candidates[0:0] = result.candidates  # first: an exact repeat keeps the whole-document wording
+                if result.record.status is not PassStatus.DONE:
+                    candidates.extend(found)  # the primary reading failed: fall back to the per-requirement candidates
+                    passes[-1].notes.append("Целостное чтение не выполнено: в проверку переданы кандидаты прохода по "
+                                            "отдельным требованиям.")
+                stop = stop or result.error
+            else:
+                passes.append(AnalysisPass(id=WHOLE_ID, title=WHOLE_TITLE, method="llm", status=PassStatus.SKIPPED,
+                                           reason=f"Не выполнялся: обращения к модели остановлены ({stop.code})."))
 
     # deterministic rules: every candidate goes through the same anchor verification
     rule_findings = []
@@ -373,6 +407,11 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
         finding.id = f"X-{number:03d}"
     _link_merged_duplicates(run)
     settle_statuses(run.reviews, run.set_assessments, run.findings)
+    if settings.whole_document:  # stage 5Р: say why a criterion the per-requirement pass doubted has no finding
+        for review in run.reviews:
+            for assessment in review.assessments:
+                if assessment.note and NO_PROOF_NOTE in assessment.note:
+                    assessment.note = assessment.note.replace(NO_PROOF_NOTE, UNCONFIRMED_BY_READING_NOTE)
     settle_scope(run, consolidation.scope_links)
 
     for record in passes:

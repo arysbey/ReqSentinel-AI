@@ -78,7 +78,8 @@ def _rejected(run, title):
 def _pair(document):
     first = _block_with(document, "PM-1")
     return [
-        _set_finding("Код не описан", "set_complete", "ambiguity", [(first, "Платёж подтверждается одноразовым кодом из SMS")]),
+        # stage 5Р: both are «a missing element» — only the same kind of defect can be a repeat (test_stage_5r.py)
+        _set_finding("Код не описан", "set_complete", "omission", [(first, "Платёж подтверждается одноразовым кодом из SMS")]),
         _set_finding("Тип кода не задан", "set_complete", "incomplete", [(first, "одноразовым кодом из SMS")]),
     ]
 
@@ -198,8 +199,20 @@ def test_related_candidates_far_apart_are_judged_in_one_batch():
 # --------------------------------------------------------------------------- 3. severity follows business consequence
 
 
-def _proven(impact: dict, places: int = 1) -> Finding:
+def _proven(impact: dict, places: int = 1, material: bool = True, conflict: bool = False) -> Finding:
+    """A supported finding with the given impact facts. Stage 5Н: by default it also carries an established, blocking
+    materiality record with a quotation found in the source — what a critical item needs besides the facts."""
+    from reqsentinel.models import Materiality
+
     finding = _finding("B010", "Лимит перевода 100 000 тенге", "Лимит")
+    if conflict:  # stage 5П: only a conflict of two obligations can be critical
+        finding.type = FindingType.CONTRADICTION
+    if material:
+        needed = SourceSpan(block_id="B010", quote="Лимит перевода 100 000 тенге", location="строка 1")
+        finding.materiality = Materiality(
+            obligation="Лимит перевода", consequence="Без значения лимита перевод нельзя ни отклонить, ни принять.",
+            depends_on=[Evidence(block_id="B010", claimed_quote=needed.quote, verified=True, span=needed)], blocking=True,
+            disposition="confirmed_defect", established=True)
     for index in range(1, places):
         span = SourceSpan(block_id=f"B02{index}", quote="Другая фраза", location="строка 2")
         finding.evidence.append(Evidence(block_id=span.block_id, claimed_quote=span.quote, verified=True, span=span))
@@ -214,16 +227,26 @@ def test_critical_requires_the_consequence_to_hit_the_core_business_flow():
     edge = _proven({**CORE, "core_business_flow": False})
     assign_severity(edge)
     assert edge.severity is Severity.MAJOR and "частным сценарием" in edge.severity_basis
-    core = _proven(CORE)
+    core = _proven(CORE, conflict=True)  # an established materiality record and a conflict of obligations
     assign_severity(core)
     assert core.severity is Severity.CRITICAL and "основной бизнес-сценарий" in core.severity_basis
 
 
-def test_a_finding_with_a_single_place_is_not_downgraded_for_that_reason():
-    one, two = _proven(CORE, places=1), _proven(CORE, places=2)
-    assign_severity(one)
-    assign_severity(two)
-    assert one.severity is two.severity is Severity.CRITICAL
+def test_impact_facts_alone_do_not_make_an_item_critical_the_source_has_to_show_the_blocker():
+    """Stage 5М replaces the rule of stage E («the number of places plays no part»): in stage D five of nine critical
+    items were not defects, and a control document was declared not ready. The same facts are critical when the item's
+    own quotations stand at two places of the document, and major, with the reason printed, when they stand at one."""
+    from reqsentinel.pipeline.severity import UNDEMONSTRATED_CAP
+
+    # stage 5Н: the number of places is neither sufficient nor necessary — the same facts with two unrelated places and
+    # no materiality record are major; with a record whose dependent place is quoted from the source, one place is enough
+    bare_one, bare_two = _proven(CORE, places=1, material=False), _proven(CORE, places=2, material=False)
+    shown = _proven(CORE, places=2, conflict=True)  # stage 5П: a conflict
+    for item in (bare_one, bare_two, shown):
+        assign_severity(item)
+    assert shown.severity is Severity.CRITICAL
+    assert bare_one.severity is bare_two.severity is Severity.MAJOR
+    assert UNDEMONSTRATED_CAP in bare_one.severity_basis and UNDEMONSTRATED_CAP in bare_two.severity_basis
 
 
 # --------------------------------------------------------------------------- 4. pair coverage

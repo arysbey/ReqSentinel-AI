@@ -33,6 +33,35 @@ from .extract import span_for
 from .wire import WireEvidence, WireFinding, WireOwnerQuestion, WireSetFinding
 
 PAIR_TYPES = {FindingType.CONTRADICTION, FindingType.INCONSISTENCY}
+
+# Stage 5Р. Two findings are one problem only when the same edit of the document fixes both. Code cannot judge that in
+# general, but it can refuse the cases that are never one edit: a wording that cannot be measured is fixed by rewriting
+# the requirement, a missing element by adding it, a conflict by choosing one of two statements. A common requirement,
+# a common place or common words do not make such findings repeats of each other.
+_KINDS = {
+    "vague": (FindingType.AMBIGUITY, FindingType.UNVERIFIABLE),
+    "missing": (FindingType.OMISSION, FindingType.INCOMPLETE, FindingType.TRACEABILITY_GAP),
+    "conflict": (FindingType.CONTRADICTION, FindingType.INCONSISTENCY, FindingType.INCORRECT, FindingType.NONCONFORMING,
+                 FindingType.INFEASIBLE),
+}
+KIND_RU = {"vague": "неясная или непроверяемая формулировка", "missing": "отсутствующий элемент",
+           "conflict": "конфликт утверждений", "form": "оформление требования"}
+
+
+def kind_of(finding_type: FindingType) -> str:
+    return next((name for name, types in _KINDS.items() if finding_type in types), "form")
+
+
+INDEPENDENT_KINDS = frozenset({"vague", "missing"})
+
+
+def same_kind(first: Finding, second: Finding) -> bool:
+    """Whether two findings may be one problem as far as their kinds go. Refused is the pair shown to be independent on
+    two prospective documents: a wording that cannot be measured or read one way, and a missing element (a requirement
+    with no acceptance row, a reference to an absent appendix). Rewriting the wording does not add the element, and
+    adding the element does not make the wording measurable. Every other combination is left to the model's judgement
+    and the other guards, as before — a rule finding and a model finding about one conflict still merge."""
+    return {kind_of(first.type), kind_of(second.type)} != INDEPENDENT_KINDS
 MIN_QUOTE = 6  # normalised characters; shorter quotes are accepted only as a whole block or table cell
 MIN_FALLBACK_QUOTE = 12  # normalised characters needed before a quote may be re-attached to another block
 RUN_WORDS = 5  # stage 5К: words in a row of an inexact quote that must occur verbatim in the cited block
@@ -135,7 +164,7 @@ def places(finding: Finding) -> int:
     counted different quotations of one block as two places (and let a rule cite one), so a finding it published as a
     contradiction could fail the audit; now one definition serves both."""
     kept: list[SourceSpan] = []
-    for span in finding.verified_spans:
+    for span in finding.primary_spans:  # stage 5М: a duplicate's quotation does not give the claim a second place
         def same(other: SourceSpan, span: SourceSpan = span) -> bool:
             if other.block_id != span.block_id:
                 return False
@@ -323,7 +352,10 @@ def absorb(target: Finding, other: Finding, reason: str) -> None:
     have = {(span.block_id, normalize(span.quote)) for span in target.verified_spans}
     for item in other.evidence:
         if item.verified and item.span is not None and (item.span.block_id, normalize(item.span.quote)) not in have:
-            target.evidence.append(item.model_copy(deep=True))
+            copy = item.model_copy(deep=True)
+            # stage 5М: carried over for provenance, never presented as proof of the kept claim (`Finding.primary_spans`)
+            copy.inherited_from = item.inherited_from or other.candidate_id or other.id or other.rule_id or "объединённый повтор"
+            target.evidence.append(copy)
             have.add((item.span.block_id, normalize(item.span.quote)))
     if target.scope is Scope.SET:
         target.requirement_ids = sorted(dict.fromkeys([*target.requirement_ids, *other.requirement_ids]))

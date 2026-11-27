@@ -43,7 +43,9 @@ from .test_stage_5e import EXPIRY, WRONG, _expiry, _review
 from .test_stage_5zh import Script, _client, _document, _item
 from .test_stage_e import _published
 
-CRITICAL_FLAGS = {"blocks_testing": True, "customer_or_money_impact": True, "core_business_flow": True}
+# stage 5М: critical needs both blockers stated by the critic and the item's own quotations at two places of the document
+CRITICAL_FLAGS = {"blocks_implementation": True, "blocks_testing": True, "customer_or_money_impact": True,
+                  "core_business_flow": True}
 TITLE = "Истечение кода и канал SMS не определены"
 
 
@@ -54,7 +56,15 @@ def _run_eval():
     return module
 
 
-def _supported(finding, flags=CRITICAL_FLAGS):
+def _supported(finding, flags=CRITICAL_FLAGS, document=None):
+    if document is not None:  # stage 5Н: an established, blocking materiality record with a quotation of the source
+        from reqsentinel.models import Evidence, Materiality
+
+        own = finding.evidence[0]
+        finding.materiality = Materiality(
+            obligation="Формат хранения значения поля", consequence="Без формата значение нельзя ни сохранить, ни проверить.",
+            depends_on=[Evidence(block_id=own.block_id, claimed_quote=own.span.quote, verified=True, span=own.span)],
+            blocking=True, disposition="confirmed_defect", established=True)
     finding.semantic = SemanticCheck(verdict=SemanticVerdict.SUPPORTED, method="llm_critic", reasoning="Подтверждено.")
     finding.impact_flags = Impact(**flags)
     assign_severity(finding)
@@ -69,7 +79,12 @@ def _mixed(tmp_path, restate: bool):
     e-mail part is refuted, in a restatement code cannot accept (a new proposition) nor cut (the «поэтому…» clause
     depends on it), so the refuted part stays inseparably in the text."""
     verdict = {"reasoning": "Часть про e-mail опровергнута: PM-1 называет SMS. Исход платежа после истечения кода не задан.",
-               "impact": CRITICAL_FLAGS}
+               "impact": CRITICAL_FLAGS,
+               # stage 5Н: the critic's materiality record; the dependent place is found in the source by its text
+               "materiality": {"obligation": "Исход платежа после истечения кода",
+                               "consequence": "Платёж с истёкшим кодом нельзя ни провести, ни отклонить по тексту документа.",
+                               "depends_on": [{"block_id": "B999", "quote": "Платёж подтверждается одноразовым кодом из SMS"}],
+                               "blocking": True, "disposition": "confirmed_defect"}}
     if restate:
         verdict["restatement"] = {"title": "Канал кода", "explanation": "Код приходит только на номер владельца карты.",
                                   "removed": [WRONG]}
@@ -81,10 +96,11 @@ def test_control_without_a_refuted_part_the_same_item_is_a_confirmed_critical_de
     difference below is caused by the refuted part alone."""
     run = _mixed(tmp_path, restate=False)
     finding = _published(run, TITLE)
-    assert finding.assurance is Assurance.CRITIC_SUPPORTED and finding.severity is Severity.CRITICAL
+    # stage 5П: a gap or an ambiguity is at most major — only a demonstrated conflict is critical
+    assert finding.assurance is Assurance.CRITIC_SUPPORTED and finding.severity is Severity.MAJOR
     assert scope_kind(finding) == "confirmed"
-    assert run.readiness.verdict is Readiness.NOT_READY
-    assert any("Подтверждено критичных дефектов: 1" in reason for reason in run.readiness.reasons)
+    assert run.readiness.verdict is Readiness.READY_WITH_CONDITIONS
+    assert any("подтверждено существенных: 1" in reason for reason in run.readiness.reasons)
     statuses = {item.criterion: item.status for item in run.set_assessments if finding.id in item.finding_ids}
     assert statuses == {"set_complete": Status.FAIL}
     prediction = next(item for item in _run_eval().pipeline_prediction(run, "dev", "x")["predictions"]
@@ -147,8 +163,8 @@ def test_A_assurance_ignores_no_unconfirmed_part(tmp_path):
 
 def test_B_an_unconfirmed_part_never_justifies_critical_severity(tmp_path):
     document = _document(tmp_path, 1)
-    finding = _supported(_item(document, 1))
-    assert finding.severity is Severity.CRITICAL
+    finding = _supported(_item(document, 1), document=document)
+    assert finding.severity is Severity.MAJOR  # stage 5П: a gap or an ambiguity is at most major — only a demonstrated conflict is critical
     finding.unconfirmed_parts = ["для поля field_1"]
     assign_severity(finding)
     assert finding.severity is Severity.MAJOR and PARTIAL_CAP in finding.severity_basis
@@ -319,8 +335,8 @@ def test_F_a_code_cut_in_the_repeat_check_recomputes_severity_without_new_flags(
     distinct = "Не указан формат хранения значения поля field_1"
     document = _document(tmp_path, 2)
     first = _supported(_item(document, 1, title="Формат поля field_1 и отмена не определены",
-                             explanation=f"{distinct}. Также {shared}."))
-    assert first.severity is Severity.CRITICAL
+                             explanation=f"{distinct}. Также {shared}."), document=document)
+    assert first.severity is Severity.MAJOR  # stage 5П: a gap is at most major; the stale cap is still printed below
     cover = _item(document, 2, block=1, title="Отмена операции не описана", explanation=f"В документе {shared}.")
 
     def decide(stage, ids, prompt):

@@ -279,6 +279,40 @@ class WireRestatement(BaseModel):
     nothing_distinct: bool | None = None  # repeat check only: the item's own wording states nothing its cover does not
 
 
+class Disposition(str, Enum):
+    """Stage 5Н: the critic's structured decision on whether an accepted claim is a material requirements defect."""
+    CONFIRMED_DEFECT = "confirmed_defect"
+    MATERIAL_QUESTION = "material_question"
+    OPTIONAL_IMPROVEMENT = "optional_improvement"
+    VALID_DESIGN_DECISION = "valid_design_decision"
+    REFUTED = "refuted"
+    INSUFFICIENT_EVIDENCE = "insufficient_evidence"
+
+
+class WireMateriality(BaseModel):
+    """Stage 5Н, the materiality protocol (one bounded record per accepted candidate, inside the critic's own answer):
+    which obligation the claim concerns, whether it is in the document's scope, the concrete consequence, the place of
+    the document that depends on the missing or unclear thing, the readings that diverge, and the disposition."""
+    # every field is required in the schema sent to the model: Anthropic structured outputs allow at most 24 optional
+    # properties per schema, and the critic's answer already uses 23. A record written by hand (tests, tools) may
+    # leave fields out; the validator below gives them their neutral values.
+    obligation: Note
+    in_scope: bool
+    consequence: Note
+    depends_on: Annotated[list[WireEvidence], _clip(2)]
+    interpretations: Annotated[list[Note], _clip(3)]
+    blocking: bool
+    disposition: Disposition
+
+    @model_validator(mode="before")
+    @classmethod
+    def _neutral_values(cls, data):
+        if isinstance(data, dict):
+            return {"obligation": "", "in_scope": True, "consequence": "", "depends_on": [], "interpretations": [],
+                    "blocking": False, **data}
+        return data
+
+
 class WireVerdict(BaseModel):
     candidate_id: Label
     verdict: CriticVerdict
@@ -290,6 +324,16 @@ class WireVerdict(BaseModel):
     owner_question: WireOwnerQuestion | None = None
     residual_ambiguity: bool | None = None  # refuting verdicts only: the behaviour is still not stated explicitly
     restatement: WireRestatement | None = None  # accepted verdicts only: the claim without its refuted or unproven part
+    # stage 5Н: required in the schema sent to the model (no default), null for refuting and duplicate verdicts; an
+    # answer recorded before the protocol has no such key and is read as «materiality not assessed»
+    materiality: WireMateriality | None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _materiality_may_be_absent(cls, data):
+        if isinstance(data, dict) and "materiality" not in data:
+            return {**data, "materiality": None}
+        return data
 
 
 class WireConsolidationGroup(BaseModel):

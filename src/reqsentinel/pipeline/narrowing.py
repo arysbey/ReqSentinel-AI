@@ -29,7 +29,7 @@ import math
 import re
 
 from ..analysis.rules import stems
-from ..models import Evidence, Finding, FindingType, OriginalWording, OwnerQuestion
+from ..models import Category, Evidence, Finding, FindingType, OriginalWording, OwnerQuestion
 from ..textnorm import normalize
 from .wire import WireRestatement
 
@@ -609,7 +609,54 @@ def narrow(finding: Finding, restatement: WireRestatement, by: str, note: str) -
                                       f"{note} Переформулировку модели программа не приняла ({refused_text}); из "
                                       "исходной формулировки вырезаны только части, названные проверкой.")
     consistent(finding)
+    recheck_materiality(finding, relocated=by == RELOCATED_BY)
     return None
+
+
+STALE_RECORD = ("запись существенности относилась к части формулировки, убранной при сужении; оставшаяся часть "
+                "существенной не показана")
+STALE_DEMOTED_NOTE = ("То, что осталось после сужения, существенным не показано, поэтому замечание опубликовано как "
+                      "необязательное улучшение: не как дефект и не как вопрос владельцу.")
+SHOWN_BY_QUOTATIONS = (FindingType.CONTRADICTION, FindingType.INCONSISTENCY)
+RELOCATED_BY = "проверка повторов"
+RELOCATED_NOTE = ("Убранная при проверке повторов часть не опровергнута, а описана в другом замечании, поэтому категория "
+                  "замечания сохранена.")
+
+
+def recheck_materiality(finding: Finding, relocated: bool = False) -> bool:
+    """Stage 5О: after a narrowing the materiality record is kept only if it does not speak about the removed part —
+    in its obligation, consequence, readings or the place it quotes as dependent. Otherwise it is invalidated (not
+    rewritten: code cannot re-judge it): the item stays published with what is left, but can no longer be critical or
+    count as shown-material. Returns whether the record was invalidated. One bounded check, no further model request.
+
+    Found on the clean control document of stage 5О (gate 1): the invalidated record left an owner question without a
+    question and without a shown basis. What is left is in the position of any claim whose materiality is not shown —
+    an optional improvement; a conflict keeps its category, because its two quoted places show it."""
+    record, wording = finding.materiality, finding.original_wording
+    if record is None or wording is None or not wording.removed:
+        return False
+    kept = f"{finding.title} {finding.explanation}"
+    stated = " ".join([record.obligation, record.consequence, *record.interpretations])
+    quoted = " ".join(item.span.quote for item in record.depends_on if item.span is not None)
+    if not any(mentions(stated, part, kept) or mentions(quoted, part, kept) for part in wording.removed):
+        return False
+    record.established, record.blocking, record.reason = False, False, STALE_RECORD
+    finding.verification_notes.append(f"Существенность после сужения не подтверждена: {STALE_RECORD}.")
+    if finding.type in SHOWN_BY_QUOTATIONS or finding.category is Category.RECOMMENDATION:
+        return True
+    if relocated and not (finding.category is Category.QUESTION and finding.owner_question is None):
+        # stage 5П: the repeat check moved the common part to another published item — it was not refuted. The claim the
+        # critic confirmed keeps its category; only its record no longer counts as shown.
+        finding.verification_notes.append(RELOCATED_NOTE)
+        return True
+    if True:
+        finding.category = Category.RECOMMENDATION
+        if finding.owner_question is not None:
+            finding.verification_notes.append(
+                f"Вопрос владельцу снят вместе с категорией: «{finding.owner_question.question}».")
+            finding.owner_question = None
+        finding.verification_notes.append(STALE_DEMOTED_NOTE)
+    return True
 
 
 def flag_unconfirmed(finding: Finding, restatement: WireRestatement, reason: str) -> list[str]:

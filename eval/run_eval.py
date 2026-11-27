@@ -69,7 +69,7 @@ def pipeline_prediction(run: AnalysisRun, split: str, name: str) -> dict:
                          # stage 5И: whether the item counts as a confirmed defect, and whether a part the critic did
                          # not support stays inseparably in it (such an item is never a confirmed prediction)
                          "confirmed": finding.assurance in CONFIRMED, "unconfirmed": bool(finding.unconfirmed_parts),
-                         "title": finding.title, "lines": _lines(finding.verified_spans)} for finding in run.findings],
+                         "title": finding.title, "lines": _lines(finding.primary_spans)} for finding in run.findings],
         "candidates_total": len(candidates), "anchored_total": sum(finding.anchored for finding in candidates),
         "semantic": verdicts,
         "requirement_lines": [pair for requirement in run.requirements for pair in _lines(requirement.spans)],
