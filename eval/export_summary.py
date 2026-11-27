@@ -19,6 +19,7 @@ from pathlib import Path
 EVAL = Path(__file__).resolve().parent
 ROOT = EVAL.parent
 sys.path.insert(0, str(EVAL))
+from paired import requested_problems  # noqa: E402
 from score import verify_freeze  # noqa: E402
 
 RUNS = ROOT / "artifacts" / "eval"
@@ -90,7 +91,7 @@ def _run(folder: Path) -> dict:
         "tokens": sum(document.get("tokens") or 0 for document in documents),
         "latency_s": round(sum(durations), 1) if durations else None,
         "stopped": manifest.get("stopped"), "scores": None, "paired_documents": None, "excluded": [], "bootstrap": [],
-        "notes": [],
+        "notes": [], "paired_valid": None,
     }
     if entry["mode"] != "LIVE":
         entry["notes"].append(f"Режим прогона {entry['mode']}: это не живой вывод модели, метрики (если есть) "
@@ -102,6 +103,10 @@ def _run(folder: Path) -> dict:
         entry["notes"].append("Метрики не вычислялись: score.json отсутствует (прогон не оценён скриптом eval/score.py).")
         return entry
     score = json.loads(score_path.read_text(encoding="utf-8"))
+    unpaired = requested_problems(folder)
+    if unpaired:  # stage 5Ж: a score of fewer systems than requested is not a paired comparison
+        entry["notes"].append("Парное сравнение не установлено: " + "; ".join(unpaired) + ".")
+    entry["paired_valid"] = not unpaired
     scores: dict = {}
     for system, splits in score.get("summary", {}).items():
         for split, row in splits.items():  # one evaluation run covers one split
@@ -127,7 +132,7 @@ def build() -> dict:
     runs = [_run(folder) for folder in sorted(RUNS.glob("*")) if (folder / "manifest.json").is_file()] if RUNS.is_dir() else []
     # Only a LIVE run on the held-out split, from a committed tree, is the evaluation; anything else stays "partial".
     final = [run for run in runs if run["split"] == "heldout" and run["scores"] and run["mode"] == "LIVE"
-             and not run["git_dirty"]]
+             and not run["git_dirty"] and run.get("paired_valid")]
     status = "complete" if final else ("partial" if any(run["scores"] for run in runs) else "pending")
     message = {"pending": "Метрик пока нет: живая оценка на отложенном наборе не выполнена или не завершена.",
                "partial": "Есть метрики только по части прогонов (или не по живому прогону на закоммиченном коде); "

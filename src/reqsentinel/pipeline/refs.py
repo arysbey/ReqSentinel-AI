@@ -103,7 +103,14 @@ def _finding(finding: Finding, rewrite) -> None:
     if finding.original_wording is not None:
         original = finding.original_wording
         original.title, original.explanation = rewrite(original.title), rewrite(original.explanation)
-        original.impact = rewrite(original.impact)
+        original.impact, original.suggestion = rewrite(original.impact), rewrite(original.suggestion)
+        original.removed = [rewrite(item) for item in original.removed]
+        if original.owner_question is not None:
+            question = original.owner_question
+            question.question = rewrite(question.question)
+            question.why_it_matters = rewrite(question.why_it_matters)
+            question.acceptance_scenario = rewrite(question.acceptance_scenario)
+            question.options = [rewrite(option) for option in question.options]
 
 
 def humanize_references(run: AnalysisRun) -> None:

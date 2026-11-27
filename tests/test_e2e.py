@@ -238,6 +238,63 @@ def test_evidence_inspector_steps_through_every_quoted_place_and_cross_reference
     assert ctx["console"].unexpected() == []
 
 
+def test_switching_runs_never_shows_the_previous_runs_result_while_the_new_one_loads(ctx):
+    """Regression (stage 5Ж): after a run was selected, the workspace kept the previously loaded run on screen until the
+    new one arrived, so a page could show run A's findings under run B's selection. This was the cause of the
+    intermittent failure of the evidence-inspector test above: the default run and the selected run both have an F-002
+    with two quoted places, and the outcome depended on which server answer arrived first. The selected run's answer
+    is held here, so the check is deterministic."""
+    runs = [run for run in _api(ctx, "/api/runs")["runs"] if not run.get("error")]
+    page = _open(ctx, "/reports")
+    banner = page.get_by_test_id("run-banner")
+    expect(banner).to_be_visible()
+    first = page.get_by_test_id("run-select").input_value()
+    shown = next(run for run in runs if run["id"] == first)
+    other = next((run for run in runs if run["id"] != first
+                  and (run.get("started_at") or "")[:16] != (shown.get("started_at") or "")[:16]), None)
+    if other is None:
+        pytest.skip("нужно минимум два различимых сохранённых прогона")
+    before = banner.inner_text()
+    held = []
+    page.route(f"**/api/runs/{other['id']}", lambda route: held.append(route))  # the selected run's answer is held
+    page.get_by_test_id("run-select").select_option(other["id"])
+    expect(page.get_by_test_id("run-select")).to_have_value(other["id"])
+    expect(page.get_by_text("Загрузка результата…").first).to_be_visible(timeout=5000)
+    expect(banner).to_have_count(0, timeout=5000)  # nothing of the previous run while the selected one loads
+    assert held, "запрос выбранного прогона не был отправлен"
+    for route in held:
+        route.continue_()
+    expect(banner).to_be_visible()
+    expect(banner).not_to_have_text(before)
+    assert ctx["console"].unexpected() == []
+
+
+def test_an_error_of_the_previous_run_is_not_shown_under_the_newly_selected_run(ctx):
+    """Regression (stage 5Ж review of the fix above): the error and the loading flag were not tied to the run they
+    belong to, so after a failed load the next selection could show the previous run's error while its own result loaded."""
+    runs = [run for run in _api(ctx, "/api/runs")["runs"] if not run.get("error")]
+    if len(runs) < 2:
+        pytest.skip("нужно минимум два сохранённых прогона")
+    first, second = runs[0]["id"], runs[1]["id"]
+    page = ctx["page"]
+    page.route(f"**/api/runs/{first}", lambda route: route.fulfill(status=500, content_type="application/json",
+                                                                     body='{"detail": "сбой для теста"}'))
+    _open(ctx, "/reports", first)
+    expect(page.get_by_role("alert").first).to_be_visible()
+    held = []
+    page.route(f"**/api/runs/{second}", lambda route: held.append(route))
+    page.get_by_test_id("run-select").select_option(second)
+    expect(page.get_by_test_id("run-select")).to_have_value(second)
+    expect(page.get_by_text("Загрузка результата…").first).to_be_visible(timeout=5000)
+    expect(page.get_by_role("alert")).to_have_count(0, timeout=5000)  # the first run's error is not shown for the second
+    assert held, "запрос выбранного прогона не был отправлен"
+    for route in held:
+        route.continue_()
+    expect(page.get_by_test_id("run-banner")).to_be_visible()
+    expect(page.get_by_role("alert")).to_have_count(0)
+    assert ctx["console"].unexpected(500) == []
+
+
 def test_rejected_candidates_are_shown_apart_and_marked_as_not_defects(ctx):
     run_id = next((entry for entry in ("live-cashback-pdf", OFFICIAL) if entry in ctx["server"]["historical"]), MOCK)
     run = _api(ctx, f"/api/runs/{run_id}")["run"]

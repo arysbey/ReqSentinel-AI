@@ -49,6 +49,7 @@ from .consolidate import consolidate
 from .critic import STOP_ERRORS, critique
 from .decide import decide, order_and_number, settle_scope, summarise
 from .extract import NORMATIVE, extract_requirements, uncovered_normative
+from .narrowing import sweep
 from .refs import humanize_references
 from .severity import assign_severity
 from .stages import (
@@ -189,8 +190,14 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
         resume=load_resume(trace_dir) if resume and trace_dir else {}, run_started=clock,
     )
     incomplete: list[str] = []
+    coverage: list[str] = []  # stage 5Ж: analytical coverage below a threshold, apart from failed requests
+
+    def short_coverage(reason: str) -> None:
+        incomplete.append(reason)
+        coverage.append(reason)
+
     if not document.extraction_complete:
-        incomplete.append("Текст документа извлечён не полностью: " + " ".join(document.warnings))
+        short_coverage("Текст документа извлечён не полностью: " + " ".join(document.warnings))
 
     facts = collect(document)
     rule_candidates, relations = run_rules(document, facts)
@@ -211,11 +218,11 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
     if extract_failure is not None:
         pass  # already reported above; "the model found no requirements" would be a false statement
     elif not run.requirements:
-        incomplete.append("Модель не выделила ни одного требования, хотя в документе есть текст: такой результат нельзя "
-                          "считать проверкой документа.")
+        short_coverage("Модель не выделила ни одного требования, хотя в документе есть текст: такой результат нельзя "
+                       "считать проверкой документа.")
     elif content_blocks and unclassified / len(content_blocks) > MAX_UNCLASSIFIED_SHARE:
-        incomplete.append(f"Модель не отнесла ни к требованиям, ни к вспомогательному тексту {unclassified} из "
-                          f"{len(content_blocks)} содержательных блоков: покрытие документа не подтверждено.")
+        short_coverage(f"Модель не отнесла ни к требованиям, ни к вспомогательному тексту {unclassified} из "
+                       f"{len(content_blocks)} содержательных блоков: покрытие документа не подтверждено.")
     run.uncovered_normative = uncovered_normative(document, run.requirements, run.block_roles)
     # Template and metadata text is excluded from the obligation check (checklists say «Да / Нет / Не требуется»), but the
     # role comes from the model: blocks it put there despite obligation wording are listed for a human to confirm.
@@ -323,6 +330,9 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
                                         if outcome.failed_batches else
                                         "Кандидатов для проверки нет." if not to_check else None)))
     stop = stop or outcome.error
+    # counted on the critic's own output: merging repeats later must not shrink the share of unchecked candidates
+    unchecked_by_critic = sum(finding.semantic is None or finding.semantic.verdict is SemanticVerdict.NOT_CHECKED
+                              for finding in to_check)
 
     published, refuted = [], []
     for finding in [*to_check, *mechanical]:
@@ -345,10 +355,14 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
     stop = stop or consolidation.error
     published = [finding for finding in published if not finding.duplicate]
     published, late_duplicates = deduplicate(published)
-    not_checked = [finding for finding in published if finding.semantic.verdict is SemanticVerdict.NOT_CHECKED]
-    if to_check and len(not_checked) / len(to_check) > MAX_NOT_CHECKED_SHARE:
-        incomplete.append(f"Семантическая проверка не выполнена для {len(not_checked)} из {len(to_check)} кандидатов.")
+    if to_check and unchecked_by_critic / len(to_check) > MAX_NOT_CHECKED_SHARE:
+        short_coverage(f"Семантическая проверка не выполнена для {unchecked_by_critic} из {len(to_check)} кандидатов "
+                       f"(доля больше {MAX_NOT_CHECKED_SHARE:.0%}).")
 
+    swept = sweep(published)  # a merge may have carried a removed part back into a narrowed item: checked once more
+    if swept:
+        consolidation.record.notes.append(f"Согласование сокращённых формулировок в конце анализа: изменено замечаний — "
+                                          f"{swept} (поля, повторявшие убранную часть, убраны).")
     run.findings = order_and_number(document, published)
     run.rejected_findings = [*rejected, *duplicates, *refuted, *consolidation.merged, *late_duplicates]
     for number, finding in enumerate(run.rejected_findings, start=1):
@@ -371,7 +385,11 @@ def analyse(input_path: str | Path, settings: Settings, provider: Provider, *, t
     passport.model_versions = client.model_versions
     passport.resumed_calls = client.resumed_calls
     passport.incomplete_reasons = list(dict.fromkeys(incomplete))
+    passport.coverage_reasons = list(dict.fromkeys(coverage))
     passport.status = "INCOMPLETE" if incomplete else "COMPLETED"
+    passport.execution_status = ("STOPPED" if stop is not None else
+                                 "FAILED" if any(record.status in (PassStatus.FAILED, PassStatus.SKIPPED) for record in passes)
+                                 or extract_failure is not None else "COMPLETED")
     passport.usage = usage_summary(client, budget, provider, settings)
     finished = datetime.now().astimezone()
     passport.finished_at = finished.isoformat(timespec="seconds")

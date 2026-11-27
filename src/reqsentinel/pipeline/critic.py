@@ -41,7 +41,6 @@ from ..models import (
     Finding,
     Impact,
     Origin,
-    OriginalWording,
     OwnerQuestion,
     Requirement,
     SemanticCheck,
@@ -49,9 +48,10 @@ from ..models import (
     SourceSpan,
 )
 from ..textnorm import shorten
+from .narrowing import narrow
 from .prompts import CRITIC_SYSTEM, _inert, critic_prompt, inert_line, reconcile_prompt
 from .verify import PAIR_TYPES, absorb, verify_evidence
-from .wire import CriticVerdict, WireCritique, WireRestatement
+from .wire import CriticVerdict, WireCritique
 
 CRITIC_BATCH = 12
 RECONCILE_LIMIT = 16  # candidates in the single reconciliation call; the rest is settled conservatively and disclosed
@@ -242,6 +242,10 @@ def _render(finding: Finding, requirements: dict[str, Requirement], index: Block
              f"title: {_inert(finding.title)}", f"claim: {_inert(' '.join(finding.explanation.split()))}"]
     if finding.impact:
         lines.append(f"consequence: {_inert(shorten(' '.join(finding.impact.split()), 240))}")
+    if finding.suggestion:
+        lines.append(f"proposal: {_inert(shorten(' '.join(finding.suggestion.split()), 200))}")
+    if finding.owner_question is not None:
+        lines.append(f"owner_question: {_inert(shorten(' '.join(finding.owner_question.question.split()), 200))}")
     lines += extra or []
     for req_id in finding.requirement_ids[:6]:
         requirement = requirements.get(req_id)
@@ -263,31 +267,12 @@ def _render(finding: Finding, requirements: dict[str, Requirement], index: Block
     return "\n".join(lines)
 
 
-NARROW_SLACK = 1.15  # a restated claim may be at most this much longer than the original (plus a little): nothing new
 NARROWED_NOTE = ("Формулировка сокращена по итогам проверки критика: опровергнутая или не доказанная часть исходного "
                  "утверждения убрана (что именно — в строке семантической проверки; исходная формулировка сохранена в "
                  "JSON-результате, поле original_wording).")
-
-
-def narrow(finding: Finding, restatement: WireRestatement, by: str, note: str) -> bool:
-    """Publish only the part of a claim that a later check kept. Code accepts a restatement only when it is not longer
-    than the original (it may remove, never add) and keeps the original wording for the audit trail."""
-    explanation = " ".join((restatement.explanation or "").split())
-    if len(explanation) < 10 or len(explanation) > len(finding.explanation) * NARROW_SLACK + 40:
-        return False
-    if finding.original_wording is None:
-        finding.original_wording = OriginalWording(title=finding.title, explanation=finding.explanation,
-                                                   impact=finding.impact)
-    finding.original_wording.narrowed_by.append(by)
-    finding.explanation = explanation
-    title = " ".join((restatement.title or "").split())
-    if 3 <= len(title) <= len(finding.title) * 1.3 + 20:
-        finding.title = title
-    consequence = " ".join((restatement.consequence or "").split())
-    if consequence and finding.impact and len(consequence) <= len(finding.impact) * NARROW_SLACK + 40:
-        finding.impact = consequence
-    finding.verification_notes.append(note)
-    return True
+REFUSED_NOTE = ("Критик счёл часть утверждения опровергнутой или не доказанной, но его переформулировку программа не "
+                "приняла ({reason}); опубликована исходная формулировка — что именно критик оспорил, сказано в строке "
+                "семантической проверки.")
 
 
 def _not_checked(finding: Finding, note: str) -> None:
@@ -350,6 +335,7 @@ def critique(client: StructuredClient, document: Document, requirements: list[Re
               for number, group in enumerate([group for group in groups if len(group) > 1], start=1) for finding in group}
     batches = pack_batches(groups)
     batch_of: dict[str, int] = {}
+    omitted: list[Finding] = []
     for number, batch in enumerate(batches, start=1):
         for finding in batch:
             batch_of[finding.candidate_id] = number
@@ -377,6 +363,9 @@ def critique(client: StructuredClient, document: Document, requirements: list[Re
         for finding in batch:
             if finding.semantic is None:
                 _not_checked(finding, "Критик не вернул вердикт по этому кандидату.")
+                omitted.append(finding)
+    if omitted and outcome.error is None:
+        _ask_omitted(client, document, requirements, by_req, index, relations, established_lines, omitted, outcome)
     if len(groups) < len(pending):
         outcome.notes.append(f"Похожие кандидаты (общие места и слова) сгруппированы программой: групп из двух и более — "
                              f"{sum(len(group) > 1 for group in groups)}; каждая группа проверялась критиком в одном пакете.")
@@ -386,6 +375,46 @@ def critique(client: StructuredClient, document: Document, requirements: list[Re
     outcome.checked = sum(finding.semantic is not None and finding.semantic.verdict is not SemanticVerdict.NOT_CHECKED
                           for finding in pending)
     return outcome
+
+
+MISSING_BATCH = 12  # candidates per follow-up request for verdicts the first answer left out
+
+
+def _ask_omitted(client: StructuredClient, document: Document, requirements: list[Requirement], by_req, index,
+                 relations, established_lines: list[str], omitted: list[Finding], outcome: CriticOutcome) -> None:
+    """Stage 5Ж: candidates a schema-valid critic answer left without a verdict are asked for once more, on their own
+    (bounded: MISSING_BATCH per request, one attempt each). Still without a verdict they stay NOT_CHECKED, and the pass
+    notes say how many were recovered — an omission is never read as a check."""
+    recovered = 0
+    chunks = [omitted[start:start + MISSING_BATCH] for start in range(0, len(omitted), MISSING_BATCH)]
+    for number, chunk in enumerate(chunks, start=1):
+        stage = "critic_missing" if len(chunks) == 1 else f"critic_missing_{number:02d}"
+        lines = [_render(finding, by_req, index, relations, None) for finding in chunk]
+        if established_lines:
+            lines.append("Already established by deterministic checks (for DUPLICATE detection only; do not judge them):")
+            lines += established_lines
+        saved = {id(finding): finding.semantic for finding in chunk}
+        try:
+            wire = client.call(stage, CRITIC_SYSTEM, critic_prompt(document, requirements, lines), WireCritique)
+            outcome.calls += 1
+        except STOP_ERRORS as exc:
+            outcome.error = exc
+            outcome.problems.append(f"Дозапрос вердиктов критика не выполнен: {exc.code}.")
+            break
+        except LLMError as exc:  # the earlier NOT_CHECKED stands; the follow-up failure is disclosed
+            outcome.problems.append(f"Дозапрос вердиктов критика (группа {number}) не выполнен: {exc.message}")
+            continue
+        for finding in chunk:
+            finding.semantic = None
+        _apply(document, chunk, wire)
+        for finding in chunk:
+            if finding.semantic is None:
+                finding.semantic = saved[id(finding)]
+                finding.semantic.reasoning = "Критик не вернул вердикт ни в основном ответе, ни в дозапросе."
+            else:
+                recovered += 1
+    outcome.notes.append(f"Кандидатов без вердикта в основном ответе критика: {len(omitted)}; дозапрос дал вердикт по "
+                         f"{recovered}, остальные остались непроверенными.")
 
 
 def _published_target(finding: Finding) -> bool:
@@ -629,7 +658,10 @@ def _apply(document: Document, batch: list[Finding], wire: WireCritique) -> None
             finding.semantic = SemanticCheck(verdict=SemanticVerdict.DUPLICATE, method="llm_critic", reasoning=reasoning,
                                              duplicate_of=(verdict.duplicate_of or "").strip() or None)
         if verdict.restatement is not None and finding.semantic.verdict in KEPT:
-            narrow(finding, verdict.restatement, "критик", NARROWED_NOTE)
+            context = " ".join([reasoning, *(item.span.quote for item in verified_counter if item.span is not None)])
+            refused = narrow(finding, verdict.restatement, "критик", NARROWED_NOTE, context)
+            if refused:
+                finding.verification_notes.append(REFUSED_NOTE.format(reason=refused))
 
 
 KEPT = (SemanticVerdict.SUPPORTED, SemanticVerdict.REQUIRES_CLARIFICATION, SemanticVerdict.NOT_CHECKED)

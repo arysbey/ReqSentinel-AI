@@ -258,9 +258,14 @@ class WireImpact(BaseModel):
 
 
 class WireRestatement(BaseModel):
+    """A published claim restated without its refuted, unproven or repeated part: every text field the reader sees,
+    and the removed part named as it appears in the original wording (code checks both against the original)."""
     title: Title | None = None
     explanation: LongText = Field(min_length=10)
     consequence: Note | None = None
+    suggestion: Note | None = None
+    owner_question: WireOwnerQuestion | None = None
+    removed: Annotated[list[Note], _clip(6)] = Field(default_factory=list)
 
 
 class WireVerdict(BaseModel):
@@ -283,9 +288,10 @@ class WireConsolidationGroup(BaseModel):
 
 
 class WireOverlap(BaseModel):
+    """A compact decision: no rewritten text (a partial repeat is restated by a separate, bounded request)."""
     item: Label
     covered_by: Annotated[list[Label], _clip(6)] = Field(min_length=1)
-    remainder: WireRestatement | None = None  # None: everything the item states is already stated by covered_by
+    whole: bool  # true: everything the item states is already stated by covered_by together
     reasoning: Note = Field(min_length=5)
 
 
@@ -298,6 +304,16 @@ class WireConsolidation(BaseModel):
     groups: list[WireConsolidationGroup] = Field(default_factory=list)
     overlaps: list[WireOverlap] = Field(default_factory=list)
     scope_links: list[WireScopeLink] = Field(default_factory=list)
+
+
+class WireRestated(BaseModel):
+    item: Label
+    restatement: WireRestatement
+    impact: WireImpact | None = None  # flags of the restated claim; None keeps the item's flags
+
+
+class WireRestatements(BaseModel):
+    items: list[WireRestated] = Field(default_factory=list)
 
 
 class WireCritique(BaseModel):

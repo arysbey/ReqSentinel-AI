@@ -259,6 +259,14 @@ Rules:
 {render_document(document)}"""
 
 
+_NOT_A_DEFECT = """Before a SUPPORTED verdict, test the claim against these patterns, which look like defects but usually are not. Each applies only while no other place of the document demands different behaviour for the same situation: a real conflict between two obligations stays SUPPORTED whatever pattern it resembles.
+   a. A deliberate choice with a stated purpose — for example an outcome or message that does not reveal whether an object exists or why access was refused, chosen for security — is not an inconsistency or an error. When the purpose is only assumed, not stated, the refuting verdict carries `residual_ambiguity` true.
+   b. An optional, informational or tracing element (a header, field or parameter the document marks optional or uses only for correlation or logging) is not a missing obligation, and its absence from one example contradicts nothing.
+   c. Descriptive context — deployment, environment, hosting, team, version, history or document metadata — is not a requirement; it is a defect only when a requirement depends on it and it is wrong or missing.
+   d. An order, sequence, precedence or condition that another section already states is not missing or ambiguous; cite that section as `counter_evidence`.
+   When a pattern applies, refute with the deciding text named in `reasoning`, or keep it as category recommendation when only an optional improvement remains. For what stands, name its kind in `reasoning`: a contradiction (two places demand incompatible behaviour — conflicting_obligations), an ambiguity (one place admits two implementations — a defect when it blocks implementation or testing, otherwise a question), an omission (a needed obligation absent everywhere), or an optional improvement or preference (recommendation)."""
+
+
 CRITIC_SYSTEM = SYSTEM + """
 
 Role in this step: you are an INDEPENDENT CRITIC. Another reviewer proposed candidate defects. Try to refute each one with the document and keep only what the document itself proves. You may disagree with the other reviewer at any point."""
@@ -276,6 +284,7 @@ For each candidate:
    - INSUFFICIENT_EVIDENCE — the cited text does not prove the claim and nothing settles it.
    - REQUIRES_CLARIFICATION — a genuine gap or ambiguity that only the document owner can settle; fill `owner_question`.
    - DUPLICATE — the same problem as another candidate, also when it is cited at a neighbouring or different place; give its id in `duplicate_of`. The program merges them and keeps the places and quotations of both. A candidate that also states another, distinct problem is not a duplicate.
+   {_NOT_A_DEFECT}
    A refuting verdict (CONTRADICTED_BY_SOURCE, INSUFFICIENT_EVIDENCE) must rest on document text that you name in `reasoning`. "Obviously", "naturally read as", "by common practice" or the intent you assume are not evidence. Set `residual_ambiguity` for every refuting verdict: true when the document does not state the behaviour explicitly — your verdict rests on inference from context, intent or convention — and two competent implementers or testers could still choose different behaviour; false when the document text settles it. When it is true, also give `impact` and an `owner_question`: the program publishes the candidate as a question for the owner, not as a confirmed defect. For other verdicts leave it null.
 4. category: defect (the document is wrong, contradictory, untestable, or lacks something it needs), question (an owner decision is needed), recommendation (an optional improvement or a convention; nothing in the document is wrong).
 5. impact — required for SUPPORTED and REQUIRES_CLARIFICATION and for a refuting verdict with `residual_ambiguity` true (the program ranks defects and owner questions by it and cannot publish either as checked without it); null otherwise. Answer each flag literally:
@@ -288,7 +297,7 @@ For each candidate:
    - boundary_only: the consequence occurs only for rare edge inputs that ordinary use seldom reaches (a value hit exactly to the unit, a time-zone or calendar edge) or in a rare combination of conditions. A boundary that every customer or object crosses in ordinary use (each period change, the threshold crossing the feature exists for) is not boundary_only: answer core_business_flow for it;
    - non_behavioural: the consequence concerns document metadata, layout, headings or naming, or an environment or configuration value (an address, a version, a missing link), and not what the system does.
 6. `reasoning`: 1–3 Russian sentences with the decisive point.
-7. `restatement` — only when the candidate is kept (SUPPORTED, REQUIRES_CLARIFICATION, or a refuting verdict with `residual_ambiguity` true) but part of its claim is refuted by the document or not proven by the cited text (a cause, value, missing item, source or consequence it names that the document contradicts or does not show): `title` and `explanation` rewritten in Russian to state only the part that stands, and `consequence` when the candidate's `consequence` relies on the removed part. Add no new claims, facts or places and make it no longer than the original; name the removed part in `reasoning`. Leave it null when the whole claim stands.
+7. `restatement` — only when the candidate is kept (SUPPORTED, REQUIRES_CLARIFICATION, or a refuting verdict with `residual_ambiguity` true) but part of its claim is refuted by the document or not proven by the cited text (a cause, value, missing item, source or consequence it names that the document contradicts or does not show). Restate every text the reader sees so that none of them still states the removed part: `title` and `explanation` (Russian, only the part that stands), `consequence` when the candidate's consequence relies on the removed part, `suggestion` when its proposal does, `owner_question` (question, options, acceptance scenario) when its owner question does or when the verdict needs one. `removed` — the removed part as short fragments copied from the candidate's own wording (title, claim, consequence, proposal, owner_question), one fragment per removed point. Add no new claims, facts, values or places and make it no longer than the original; the impact flags describe the restated claim. Name the removed part in `reasoning` too. Leave `restatement` null when the whole claim stands.
 8. Candidates that carry the same `group` attribute were put together by the program because they cite the same places or use similar words; they may or may not describe the same problem. Compare them with each other. When several state the same problem, judge the one that states it most completely and mark each of the others DUPLICATE with that candidate's id; when they state different problems, judge each on its own and say in `reasoning` how they differ. Two candidates that state the same problem must never receive opposite verdicts.
 
 Rules: two genuine quotations are not a contradiction if their meanings are compatible. A preference for another design is a recommendation, not a defect. Be strict but fair: a real defect is SUPPORTED even if it is small. The program computes severity from the impact flags; do not argue about severity. Return exactly one verdict per candidate id.
@@ -318,10 +327,11 @@ For each candidate decide again, strictly from the document text, following the 
    - CONTRADICTED_BY_SOURCE — the document refutes the claim; copy the refuting text exactly into `counter_evidence`;
    - INSUFFICIENT_EVIDENCE — the cited text does not prove the claim and nothing settles it;
    - REQUIRES_CLARIFICATION — a genuine gap or ambiguity only the document owner can settle; fill `owner_question`;
+   - {_NOT_A_DEFECT}
    - a refuting verdict rests on document text named in `reasoning`; set `residual_ambiguity` for it exactly as in the critic method (true when the behaviour is still not stated explicitly and could be implemented differently — then give impact and owner_question);
    - impact flags: conflicting_obligations, blocks_implementation, blocks_testing, customer_or_money_impact, local_wording_only, core_business_flow, boundary_only, non_behavioural — answer each literally; impact is required for SUPPORTED, REQUIRES_CLARIFICATION and a refuting verdict with residual_ambiguity true, null otherwise.
 5. `reasoning`: 1–3 Russian sentences with the decisive point, naming the document text it rests on.
-6. `restatement` exactly as in the critic method: only for a kept candidate whose claim is partly refuted or not proven — the title and explanation (and consequence, when it relies on the removed part) restated in Russian with only the part that stands, nothing new, no longer than the original; null when the whole claim stands.
+6. `restatement` exactly as in the critic method: only for a kept candidate whose claim is partly refuted or not proven — every text the reader sees restated in Russian with only the part that stands (title, explanation; consequence, suggestion and owner_question when they rely on the removed part), `removed` — the removed part as fragments copied from the candidate's wording; nothing new, no longer than the original; null when the whole claim stands.
 
 The program computes severity from the impact flags; do not argue about severity. Return exactly one verdict per candidate id.
 
@@ -370,15 +380,32 @@ For each listed pair build a concrete scenario in which both requirements apply 
 
 
 def consolidate_prompt(items: list[str], places: list[str] | None = None) -> str:
-    """Equivalence check over the items already accepted for publication; the document itself is not needed."""
-    return f"""Task: the items in <items> were accepted for publication by separate checks. Find items that state THE SAME problem, and items that repeat PART of what other items state, so that the report shows each problem once.
+    """Equivalence check over items already accepted for publication: compact decisions only (ids and one short
+    sentence each), no rewritten text — a partial repeat is restated by `restate_prompt` in a separate request."""
+    return f"""Task: the items in <items> were accepted for publication by separate checks. Find items that state THE SAME problem, and items that repeat PART of what other items state, so that the report shows each problem once. Answer with decisions only.
 
-Two items state the same problem when fixing one of them in the document necessarily fixes the other: the same missing or conflicting information, the same decision the owner has to take. They may cite the same, neighbouring or different places and may be worded differently or have different categories. They are NOT the same when they concern different obligations, different fields or operations, or when one also states a further, distinct problem.
+Two items state the same problem when fixing one of them in the document necessarily fixes the other: the same missing or conflicting information, the same decision the owner has to take. They may cite the same, neighbouring or different places and may be worded differently or have different categories. They are NOT the same when they concern different obligations, different fields, values or operations, or when one also states a further, distinct problem.
 
-1. `groups`: for each set of equivalent items, `keep` — the id of the item that states the problem most completely, `same` — the ids of the other items of the set, `reasoning` — one Russian sentence on why fixing one fixes the others. Leave items that have no equivalent out of `groups`.
-2. `overlaps`: an item that is not equivalent to another as a whole, but part of whose claim is already stated by other items. `item` — its id; `covered_by` — the ids of the items that state the repeated part; `reasoning` — one Russian sentence naming the shared part. `remainder` — null only when everything the item states is already stated by the `covered_by` items together; otherwise its `title` and `explanation` rewritten in Russian to state only what the `covered_by` items do not (the distinct obligation, field, operation, case or decision), shorter than the original and with nothing new. Keep distinct obligations apart: when the items differ in what has to be fixed, give a remainder rather than null. Do not list an item of `groups` here, and do not list an item both as `item` and in `covered_by`.
+1. `groups`: for each set of equivalent items, `keep` — the id of the item that states the problem most completely, `same` — the ids of the other items of the set, `reasoning` — one short Russian sentence (at most 25 words) on why fixing one fixes the others. Leave items that have no equivalent out of `groups`.
+2. `overlaps`: an item that is not equivalent to another as a whole, but part of whose claim is already stated by other items. `item` — its id; `covered_by` — the ids of the items that state the repeated part; `whole` — true only when everything the item states is already stated by the `covered_by` items together, false when the item also states a distinct obligation, field, operation, case or decision; `reasoning` — one short Russian sentence (at most 25 words) naming the shared part. Keep distinct obligations apart: when the items differ in what has to be fixed, answer `whole` false. Do not list an item of `groups` here, and do not list an item both as `item` and in `covered_by`.
 3. `scope_links`: <places>, when present, lists places of the document's own checklist or template and process descriptions with the first assessment of the completeness pass. For each place, `place` — its id (S01, S02, …) and `items` — the ids of the items that state that the topic of this place is missing, incomplete, conflicting or wrong in the document. Leave places without such items out.
 
-Return empty lists when nothing applies.
+Each id appears at most once in `groups` and at most once as an `item` of `overlaps`. Do not repeat a decision. Return empty lists when nothing applies.
 
 {_hints("items", items)}{_hints("places", places or [])}"""
+
+
+def restate_prompt(items: list[str]) -> str:
+    """Restatement of items that partly repeat other published items: only the distinct part stays."""
+    return f"""Task: each item in <items> partly repeats other published items (listed under it as `covered_by`, with the shared part named by the repeat check). Restate each item so that it states only what the `covered_by` items do not: the distinct obligation, field, operation, case or decision.
+
+For each item return `item` — its id, and `restatement`:
+- `title` and `explanation` in Russian: only the distinct part, shorter than the original, with no new claims, facts, values or places;
+- `consequence` when the item's consequence relies on the repeated part; `suggestion` when its proposal does;
+- `owner_question` (question, options, acceptance scenario) asking only about the distinct part, or null when the distinct part needs no decision of the owner; never repeat a question a `covered_by` item already asks;
+- `removed` — the repeated part as short fragments copied from the item's own wording (title, claim, consequence, proposal, owner_question), one fragment per removed point.
+Also return `impact` — the impact flags for the restated claim only, with the meaning given in the critic method: conflicting_obligations, blocks_implementation, blocks_testing, customer_or_money_impact, local_wording_only, core_business_flow, boundary_only, non_behavioural.
+
+If an item turns out to state nothing beyond its `covered_by` items, still restate it as briefly as possible and say so in the explanation; the program decides what to publish.
+
+{_hints("items", items)}"""

@@ -39,9 +39,13 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [runs, setRuns] = useState<RunCard[]>([]);
   const [runsLoaded, setRunsLoaded] = useState(false);
   const [chosen, setChosen] = useState<string | null>(readStored);
-  const [detail, setDetail] = useState<RunDetail | null>(null);
-  const [detailLoading, setDetailLoading] = useState(false);
-  const [detailError, setDetailError] = useState<ApiError | null>(null);
+  // The loaded result is kept together with the id it belongs to: after another run is selected, the previous result
+  // is never shown under the new selection while the new one loads (stage 5Ж; the cause of a flaky e2e test).
+  // The error and the loading flag are tagged the same way, so neither the previous run's error nor a "nothing loaded"
+  // state without a spinner is shown for the render between the selection change and the start of the new request.
+  const [loaded, setLoaded] = useState<{ id: string; data: RunDetail } | null>(null);
+  const [loadingId, setLoadingId] = useState<string | null>(null);
+  const [failed, setFailed] = useState<{ id: string; error: ApiError } | null>(null);
   const [tick, setTick] = useState(0);
 
   const refresh = useCallback(() => setTick((n) => n + 1), []);
@@ -69,15 +73,15 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!currentId) {
-      setDetail(null);
+      setLoaded(null);
       return;
     }
     let alive = true;
-    setDetailLoading(true);
+    setLoadingId(currentId);
     getJson<RunDetail>("/api/runs/" + encodeURIComponent(currentId))
-      .then((d) => alive && (setDetail(d), setDetailError(null)))
-      .catch((e: ApiError) => alive && (setDetail(null), setDetailError(e)))
-      .finally(() => alive && setDetailLoading(false));
+      .then((d) => alive && (setLoaded({ id: currentId, data: d }), setFailed(null)))
+      .catch((e: ApiError) => alive && (setLoaded(null), setFailed({ id: currentId, error: e })))
+      .finally(() => alive && setLoadingId(null));
     return () => {
       alive = false;
     };
@@ -88,6 +92,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     writeStored(id);
   }, []);
 
+  const detail = loaded && loaded.id === currentId ? loaded.data : null;
+  const detailError = failed && failed.id === currentId ? failed.error : null;
+  // loading also covers the render before the request for a newly selected run has started
+  const detailLoading = currentId !== null && (loadingId === currentId || (!detail && !detailError));
   const value: Ctx = { status, statusError, runs, runsLoaded, currentId, setCurrentId, detail, detailLoading, detailError, refresh };
   return <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>;
 }
@@ -99,23 +107,26 @@ export function useWorkspace(): Ctx {
 }
 
 export function useGraph(runId: string | null): { graph: GraphData | null; error: ApiError | null; loading: boolean } {
-  const [graph, setGraph] = useState<GraphData | null>(null);
-  const [error, setError] = useState<ApiError | null>(null);
-  const [loading, setLoading] = useState(false);
+  // Same rule as the run result: a graph is shown only for the run it was loaded for.
+  const [loaded, setLoaded] = useState<{ id: string; data: GraphData } | null>(null);
+  const [loadingId, setLoadingId] = useState<string | null>(null);
+  const [failed, setFailed] = useState<{ id: string; error: ApiError } | null>(null);
   useEffect(() => {
     if (!runId) {
-      setGraph(null);
+      setLoaded(null);
       return;
     }
     let alive = true;
-    setLoading(true);
+    setLoadingId(runId);
     getJson<GraphData>("/api/runs/" + encodeURIComponent(runId) + "/graph")
-      .then((g) => alive && (setGraph(g), setError(null)))
-      .catch((e: ApiError) => alive && (setGraph(null), setError(e)))
-      .finally(() => alive && setLoading(false));
+      .then((g) => alive && (setLoaded({ id: runId, data: g }), setFailed(null)))
+      .catch((e: ApiError) => alive && (setLoaded(null), setFailed({ id: runId, error: e })))
+      .finally(() => alive && setLoadingId(null));
     return () => {
       alive = false;
     };
   }, [runId]);
-  return { graph, error, loading };
+  const graph = loaded && loaded.id === runId ? loaded.data : null;
+  const error = failed && failed.id === runId ? failed.error : null;
+  return { graph, error, loading: runId !== null && (loadingId === runId || (!graph && !error)) };
 }

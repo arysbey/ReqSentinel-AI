@@ -132,8 +132,10 @@ def evaluate(documents: list[tuple[str, str]], systems: list[str], make_provider
     out.mkdir(parents=True, exist_ok=True)
     spent = 0
     observed: dict[str, list[int]] = {}
-    manifest = {"started_at": datetime.now().astimezone().isoformat(timespec="seconds"), "documents": [], "stopped": None,
-                **(extra or {})}
+    # "systems": what the run was asked to evaluate (stage 5Ж) — eval/paired.py refuses a paired score when one of them
+    # left no prediction, which eval/score.py (frozen) cannot tell from the predictions alone
+    manifest = {"started_at": datetime.now().astimezone().isoformat(timespec="seconds"), "systems": list(systems),
+                "documents": [], "stopped": None, **(extra or {})}
     try:
         for split, name in documents:
             if max_total_requests:
@@ -278,7 +280,7 @@ def main() -> int:
 
     evaluate([(args.split, name) for name in names], systems, make_provider, settings, out, args.max_total_requests,
              trace_root=out / "traces", extra=extra, on_finish=add_cost)
-    print(f"Предсказания записаны в {out}. Подсчёт: .venv/Scripts/python -I eval/score.py {out}")
+    print(f"Предсказания записаны в {out}. Подсчёт: .venv/Scripts/python -I eval/paired.py {out}")
     return 0
 
 

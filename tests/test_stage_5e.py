@@ -35,13 +35,28 @@ class _Places(dict):
 
 def _consolidating(base, answer, seen):
     """Wraps a scripted handler: the repeat check answers `answer(ids, places, prompt)`; ids = {title: candidate id},
-    places = {checklist item text: place id}, both read from its prompt."""
+    places = {checklist item text: place id}, both read from its prompt. An overlap written with a `remainder` (5Е form)
+    is answered in the 5Ж protocol: a compact decision (`whole` false) and, in the separate restatement request, the
+    remainder as the item's restatement; `remainder: None` means `whole` true."""
+    remainders: dict = {}
+
     def handler(stage, system, prompt):
         if stage == "consolidate":
             seen.setdefault(stage, prompt)
             ids = dict((title.strip(), cid) for cid, title in re.findall(r"^\[(C\d+)\] \w+ \| ([^|]+?) \|", prompt, re.M))
             places = _Places(re.findall(r"^\[(S\d+)\] [^|\n]+\| ([^|\n]+?) \|", prompt, re.M))
-            return {"groups": [], "overlaps": [], "scope_links": [], **answer(ids, places, prompt)}
+            decided = {"groups": [], "overlaps": [], "scope_links": [], **answer(ids, places, prompt)}
+            for overlap in decided["overlaps"]:
+                if "whole" not in overlap:
+                    remainder = overlap.pop("remainder", None)
+                    overlap["whole"] = remainder is None
+                    if remainder is not None:
+                        remainders[overlap["item"]] = remainder
+            return decided
+        if stage.startswith("consolidate_restate"):
+            seen.setdefault(stage, prompt)
+            asked = re.findall(r"^\[(C\d+)\] \w+ \| title:", prompt, re.M)
+            return {"items": [{"item": cid, "restatement": remainders[cid]} for cid in asked if cid in remainders]}
         return base(stage, system, prompt)
     return handler
 
@@ -281,16 +296,30 @@ def test_a_rejected_candidate_stays_in_the_rejection_list(tmp_path):
 
 # --------------------------------------------------------------------------- 5. partial overlaps
 
+DISTINCT = "Не сказано, с какого момента считаются 3 минуты."
+COMBINED = DISTINCT[:-1] + ", и не сказано, что происходит с платежом после истечения кода."
+
+
+def _three_full(document):
+    """`_three`, with a first item whose own wording states both its distinct part and the part the second item states
+    (a restatement may only keep what the original says: stage 5Ж)."""
+    items = _three(document)
+    items[0]["explanation"] = COMBINED
+    return items
+
+
 
 def test_an_item_that_repeats_part_of_another_keeps_only_its_distinct_part(tmp_path):
     """Before (5Д): items that shared part of their claim were both published in full (e.g. one problem restated inside
     a broader one)."""
-    distinct = "Не сказано, с какого момента считаются 3 минуты."
-    run = _review(tmp_path, _three, answer=lambda ids, places, prompt: {"overlaps": [
+    seen: dict = {}
+    run = _review(tmp_path, _three_full, seen=seen, answer=lambda ids, places, prompt: {"overlaps": [
         {"item": ids[A], "covered_by": [ids[B]], "reasoning": "Исход после истечения кода описан во втором замечании.",
-         "remainder": {"title": "Начало срока действия кода не определено", "explanation": distinct}}]})
+         "remainder": {"title": "Начало срока действия кода не определено", "explanation": DISTINCT,
+                       "removed": ["не сказано, что происходит с платежом после истечения кода"]}}]})
     narrowed, cover = _published(run, "Начало срока действия кода не определено"), _published(run, B)
-    assert narrowed is not None and cover is not None and narrowed.explanation == distinct
+    assert narrowed is not None and cover is not None and narrowed.explanation == DISTINCT
+    assert "covered_by" in seen["consolidate_restate"] and "<document>" not in seen["consolidate_restate"]
     assert narrowed.original_wording.title == A and narrowed.original_wording.narrowed_by == ["проверка повторов"]
     note = " ".join(narrowed.verification_notes)
     assert f"общая часть с замечаниями {cover.id} описана там" in note
@@ -331,10 +360,9 @@ def test_an_overlap_never_folds_a_defect_into_a_question(tmp_path):
 
 
 def test_a_shared_part_is_never_removed_from_both_items(tmp_path):
-    run = _review(tmp_path, _three, answer=lambda ids, places, prompt: {"overlaps": [
+    run = _review(tmp_path, _three_full, answer=lambda ids, places, prompt: {"overlaps": [
         {"item": ids[A], "covered_by": [ids[B]], "reasoning": "Общая часть — истечение кода.",
-         "remainder": {"title": "Начало срока действия кода не определено",
-                       "explanation": "Не сказано, с какого момента считаются 3 минуты."}},
+         "remainder": {"title": "Начало срока действия кода не определено", "explanation": DISTINCT}},
         {"item": ids[B], "covered_by": [ids[A]], "reasoning": "Общая часть — истечение кода.",
          "remainder": {"title": "Повторная отправка кода не описана",
                        "explanation": "Не описана повторная отправка кода."}}]})

@@ -24,12 +24,15 @@ class MockProvider:
         self.model = model
         self._handler = handler
         self.calls: list[tuple[str, str, str]] = []
+        self.limits: list[int | None] = []  # the answer limit each call asked for (None: global)
 
-    def generate(self, *, stage: str, system: str, prompt: str, schema: dict, budget: Budget | None = None) -> RawResponse:
+    def generate(self, *, stage: str, system: str, prompt: str, schema: dict, budget: Budget | None = None,
+                 max_tokens: int | None = None) -> RawResponse:
         """Accounts one attempt per call exactly like a live provider, so budget logic is testable offline."""
         if budget is not None:
             budget.reserve(stage)
         self.calls.append((stage, system, prompt))
+        self.limits.append(max_tokens)
         try:
             answer = self._handler(stage, system, prompt)
         except LLMError as exc:
@@ -79,9 +82,10 @@ class ReplayProvider:
         self.provider_id = providers.pop()  # the recorded provider: its request hashes are the ones to match
         self.name = f"replay записи живого прогона ({trace_dir.name}; провайдер {self.provider_id})"
 
-    def generate(self, *, stage: str, system: str, prompt: str, schema: dict, budget: Budget | None = None) -> RawResponse:
+    def generate(self, *, stage: str, system: str, prompt: str, schema: dict, budget: Budget | None = None,
+                 max_tokens: int | None = None) -> RawResponse:
         """No request is sent, so no attempt is charged; replayed usage is reported separately."""
-        record = self._answers.get(request_hash(self.model, system, prompt, self.provider_id))
+        record = self._answers.get(request_hash(self.model, system, prompt, self.provider_id, max_tokens))
         if record is None:
             raise LLMError(
                 f"В записи нет ответа для этапа «{stage}»: запрос отличается от записанного.",

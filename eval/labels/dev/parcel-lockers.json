@@ -1,0 +1,174 @@
+{
+  "document": "dev/parcel-lockers.md",
+  "clean": false,
+  "defects": [
+    {
+      "id": "D1",
+      "family": "conflict",
+      "types": [
+        "contradiction",
+        "inconsistency"
+      ],
+      "category": "defect",
+      "severity_at_least": "major",
+      "min_locations": 2,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "72 часа с момента закладки"
+        },
+        {
+          "quote": "составляет 5 суток с момента закладки"
+        }
+      ],
+      "summary": "Срок хранения: 72 часа в ПСТ-1 и 5 суток в разделе хранения."
+    },
+    {
+      "id": "D2",
+      "family": "conflict",
+      "types": [
+        "contradiction",
+        "inconsistency",
+        "incorrect"
+      ],
+      "category": "defect",
+      "severity_at_least": "major",
+      "min_locations": 2,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "отклоняется с кодом ответа 403"
+        },
+        {
+          "quote": "423 | код выдачи заблокирован после трёх неверных попыток"
+        }
+      ],
+      "summary": "Заблокированный код: 403 в ПСТ-4 и 423 в таблице ответов для той же ситуации."
+    },
+    {
+      "id": "D3",
+      "family": "vague",
+      "types": [
+        "ambiguity",
+        "unverifiable"
+      ],
+      "category": "defect",
+      "severity_at_least": "minor",
+      "min_locations": 1,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "отображается в приложении получателя быстро"
+        }
+      ],
+      "summary": "«Быстро» без измеримого порога."
+    },
+    {
+      "id": "D4",
+      "family": "missing",
+      "types": [
+        "incomplete",
+        "omission",
+        "ambiguity"
+      ],
+      "category": "defect",
+      "severity_at_least": "minor",
+      "min_locations": 1,
+      "optional": false,
+      "locations": [
+        {
+          "quote": "один раз продлить хранение посылки"
+        }
+      ],
+      "summary": "Продление хранения без срока продления."
+    }
+  ],
+  "traps": [
+    {
+      "id": "T1",
+      "locations": [
+        {
+          "quote": "отвечает 404, а не 403, чтобы не раскрывать"
+        },
+        {
+          "quote": "404 | посылка не найдена или адресована другому получателю"
+        }
+      ],
+      "summary": "Код 404 для чужой посылки.",
+      "why_not_a_defect": "Намеренное решение безопасности с указанной целью."
+    },
+    {
+      "id": "T2",
+      "locations": [
+        {
+          "quote": "X-Correlation-Id | нет"
+        },
+        {
+          "quote": "необязательный заголовок журналирования опущен"
+        }
+      ],
+      "summary": "Необязательный заголовок отсутствует в примере.",
+      "why_not_a_defect": "Заголовок помечен необязательным и не влияет на обработку."
+    },
+    {
+      "id": "T3",
+      "locations": [
+        {
+          "quote": "Сервис выдачи размещается в облачной инфраструктуре компании"
+        },
+        {
+          "quote": "Версия документа: 1.3"
+        }
+      ],
+      "summary": "Сведения о размещении и версии документа.",
+      "why_not_a_defect": "Описательный контекст, от которого не зависит ни одно требование."
+    },
+    {
+      "id": "T4",
+      "locations": [
+        {
+          "quote": "сначала постамат проверяет код выдачи, затем открывает ячейку"
+        },
+        {
+          "quote": "Порядок проверки кода и открытия ячейки описан в разделе 2"
+        }
+      ],
+      "summary": "Порядок проверки кода и открытия ячейки в описании операции.",
+      "why_not_a_defect": "Порядок задан в разделе 2, операция ссылается на него."
+    }
+  ],
+  "requirements": [
+    {
+      "quote": "ПСТ-1.**",
+      "original_id": "ПСТ-1"
+    },
+    {
+      "quote": "ПСТ-2.**",
+      "original_id": "ПСТ-2"
+    },
+    {
+      "quote": "ПСТ-3.**",
+      "original_id": "ПСТ-3"
+    },
+    {
+      "quote": "ПСТ-4.**",
+      "original_id": "ПСТ-4"
+    },
+    {
+      "quote": "ПСТ-5.**",
+      "original_id": "ПСТ-5"
+    },
+    {
+      "quote": "ПСТ-6.**",
+      "original_id": "ПСТ-6"
+    },
+    {
+      "quote": "ПСТ-7.**",
+      "original_id": "ПСТ-7"
+    },
+    {
+      "quote": "ПСТ-8.**",
+      "original_id": "ПСТ-8"
+    }
+  ]
+}

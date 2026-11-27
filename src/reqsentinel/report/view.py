@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass, field
 
 from ..models import AnalysisRun, Assurance, BlockRole, Category, Finding, PassStatus, Readiness, RunMode, Status
-from ..pipeline.decide import decision_queue
+from ..pipeline.decide import decision_queue, pass_reach
 from ..rubric import ALL, INDIVIDUAL, SET, title
 from ..textnorm import shorten
 from .markdown import (
@@ -208,8 +208,7 @@ def _passes_table(run: AnalysisRun) -> Table | Para:
         return Para("Охват проходов не записан: прогон сделан версией агента, которая ещё не вела учёт проходов.", "muted")
     rows = []
     for record in run.passes:
-        reach = (f"{record.units_checked} из {record.units_total} {record.unit_name}" if record.units_total is not None
-                 and record.unit_name else "—")
+        reach = pass_reach(record)
         note = " ".join(filter(None, [record.reason, *record.notes])) or "—"
         status = PARTIAL_STATUS_RU if record.status is PassStatus.DONE and record.unconfirmed else PASS_STATUS_PLAIN[record.status]
         rows.append([record.title, record.method, status, reach, str(record.candidates), note])

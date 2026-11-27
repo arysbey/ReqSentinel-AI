@@ -17,6 +17,7 @@ from collections import Counter
 
 from ..models import (
     CONFIRMED,
+    AnalysisPass,
     AnalysisRun,
     Assurance,
     BlockKind,
@@ -28,6 +29,7 @@ from ..models import (
     ReadinessDecision,
     Scope,
     ScopeCheck,
+    SemanticVerdict,
     Severity,
     Status,
     Summary,
@@ -106,18 +108,50 @@ def _blocks_of(finding: Finding, claimed: bool = False) -> set[str]:
     return blocks
 
 
+SCOPE_KINDS = ("confirmed", "question", "unverified", "recommendation")  # strongest first
+
+
+def scope_kind(finding: Finding) -> str:
+    """What a published item establishes about a scope place. Only a defect proven by a rule or supported by the critic
+    confirms a gap; an owner question leaves it open, a candidate without a semantic verdict leaves it unverified."""
+    if finding.assurance is Assurance.UNVERIFIED:
+        return "unverified"
+    verdict = finding.semantic.verdict if finding.semantic else None
+    if finding.category is Category.DEFECT and finding.assurance in CONFIRMED and verdict is SemanticVerdict.SUPPORTED:
+        return "confirmed"
+    if finding.category is Category.QUESTION or verdict is SemanticVerdict.REQUIRES_CLARIFICATION:
+        return "question"
+    return "recommendation"
+
+
+def scope_strongest(check: ScopeCheck) -> str | None:
+    """The strongest kind among the place's items; an item of unknown kind (a result written before stage 5Ж, or an id
+    missing from the map) counts as unverified, never as confirmed."""
+    kinds = {check.finding_kinds.get(name, "unverified") for name in check.finding_ids}
+    return next((kind for kind in SCOPE_KINDS if kind in kinds), None)
+
+
+_GAP_OUTCOME = {"confirmed": "gap_confirmed", "question": "gap_question", "unverified": "gap_unverified",
+                "recommendation": "gap_recommendation"}
+_COVERED_OUTCOME = {"confirmed": "covered_with_findings", "question": "covered_with_question",
+                    "unverified": "covered_with_unverified", "recommendation": "covered_with_recommendation"}
+
+
 def scope_outcome(check: ScopeCheck) -> str:
     """The final state of a scope place after every check: the pass's first answer reconciled with what was published
-    and what the critic rejected, so the table never calls a refuted gap a gap or a place with findings "covered"."""
+    and what the critic rejected, so the table never calls a refuted gap a gap or a place with findings "covered".
+    Stage 5Ж: a gap is confirmed only by a confirmed defect; an open question or an unverified candidate about the place
+    gives its own outcome, so neither is read as a proven gap."""
     if check.status == "not_answered":
         return "not_answered"
+    strongest = scope_strongest(check)
     if check.status == "not_needed" or check.applicable == "no":
-        return "not_needed_with_findings" if check.finding_ids else "not_needed"
+        return "not_needed_with_findings" if strongest else "not_needed"
     if check.status == "gap":
-        if check.finding_ids:
-            return "gap_confirmed"
+        if strongest:
+            return _GAP_OUTCOME[strongest]
         return "gap_refuted" if check.rejected_ids else "gap_unreported"
-    return "covered_with_findings" if check.finding_ids else "covered"
+    return _COVERED_OUTCOME[strongest] if strongest else "covered"
 
 
 def settle_scope(run: AnalysisRun, links: dict[str, list[str]] | None = None) -> None:
@@ -136,6 +170,7 @@ def settle_scope(run: AnalysisRun, links: dict[str, list[str]] | None = None) ->
         found += [holder[name] for name in (links or {}).get(check.block_id, []) if name in holder]
         unique = sorted({id(finding): finding for finding in found}.values(), key=lambda finding: order[id(finding)])
         check.finding_ids = [finding.id for finding in unique]
+        check.finding_kinds = {finding.id: scope_kind(finding) for finding in unique}
         check.rejected_ids = [finding.id for finding in run.rejected_findings
                               if not finding.duplicate and check.block_id in _blocks_of(finding, claimed=True)]
         check.outcome = scope_outcome(check)
@@ -203,6 +238,28 @@ def summarise(run: AnalysisRun) -> Summary:
 GAP_ITEMS_SHOWN = 8
 
 
+def unit_breakdown(record: AnalysisPass) -> str:
+    """The units a pass did not check, by cause (stage 5Ж): given to the model and not answered, lost to a failed
+    request, or not sent at all (beyond a per-request limit). Empty when the pass does not count causes."""
+    if record.units_total is None or record.units_checked is None or (
+            record.units_failed is None and record.units_excluded is None):
+        return ""
+    failed, excluded = record.units_failed or 0, record.units_excluded or 0
+    unanswered = max(record.units_total - record.units_checked - failed - excluded, 0)
+    parts = [f"без ответа модели — {unanswered}" if unanswered else "",
+             f"сбой запроса — {failed}" if failed else "",
+             f"не передано модели сверх лимита — {excluded}" if excluded else ""]
+    return "; ".join(part for part in parts if part)
+
+
+def pass_reach(record: AnalysisPass) -> str:
+    """The coverage cell of the pass table, the same in every report format."""
+    if record.units_total is None or not record.unit_name:
+        return "—"
+    causes = unit_breakdown(record)
+    return f"{record.units_checked} из {record.units_total} {record.unit_name}" + (f" ({causes})" if causes else "")
+
+
 def coverage_gaps(run: AnalysisRun) -> list[str]:
     """Analysis gaps that forbid an unconditional READY even when nothing was found.
 
@@ -219,8 +276,9 @@ def coverage_gaps(run: AnalysisRun) -> list[str]:
         partial = bool(record.units_total and record.units_checked is not None and record.units_checked < record.units_total)
         if not partial and not record.unconfirmed:
             continue
+        causes = unit_breakdown(record)
         head = (f"Модель подтвердила проверку {record.units_checked} из {record.units_total} {record.unit_name or 'единиц'} "
-                f"на этапе «{record.title}»" if partial else
+                f"на этапе «{record.title}»{f' ({causes})' if causes else ''}" if partial else
                 f"На этапе «{record.title}» модель не подтвердила часть обязательной проверки")
         more = len(record.unconfirmed) - GAP_ITEMS_SHOWN
         tail = (f"; не подтверждено: {', '.join(record.unconfirmed[:GAP_ITEMS_SHOWN])}{f' и ещё {more}' if more > 0 else ''}"
@@ -235,6 +293,13 @@ def coverage_gaps(run: AnalysisRun) -> list[str]:
         gaps.append(f"{len(run.uncovered_normative)} нормативных фрагментов не выделены как требования и не проверялись "
                     "по критериям качества (раздел «Покрытие анализа»).")
     return gaps
+
+
+def unchecked_critical(run: AnalysisRun) -> list[Finding]:
+    """Published items without a semantic verdict that their finder proposed as critical (model_severity)."""
+    return [finding for finding in run.findings if finding.assurance is Assurance.UNVERIFIED
+            and finding.category is not Category.RECOMMENDATION
+            and (finding.model_severity or finding.severity) is Severity.CRITICAL]
 
 
 def decide(run: AnalysisRun) -> ReadinessDecision:
@@ -264,6 +329,17 @@ def decide(run: AnalysisRun) -> ReadinessDecision:
                             "кандидаты, а не подтверждённые дефекты, но до их просмотра человеком документ считается неготовым.")
         # the gaps are listed here too: once the critical defects are fixed, nobody should assume the rest was checked
         return ReadinessDecision(verdict=Readiness.NOT_READY, fix_first=fix_first, reasons=blocking + coverage_gaps(run))
+    # Stage 5Ж: an unchecked candidate its finder proposed as critical cannot be critical in the report (severity needs a
+    # semantic verdict), yet confirmed it would make the document not ready. Below the incomplete-analysis threshold the
+    # run may still have such items; the verdict then depends on them and is not made.
+    pending = [finding for finding in unchecked_critical(run) if finding.severity is not Severity.CRITICAL]
+    if pending:
+        return ReadinessDecision(verdict=Readiness.INCOMPLETE, fix_first=fix_first, reasons=[
+            f"Вывод о готовности зависит от замечаний без семантической проверки, предложенных как критичные: "
+            f"{len(pending)} ({', '.join(finding.id for finding in pending[:GAP_ITEMS_SHOWN])}"
+            f"{' и др.' if len(pending) > GAP_ITEMS_SHOWN else ''}). Подтверждённое, любое из них сделало бы документ "
+            "неготовым; пока их не просмотрит человек или повторная проверка, вывод о готовности не делается.",
+            *coverage_gaps(run)])
     reasons: list[str] = []
     major_confirmed = [finding for finding in major if finding.assurance in CONFIRMED]
     if major_confirmed:

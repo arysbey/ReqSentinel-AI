@@ -38,6 +38,7 @@ from ..models import (
 from ..rubric import INDIVIDUAL_IDS, SET_IDS
 from ..rubric import title as criterion_title
 from ..textnorm import shorten
+from .decide import unit_breakdown
 from .prompts import (
     SYSTEM,
     acceptance_prompt,
@@ -203,8 +204,9 @@ def _run(client: StructuredClient, stage: str, prompt: str, wire_type, record: A
 def _coverage_note(record: AnalysisPass) -> None:
     """A pass that ran but did not confirm every unit it was given says so — partial coverage is never silent."""
     if record.units_total and record.units_checked is not None and record.units_checked < record.units_total:
+        causes = unit_breakdown(record)
         record.notes.insert(0, f"Модель подтвердила проверку {record.units_checked} из {record.units_total} "
-                               f"{record.unit_name}; остальные не подтверждены.")
+                               f"{record.unit_name}; " + (f"не подтверждены: {causes}." if causes else "остальные не подтверждены."))
 
 
 def _set_candidates(document, wire_findings, requirements, owners, pass_id) -> list[Finding]:
@@ -300,23 +302,29 @@ def logic_pass(client, document, requirements, model: RelationshipModel, facts, 
     edges = candidates_all[:MAX_PAIRS]  # the strongest pairs first (graph order); the rest is disclosed below
     pairs = [_pair_line(model, edge) for edge in edges]
     blocks = {block_id for requirement in requirements for block_id in requirement.block_ids}
+    # Stage 5Ж: the pass answers for every candidate pair between rules, not only those it could send; units that
+    # were sent but not answered, sent in a failed request, or not sent (beyond MAX_PAIRS) are counted apart.
     record = _record("set_logic", title, "llm+rules", PassStatus.DONE, stage="set_logic", unit_name="пар требований",
-                     units_total=len(edges))
+                     units_total=len(candidates_all))
+    record.units_excluded = len(candidates_all) - len(edges)
     wire, error = _run(client, "set_logic", logic_prompt(document, requirements, pairs,
                                                          fact_lines(document, facts, relations, blocks)),
                        WireLogicReview, record)
     if wire is None:
+        record.units_checked, record.units_failed = 0, len(edges)
         return PassResult(record, error=error)
     given = {frozenset((edge.a, edge.b)) for edge in edges}
     answered = {frozenset((check.first.strip(), check.second.strip())) for check in wire.pairs}
     missed = [edge for edge in edges if frozenset((edge.a, edge.b)) not in answered]
     extra_findings = []
     followup_error = None
+    followup_failed = False
     if missed:  # one bounded second request, only for the listed pairs the first answer skipped
         followup, followup_error = _run(client, "set_logic_followup",
                                         logic_followup_prompt(document, requirements, [_pair_line(model, edge) for edge in missed]),
                                         WireLogicReview, record)
         if followup is None:
+            followup_failed = True
             record.status = PassStatus.DONE  # the first answer stands; the follow-up failure is disclosed, not fatal
             record.notes.append(f"Дозапрос по {len(missed)} парам без ответа не выполнен: {record.reason}")
             record.reason = None
@@ -328,6 +336,8 @@ def logic_pass(client, document, requirements, model: RelationshipModel, facts, 
             record.notes.append(f"Пар без ответа в первом запросе: {len(missed)}; дозапрос подтвердил ещё "
                                 f"{len(given & answered) - before}.")
     record.units_checked = len(given & answered)
+    # pairs the first answer skipped whose follow-up request failed: a failed request, not an unanswered pair
+    record.units_failed = sum(frozenset((edge.a, edge.b)) not in answered for edge in edges) if followup_failed else 0
     record.unconfirmed = [f"пара {_label(model.nodes[edge.a].requirement)} ↔ {_label(model.nodes[edge.b].requirement)}"
                           for edge in edges if frozenset((edge.a, edge.b)) not in answered]
     if contract:

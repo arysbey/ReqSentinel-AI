@@ -168,6 +168,38 @@ def test_systems_are_compared_only_on_documents_all_of_them_completed(tmp_path, 
     assert "Исключены из сводки" in score.render(result, tmp_path)
 
 
+def _manifest(folder: Path, systems: list[str] | None) -> None:
+    manifest = {"documents": [], "stopped": None, **({"systems": systems} if systems is not None else {})}
+    (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def test_a_requested_system_without_any_prediction_refuses_the_paired_score(tmp_path, p2p):
+    """Stage 5Ж: the manifest requests pipeline and baseline, but only pipeline results exist."""
+    paired = _module("paired")
+    _manifest(tmp_path, ["pipeline", "baseline"])
+    _write(tmp_path, "pipeline", "p2p-limits", _perfect(p2p))
+    with pytest.raises(SystemExit, match="заявленная система baseline не оставила ни одного предсказания"):
+        paired.score_paired(tmp_path)
+    assert not (tmp_path / "score.json").exists()
+    _manifest(tmp_path, None)  # a manifest written before stage 5Ж cannot establish what was requested
+    with pytest.raises(SystemExit, match="не записывает заявленные системы"):
+        paired.score_paired(tmp_path)
+    _manifest(tmp_path, ["pipeline", "baseline"])
+    _write(tmp_path, "baseline", "p2p-limits", [])
+    assert paired.score_paired(tmp_path)["paired"]["dev"] == ["dev/p2p-limits"]  # both present: delegated unchanged
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    "Known defect of the frozen eval/score.py (stage 5Ж): systems are taken from the predictions present, so a requested "
+    "system with no prediction is silently dropped from the paired set. score.py is not changed after the held-out "
+    "exposure without a recorded re-freeze approved by the user; eval/paired.py refuses such a score instead."))
+def test_the_frozen_scorer_alone_does_not_treat_a_single_system_as_a_paired_set(tmp_path, p2p):
+    _manifest(tmp_path, ["pipeline", "baseline"])
+    _write(tmp_path, "pipeline", "p2p-limits", _perfect(p2p))
+    result = score.score_run(tmp_path)
+    assert result["paired"]["dev"] == []
+
+
 def test_two_predictions_for_one_system_and_document_stop_the_scoring(tmp_path, p2p):
     _write(tmp_path, "pipeline", "p2p-limits", [])
     copy = json.loads((tmp_path / "pipeline" / "dev__p2p-limits.prediction.json").read_text(encoding="utf-8"))

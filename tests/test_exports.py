@@ -127,8 +127,13 @@ def test_benchmark_summary_copies_scores_from_the_scorer_and_never_computes_its_
     folder = tmp_path / "20261126-heldout"
     folder.mkdir()
     documents = [{"system": system, "status": "COMPLETED", "tokens": 100} for system in ("pipeline", "baseline")]
+    # since stage 5Ж the manifest names the requested systems and each of them must have left predictions
     (folder / "manifest.json").write_text(json.dumps({"split": "heldout", "mode": "LIVE", "model": "m", "documents": documents,
-                                                      "attempts_total": 7}), encoding="utf-8")
+                                                      "systems": ["pipeline", "baseline"], "attempts_total": 7}),
+                                          encoding="utf-8")
+    for system in ("pipeline", "baseline"):
+        (folder / system).mkdir()
+        (folder / system / "heldout__d1.prediction.json").write_text(json.dumps({"system": system}), encoding="utf-8")
     row = {"documents": 1, "strict": {"precision": 0.123, "recall": 0.456, "f1": 0.189, "tp": 1, "fp": 7, "fn": 2},
            "lenient": {"precision": 0.5, "recall": 0.6, "f1": 0.545, "tp": 3, "fp": 3, "fn": 2}}
     (folder / "score.json").write_text(json.dumps({"summary": {"pipeline": {"heldout": row}}, "paired": {"heldout": ["d1"]},
@@ -140,8 +145,14 @@ def test_benchmark_summary_copies_scores_from_the_scorer_and_never_computes_its_
     assert scored["scores"]["pipeline"]["strict"]["precision"] == 0.123
     assert scored["scores"]["pipeline"]["lenient"]["f1"] == 0.545
     assert scored["system_pairs"] == 1 and scored["attempts"] == 7 and scored["tokens"] == 200
+    (folder / "baseline" / "heldout__d1.prediction.json").unlink()  # a requested system without predictions
+    unpaired = export_summary.build()
+    assert unpaired["status"] == "partial" and unpaired["runs"][0]["paired_valid"] is False
+    assert any("Парное сравнение не установлено" in note for note in unpaired["runs"][0]["notes"])
+    (folder / "baseline" / "heldout__d1.prediction.json").write_text(json.dumps({"system": "baseline"}), encoding="utf-8")
     (folder / "manifest.json").write_text(json.dumps({"split": "heldout", "mode": "REPLAY", "model": "m",
-                                                      "documents": documents}), encoding="utf-8")
+                                                      "systems": ["pipeline", "baseline"], "documents": documents}),
+                                          encoding="utf-8")
     replayed = export_summary.build()
     assert replayed["status"] == "partial", "метрики по REPLAY не могут быть итоговой оценкой"
     assert any("не живой вывод" in note for note in replayed["runs"][0]["notes"])

@@ -38,7 +38,7 @@ from ..errors import (
     ReqSentinelError,
 )
 from ..models import RunMode
-from .base import RawResponse
+from .base import RawResponse, answer_shape
 from .budget import AttemptLog, Budget, estimate_tokens
 from .cost import CostGuard, TokenUsage
 
@@ -148,6 +148,8 @@ class _Attempt:
     stop_reason: str | None = None
     stop_details: dict | None = None
     stream_error: dict | None = None
+    thinking_chars: int = 0  # length of the thinking the stream showed; the thinking text itself is never kept
+    block_types: dict[str, int] = field(default_factory=dict)
 
     @property
     def text(self) -> str:
@@ -193,21 +195,24 @@ class AnthropicProvider:
     def close(self) -> None:
         self._client.close()
 
-    def body(self, system: str, prompt: str, schema: dict) -> dict:
+    def body(self, system: str, prompt: str, schema: dict, max_tokens: int | None = None) -> dict:
         block: dict = {"type": "text", "text": system}
         if self._settings.anthropic_prompt_cache == "system":
             block["cache_control"] = {"type": "ephemeral"}  # 5-minute cache of the shared instruction (experiment)
         output: dict = {"format": {"type": "json_schema", "schema": wire_schema(schema)}}
         if self._settings.anthropic_effort:
             output["effort"] = self._settings.anthropic_effort
-        return {"model": self.model, "max_tokens": self._settings.max_output_tokens, "stream": True, "system": [block],
+        return {"model": self.model, "max_tokens": max_tokens or self._settings.max_output_tokens, "stream": True,
+                "system": [block],
                 "messages": [{"role": "user", "content": prompt}], "output_config": output}
 
-    def generate(self, *, stage: str, system: str, prompt: str, schema: dict, budget: Budget | None = None) -> RawResponse:
+    def generate(self, *, stage: str, system: str, prompt: str, schema: dict, budget: Budget | None = None,
+                 max_tokens: int | None = None) -> RawResponse:
+        """`max_tokens`: the stage's own answer limit (thinking included); the money reserve of every attempt follows it."""
         budget = budget if budget is not None else Budget(0, 0)
-        payload = json.dumps(self.body(system, prompt, schema), ensure_ascii=False).encode("utf-8")
+        max_tokens = max_tokens or self._settings.max_output_tokens
+        payload = json.dumps(self.body(system, prompt, schema, max_tokens), ensure_ascii=False).encode("utf-8")
         estimate = estimate_tokens(system, prompt)
-        max_tokens = self._settings.max_output_tokens
         caching = self._settings.anthropic_prompt_cache != "off"
         attempts = 0
         charged = 0.0
@@ -244,6 +249,7 @@ class AnthropicProvider:
                     problem, retryable, retry_after = self._problem(result)
                     if not retryable:
                         problem.attempts = attempts  # type: ignore[attr-defined]
+                        problem.cost_usd = round(charged, 6)  # type: ignore[attr-defined]
                         raise problem
                     last_problem, quota = problem.message, isinstance(problem, LLMQuotaError)
                 elif result.stream_error is not None or not result.stopped:
@@ -257,6 +263,7 @@ class AnthropicProvider:
                         error = LLMError(f"Сервис Anthropic прервал ответ на этапе «{stage}» ({kind}): {message}",
                                          "Повторите запуск позже.")
                         error.attempts = attempts  # type: ignore[attr-defined]
+                        error.cost_usd = round(charged, 6)  # type: ignore[attr-defined]
                         raise error
                     last_problem, quota = f"ответ прерван ({kind}): {message}", kind == "rate_limit_error"
                 else:
@@ -264,11 +271,13 @@ class AnthropicProvider:
                     charged += self.cost_guard.settle(ticket, f"answer:{result.stop_reason}", usage,
                                                       "observed" if result.final_usage and usage.complete else "unknown")
                     try:
-                        answer = self._answer(result, stage, attempts, usage)
+                        answer = self._answer(result, stage, attempts, usage, max_tokens)
                     except LLMError as exc:  # a refused or truncated answer was still generated and billed
                         budget.record(AttemptLog(stage, self.model, f"invalid_answer:{exc.code}", elapsed,
                                                  *_attempt_tokens(usage, result.final_usage)), estimate)
                         exc.attempts = attempts  # type: ignore[attr-defined]
+                        exc.cost_usd = round(charged, 6)  # type: ignore[attr-defined]
+                        exc.diagnostics = _diagnostics(result, usage, max_tokens, round(elapsed, 2))  # type: ignore[attr-defined]
                         raise
                     budget.record(AttemptLog(stage, self.model, "ok", elapsed, answer.prompt_tokens, answer.output_tokens,
                                              None, answer.total_tokens, answer.cached_tokens), estimate)
@@ -283,6 +292,7 @@ class AnthropicProvider:
                     "итогового отчёта нужен новый чистый прогон без --resume.",
                 )
                 error.attempts = attempts  # type: ignore[attr-defined]
+                error.cost_usd = round(charged, 6)  # type: ignore[attr-defined]
                 raise error
             delay = min(MAX_BACKOFF_S, 3.0 * 2 ** (attempts - 1)) + random.uniform(0, 1.0)
             if retry_after is not None:
@@ -323,7 +333,7 @@ class AnthropicProvider:
 
     # ------------------------------------------------------------------ interpretation
 
-    def _answer(self, result: _Attempt, stage: str, attempts: int, usage: TokenUsage) -> RawResponse:
+    def _answer(self, result: _Attempt, stage: str, attempts: int, usage: TokenUsage, limit: int) -> RawResponse:
         reason = result.stop_reason
         if reason == "refusal":
             category = (result.stop_details or {}).get("category")
@@ -333,9 +343,10 @@ class AnthropicProvider:
                 "Повтор того же запроса, скорее всего, даст тот же отказ; см. docs/LIVE_EVAL_PLAN.md, этап B.")
         if reason == "max_tokens":
             raise LLMOutputError(
-                f"Ответ модели на этапе «{stage}» обрезан по лимиту длины (max_tokens {self._settings.max_output_tokens}; "
-                "в лимит входят и размышления модели).",
-                "Увеличьте REQSENTINEL_MAX_OUTPUT_TOKENS (резерв денег вырастет) или уменьшите REQSENTINEL_REVIEW_BATCH.")
+                f"Ответ модели на этапе «{stage}» обрезан по лимиту длины (max_tokens {limit}; в лимит входят и "
+                "размышления модели).",
+                "Форма обрезанного ответа записана в diagnostics вызова (без текста ответа). Этапы со своим лимитом "
+                "делят работу на части сами; для остальных — REQSENTINEL_MAX_OUTPUT_TOKENS или REQSENTINEL_REVIEW_BATCH.")
         if reason == "model_context_window_exceeded":
             raise LLMOutputError(f"Ответ модели на этапе «{stage}» остановлен: исчерпано контекстное окно модели.",
                                  "Сократите документ или пакет проверки.")
@@ -455,6 +466,8 @@ def _apply_event(result: _Attempt, event: dict) -> None:
         _merge_usage(result.usage, message.get("usage"))
     elif kind == "content_block_start":
         block = event.get("content_block") if isinstance(event.get("content_block"), dict) else {}
+        name = str(block.get("type") or "unknown")[:30]
+        result.block_types[name] = result.block_types.get(name, 0) + 1
         if block.get("type") == "text":
             result.texts[int(event.get("index", 0))] = str(block.get("text") or "")
     elif kind == "content_block_delta":
@@ -462,6 +475,8 @@ def _apply_event(result: _Attempt, event: dict) -> None:
         if delta.get("type") == "text_delta":  # thinking and signature deltas are not part of the answer
             index = int(event.get("index", 0))
             result.texts[index] = result.texts.get(index, "") + str(delta.get("text") or "")
+        elif delta.get("type") == "thinking_delta":  # only its length is kept, for the diagnostics of a cut answer
+            result.thinking_chars += len(str(delta.get("thinking") or ""))
     elif kind == "message_delta":
         delta = event.get("delta") if isinstance(event.get("delta"), dict) else {}
         if delta.get("stop_reason"):
@@ -485,12 +500,27 @@ def _apply_message(result: _Attempt, message) -> None:
     result.started = result.stopped = True
     result.model = message.get("model") if isinstance(message.get("model"), str) else None
     for index, block in enumerate(message.get("content") or []):
-        if isinstance(block, dict) and block.get("type") == "text":
+        if not isinstance(block, dict):
+            continue
+        name = str(block.get("type") or "unknown")[:30]
+        result.block_types[name] = result.block_types.get(name, 0) + 1
+        if block.get("type") == "text":
             result.texts[index] = str(block.get("text") or "")
+        elif block.get("type") == "thinking":
+            result.thinking_chars += len(str(block.get("thinking") or ""))
     result.stop_reason = message.get("stop_reason")
     result.stop_details = message.get("stop_details") if isinstance(message.get("stop_details"), dict) else None
     _merge_usage(result.usage, message.get("usage"))
     result.final_usage = "output_tokens" in result.usage
+
+
+def _diagnostics(result: _Attempt, usage: TokenUsage, limit: int, seconds: float) -> dict:
+    """Safe facts about a refused or cut answer: no answer text and no thinking text, only sizes and structure."""
+    return {"stop_reason": result.stop_reason, "max_tokens": limit, "seconds": seconds,
+            "input_tokens": usage.prompt_total if result.final_usage else None,
+            "output_tokens": usage.output_tokens if result.final_usage else None,
+            "thinking_chars": result.thinking_chars, "blocks": dict(result.block_types),
+            "answer": answer_shape(result.text)}
 
 
 def _token_usage(usage: dict) -> TokenUsage:

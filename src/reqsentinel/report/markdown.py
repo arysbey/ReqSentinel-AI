@@ -16,7 +16,7 @@ from ..models import (
     SourceSpan,
     Status,
 )
-from ..pipeline.decide import coverage_gaps, decision_queue, duplicate_holder, scope_outcome
+from ..pipeline.decide import coverage_gaps, decision_queue, duplicate_holder, pass_reach, scope_outcome
 from ..rubric import ALL, INDIVIDUAL, SET, title
 from ..textnorm import shorten
 
@@ -44,19 +44,51 @@ SCOPE_OUTCOME_RU = {
     "not_needed": "не требуется",
     "not_needed_with_findings": "проход счёл тему ненужной, но к месту есть замечания: {found}",
     "gap_confirmed": "**пробел подтверждён**: {found}",
+    "gap_question": "пробел как дефект не подтверждён — открыт вопрос владельцу: {found}",
+    "gap_unverified": "**возможный пробел** — замечание без семантической проверки: {found}",
+    "gap_recommendation": "пробел как дефект не подтверждён — к месту есть рекомендация: {found}",
     "gap_refuted": "пробел не подтверждён проверкой: {rejected} (причина — в Приложении Г)",
     "gap_unreported": "**пробел** (замечание не составлено)",
     "covered": "раскрыта",
     "covered_with_findings": "раскрыта не полностью: {found}",
+    "covered_with_question": "раскрыта, но открыт вопрос владельцу: {found}",
+    "covered_with_unverified": "раскрыта по оценке прохода; к месту есть замечание без семантической проверки: {found}",
+    "covered_with_recommendation": "раскрыта; к месту есть рекомендация: {found}",
 }
+SCOPE_KIND_RU = {"confirmed": "подтверждённые дефекты", "question": "вопросы владельцу",
+                 "unverified": "без семантической проверки", "recommendation": "рекомендации"}
+_OUTCOME_KIND = {"gap_confirmed": "confirmed", "gap_question": "question", "gap_unverified": "unverified",
+                 "gap_recommendation": "recommendation", "covered_with_findings": "confirmed",
+                 "covered_with_question": "question", "covered_with_unverified": "unverified",
+                 "covered_with_recommendation": "recommendation"}
+
+
+def _grouped(check, skip: str | None = None) -> str:
+    kinds = check.finding_kinds
+    groups = {kind: [name for name in check.finding_ids if kinds.get(name, "unverified") == kind]
+              for kind in SCOPE_KIND_RU if kind != skip}
+    return "; ".join(f"{SCOPE_KIND_RU[kind]} — {', '.join(names)}" for kind, names in groups.items() if names)
 
 
 def scope_result(check) -> str:
-    """The final column: computed from published and rejected items, never the pass's first answer alone."""
-    text = SCOPE_OUTCOME_RU[check.outcome or scope_outcome(check)].format(
-        found=", ".join(check.finding_ids) or "—", rejected=", ".join(check.rejected_ids) or "—")
+    """The final column: computed from published and rejected items, never the pass's first answer alone. The outcome
+    names the strongest kind of item about the place; items of the other kinds follow under their own names, so a
+    question or an unverified candidate is never listed as a confirmed gap (stage 5Ж)."""
+    outcome = check.outcome or scope_outcome(check)
+    main = _OUTCOME_KIND.get(outcome)
+    if not check.finding_kinds:  # a result written before stage 5Ж: kinds unknown, ids shown as recorded
+        found, rest = ", ".join(check.finding_ids) or "—", ""
+    elif main:
+        found = ", ".join(name for name in check.finding_ids
+                          if check.finding_kinds.get(name, "unverified") == main) or "—"
+        rest = _grouped(check, skip=main)
+    else:
+        found, rest = _grouped(check) or "—", ""
+    text = SCOPE_OUTCOME_RU[outcome].format(found=found, rejected=", ".join(check.rejected_ids) or "—")
+    if rest:
+        text += f"; также {rest}"
     if check.status == "not_answered" and check.finding_ids:
-        text += f"; замечания к месту: {', '.join(check.finding_ids)}"
+        text += f"; замечания к месту: {found}"
     return text
 
 
@@ -353,7 +385,12 @@ def completion_text(run: AnalysisRun) -> str:
     """Run completion and coverage are different things: every stage may have run while part of the text or of a set
     pass stayed unconfirmed. The passport says both, so "completed" never reads as "everything was checked"."""
     if run.passport.status != "COMPLETED":
+        if run.passport.execution_status == "COMPLETED":  # stage 5Ж: requests done, coverage below a threshold
+            return "все запросы к модели выполнены, но покрытие анализа ниже порога (причины — в разделе «Итог»)"
         return "прогон завершён не полностью"
+    if run.readiness is not None and run.readiness.verdict is Readiness.INCOMPLETE:
+        return ("все этапы выполнены; вывод о готовности не сделан — он зависит от непроверенных замечаний "
+                "(раздел «Итог»)")
     gaps = len(coverage_gaps(run))
     if gaps:
         return f"все этапы выполнены; покрытие проверки неполное (пробелов: {gaps}, перечислены в разделе «Итог»)"
@@ -407,8 +444,7 @@ def _passes_table(run: AnalysisRun) -> list[str]:
         return ["Охват проходов не записан: прогон сделан версией агента, которая ещё не вела учёт проходов."]
     lines = ["| Проход | Метод | Статус | Охват | Кандидатов | Примечание |", "| :--- | :--- | :--- | :--- | :---: | :--- |"]
     for record in run.passes:
-        reach = (f"{record.units_checked} из {record.units_total} {record.unit_name}" if record.units_total is not None
-                 and record.unit_name else "—")
+        reach = pass_reach(record)
         note = " ".join(filter(None, [record.reason, *record.notes]))
         status = PARTIAL_STATUS_RU if record.status is PassStatus.DONE and record.unconfirmed else PASS_STATUS_RU[record.status]
         lines.append(f"| {_cell(record.title)} | {record.method} | {status} | {_cell(reach)} | "

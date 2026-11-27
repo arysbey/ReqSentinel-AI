@@ -254,19 +254,16 @@ class ScopeCheck(BaseModel):
         "Published findings about this place: those citing it and those the repeat check linked to its topic."))
     rejected_ids: list[str] = Field(default_factory=list, description=(
         "Rejected (not merged) candidates citing this place. Absent in results written before stage 5Е."))
+    finding_kinds: dict[str, str] = Field(default_factory=dict, description=(
+        "What each published item about this place establishes (decide.scope_kind): confirmed (a defect proven by a "
+        "rule or supported by the critic), question (an owner decision), unverified (a candidate without a semantic "
+        "verdict), recommendation. Empty in results written before stage 5Ж."))
     outcome: str = Field(default="", description=(
         "Final outcome after all checks, computed by code (decide.scope_outcome): not_answered, not_needed, "
-        "not_needed_with_findings, gap_confirmed, gap_refuted, gap_unreported, covered, covered_with_findings. Empty in "
-        "results written before stage 5Е."))
-
-
-class OriginalWording(BaseModel):
-    """A candidate's own wording before a later check removed a refuted, unsupported or repeated part of the claim."""
-
-    title: str
-    explanation: str
-    impact: str | None = None
-    narrowed_by: list[str] = Field(default_factory=list)
+        "not_needed_with_findings, gap_confirmed, gap_question, gap_unverified, gap_recommendation, gap_refuted, "
+        "gap_unreported, covered, covered_with_findings, covered_with_question, covered_with_unverified, "
+        "covered_with_recommendation. Only a confirmed defect makes gap_confirmed or covered_with_findings (stage 5Ж). "
+        "Empty in results written before stage 5Е."))
 
 
 class MergedCandidate(BaseModel):
@@ -295,6 +292,24 @@ class OwnerQuestion(BaseModel):
     why_it_matters: str | None = None
     options: list[str] = Field(default_factory=list, description="Proposals only; the owner decides.")
     acceptance_scenario: str | None = None
+
+
+class OriginalWording(BaseModel):
+    """A candidate's own wording before a later check removed a refuted, unsupported or repeated part of the claim."""
+
+    title: str
+    explanation: str
+    impact: str | None = None
+    narrowed_by: list[str] = Field(default_factory=list)
+    suggestion: str | None = Field(default=None, description="Absent in results written before stage 5Ж.")
+    owner_question: OwnerQuestion | None = Field(default=None, description="Absent in results written before stage 5Ж.")
+    removed: list[str] = Field(default_factory=list, description=(
+        "The removed part as named by the check (fragments of the original wording that code traced back to it) and "
+        "the numbers and identifiers the published claim no longer contains; every published field of the finding is "
+        "checked against them (pipeline/narrowing.py). Absent in results written before stage 5Ж."))
+    evidence: list[Evidence] = Field(default_factory=list, description=(
+        "Verified quotations that supported only the removed part, taken out of the published evidence. Absent in "
+        "results written before stage 5Ж."))
 
 
 class SemanticCheck(BaseModel):
@@ -429,6 +444,13 @@ class LLMCallRecord(BaseModel):
     ended_at_s: float | None = Field(default=None, description=(
         "Seconds from the start of the run (document parsing included) to the end of this call: the timeline of a "
         "live run — time to the requirement list, to the first assessments, stage latencies. Measured, not estimated."))
+    max_output_tokens: int | None = Field(default=None, description=(
+        "The answer length limit of this call when the stage sets its own (thinking included); None: the run's global "
+        "limit. Absent in results written before stage 5Ж."))
+    diagnostics: dict | None = Field(default=None, description=(
+        "Failed calls only: safe facts about the answer that was cut or refused — stop reason, token counts, lengths of "
+        "the answer and of the model's thinking, the structure of the JSON (element counts and repeats per list) and "
+        "the SHA-256 of the answer. Never the answer text. Absent in results written before stage 5Ж."))
 
 
 class StageUsage(BaseModel):
@@ -514,8 +536,15 @@ class AnalysisPass(BaseModel):
     reason: str | None = None
     stage: str | None = None
     unit_name: str | None = None
-    units_total: int | None = None
-    units_checked: int | None = None
+    units_total: int | None = Field(default=None, description=(
+        "Units this pass is responsible for, including those it could not send (see units_excluded)."))
+    units_checked: int | None = Field(default=None, description="Units the model's answers confirmed as checked.")
+    units_failed: int | None = Field(default=None, description=(
+        "Units whose only remaining request failed (stage 5Ж). Units given to the model in a successful request and "
+        "still not answered are units_total - units_checked - units_failed - units_excluded. None: not counted."))
+    units_excluded: int | None = Field(default=None, description=(
+        "Units not sent to the model by design, e.g. beyond a per-request limit (stage 5Ж). They are never checked "
+        "pairwise and are disclosed as a coverage gap."))
     candidates: int = 0
     notes: list[str] = Field(default_factory=list)
     unconfirmed: list[str] = Field(default_factory=list, description=(
@@ -548,7 +577,15 @@ class RunPassport(BaseModel):
         "Generation settings that change the model's behaviour or cost (effort, answer allowance, prompt caching)."))
     model_versions: list[str] = Field(default_factory=list)
     rubric_version: str
-    status: str = "COMPLETED"
+    status: str = Field(default="COMPLETED", description=(
+        "Analysis status: COMPLETED only when every request succeeded and analytical coverage met its thresholds; "
+        "otherwise INCOMPLETE and incomplete_reasons say why."))
+    execution_status: str | None = Field(default=None, description=(
+        "Execution of the model requests alone (stage 5Ж): COMPLETED (every pass ran), FAILED (a pass failed or was "
+        "skipped) or STOPPED (requests stopped by a budget, quota or provider stop). None in earlier results."))
+    coverage_reasons: list[str] = Field(default_factory=list, description=(
+        "Analytical coverage below a threshold although the requests succeeded (stage 5Ж): too many unclassified "
+        "blocks, too many candidates without a semantic verdict. Also listed in incomplete_reasons."))
     incomplete_reasons: list[str] = Field(default_factory=list)
     resumed_calls: int = 0
     usage: UsageSummary | None = None

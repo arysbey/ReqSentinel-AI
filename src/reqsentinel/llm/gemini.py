@@ -64,12 +64,12 @@ class GeminiProvider:
     def generation(self) -> dict[str, str | int | None]:
         return {"thinking_level": self._settings.thinking_level, "max_output_tokens": self._settings.max_output_tokens}
 
-    def _body(self, system: str, prompt: str, schema: dict) -> dict:
+    def _body(self, system: str, prompt: str, schema: dict, max_tokens: int | None = None) -> dict:
         generation: dict = {
             "temperature": 0,
             "responseMimeType": "application/json",
             "responseJsonSchema": schema,
-            "maxOutputTokens": self._settings.max_output_tokens,
+            "maxOutputTokens": max_tokens or self._settings.max_output_tokens,
         }
         if self._settings.thinking_level:
             generation["thinkingConfig"] = {"thinkingLevel": self._settings.thinking_level}
@@ -79,9 +79,11 @@ class GeminiProvider:
             "generationConfig": generation,
         }
 
-    def generate(self, *, stage: str, system: str, prompt: str, schema: dict, budget: Budget | None = None) -> RawResponse:
+    def generate(self, *, stage: str, system: str, prompt: str, schema: dict, budget: Budget | None = None,
+                 max_tokens: int | None = None) -> RawResponse:
         budget = budget if budget is not None else Budget(0, 0)
-        body = self._body(system, prompt, schema)
+        body = self._body(system, prompt, schema, max_tokens)
+        self._limit = max_tokens or self._settings.max_output_tokens
         estimate = estimate_tokens(system, prompt)
         attempts = failed = 0
         failure: LLMError | None = None
@@ -120,7 +122,7 @@ class GeminiProvider:
         quota = False
         while True:
             # before every single HTTP attempt: hard attempt cap; soft token cap with the answer allowance reserved
-            budget.reserve(stage, estimate, self._settings.max_output_tokens)
+            budget.reserve(stage, estimate, getattr(self, "_limit", self._settings.max_output_tokens))
             attempts += 1
             retry_after: float | None = None
             started = time.monotonic()
